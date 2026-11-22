@@ -37,6 +37,8 @@ jobs:
         with:
           compiler: ldc-1.43.0
       - run: ./scripts/check-safe.sh
+      - name: API compatibility checker unittests
+        run: dub run -q --build=unittest --single scripts/api-compat.d -- --DRT-testmode=test-only
       - run: dub run -q dscanner@0.16.0-beta.5 -- --styleCheck --config dscanner.ini source runtime/source
 
   generate:

@@ -1,6 +1,6 @@
 .PHONY: help generate generate-local bundle-spec test lint fmt-check check build examples \
 	sync-readme sync-readme-check config-reference config-reference-check \
-	example-coverage docs-md
+	example-coverage docs-md api-compat
 
 help:
 	@echo "Camunda Orchestration Cluster API — D SDK"
@@ -17,6 +17,7 @@ help:
 	@echo "  make config-reference         Inject CAMUNDA_* table into README.md"
 	@echo "  make config-reference-check   CI: fail if the table drifted"
 	@echo "  make example-coverage         Every spec operation has a region in examples/"
+	@echo "  make api-compat [BASE=ref]    Public-API breaks vs a git ref (default origin/main; e.g. BASE=v11.0.0)"
 	@echo "  make docs-md                  Generate docs-md/d-sdk/ for camunda-docs"
 	@echo "  make check                    Full local CI gate"
 
@@ -31,6 +32,7 @@ generate-local:
 test:
 	dub test
 	dub test :runtime
+	dub run -q --build=unittest --single scripts/api-compat.d -- --DRT-testmode=test-only
 
 lint:
 	./scripts/check-safe.sh
@@ -61,6 +63,18 @@ config-reference-check:
 
 example-coverage:
 	python3 scripts/check-example-coverage.py
+
+# Public-API compatibility (see README "API compatibility"). Compares the
+# working tree with BASE checked out into a temporary git worktree.
+# Exit 1 means breaking changes; 2 means the check itself failed.
+BASE ?= origin/main
+API_COMPAT_BIN = scripts/.dub/bin/api-compat
+api-compat:
+	dub build -q --single scripts/api-compat.d
+	@set -e; tmp=$$(mktemp -d); \
+	trap 'git worktree remove --force "$$tmp/base" >/dev/null 2>&1; rm -rf "$$tmp"' EXIT; \
+	git worktree add -q --detach "$$tmp/base" "$(BASE)"; \
+	$(API_COMPAT_BIN) --baseline-dir "$$tmp/base"
 
 docs-md:
 	python3 scripts/generate-docusaurus-md.py --validate-links

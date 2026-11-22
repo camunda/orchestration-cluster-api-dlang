@@ -35,6 +35,7 @@ around them here:
 | `scripts/generate.py` | Numbered generation hooks (01 keys … 06 markdown docs). **Primary edit surface** for generated output. |
 | `scripts/sync-readme-snippets.py` | Injects `examples/*.d` region snippets into `README.md`. `--check` is the CI gate. |
 | `docs/` | **Generated.** `api-reference.md` and `semantic-types.md`. Never hand-edit. |
+| `scripts/api-compat.d` | Public-API compatibility checker (`ldc2 -X` based). `scripts/api-compat-release.sh` is its release gate. |
 | `scripts/check-safe.sh` | `@safe` / `@trusted` / isolation ratchet. Runs as a dub `preBuildCommands` hook. |
 | `external-spec/bundled/` | Bundled OpenAPI spec + `spec-metadata.json`, written by `npm run bundle:spec`. Committed generator inputs. |
 | `examples/` | Compilable usage examples. `examples/readme.d` hosts region-tagged snippets for the README. |
@@ -79,7 +80,18 @@ make config-reference-check
 make example-coverage
 make docs-md
 make check       # full local CI gate
+make api-compat BASE=<ref>  # public-API breaks vs a git ref
 ```
+
+### API compatibility
+
+PRs to `stable/**` must not break the public API
+(`.github/workflows/api-compat.yml`), and releases from `stable/**` are
+compared with the last `N.x.y` release (`publish.yml`). README "API
+compatibility" lists what counts as a break. An intended break needs the
+`api-break-approved` label on the PR. Do not apply it yourself: ask the
+maintainer. Run `make api-compat BASE=origin/stable/<N>` before pushing to a
+stable branch.
 
 All code is `@safe`. Every module starts with `@safe:`. Calls the compiler
 cannot check live in small `@trusted` functions (shared ones in `safeio.d`).
