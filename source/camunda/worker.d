@@ -198,6 +198,9 @@ struct WorkerStats
     long failed;             /// failJob calls that succeeded (incl. handler exceptions)
     long errored;            /// throwJobError calls that succeeded
     long left;               /// jobs the handler chose to leave
+    /// Jobs the server returned beyond the free slots. They are dropped
+    /// without a command and time out on the engine.
+    long overActivated;
     long handlerExceptions;  /// handler threw; the job was failed with retries - 1
     long actionFailures;     /// a complete/fail/error call itself failed (incl. 404 job not found)
     /// A complete/fail/error call whose outcome is unknown (504, 502, 500,
@@ -231,7 +234,7 @@ final class WorkerControl : JobCommandStats
     // watermark: every generation up to it stays abandoned, so a second
     // timed-out run does not revive the first one's handlers.
     private shared long runGen_, abandonedGen_;
-    private shared long activated, completed, failed, errored, left,
+    private shared long activated, completed, failed, errored, left, overActivated,
         handlerExceptions, actionFailures, outcomeUnknown, activationFailures,
         handlerAborts, unaccounted, abandonedActivations, doneOnRetry;
     private shared int poolLive, poolPeak;
@@ -301,6 +304,7 @@ final class WorkerControl : JobCommandStats
         s.failed = atomicLoad(failed);
         s.errored = atomicLoad(errored);
         s.left = atomicLoad(left);
+        s.overActivated = atomicLoad(overActivated);
         s.handlerExceptions = atomicLoad(handlerExceptions);
         s.actionFailures = atomicLoad(actionFailures);
         s.outcomeUnknown = atomicLoad(outcomeUnknown);
@@ -559,6 +563,12 @@ final class JobWorker
         if (!config.leaseMarginMs.isNull && config.leaseMarginMs.get < 0)
             throw new ConfigException(text("JobWorkerConfig.leaseMarginMs must not be negative, got ",
                 config.leaseMarginMs.get));
+        import camunda.contract : maxSlots;
+        // The slot contract caps capacity at maxSlots; reject a larger
+        // setting instead of silently activating fewer jobs.
+        if (config.maxJobsActive < 1 || config.maxJobsActive > maxSlots)
+            throw new ConfigException(text("JobWorkerConfig.maxJobsActive must be in 1 .. ", maxSlots,
+                ", got ", config.maxJobsActive));
         this.config = config;
         this.ctl = new WorkerControl;
     }
@@ -736,7 +746,9 @@ final class JobWorker
     void run(Ctx)(JobAction function(Job, Ctx) @safe handler, Ctx context)
         if (isSendable!Ctx)
     {
-        import camunda.retry : backoffDelayMs, isDoneOnRetry, isJobCommandRetryable, isUnknownOutcome,
+        import camunda.contract : BackpressureState, RpcKind, WorkerSlotState,
+            isBackpressureStatus, retryDelayMs, usesBackpressureGate;
+        import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
             jobCommandLog, jobCommandRetryAllowedAt, retriesExhaustedMessage, shouldRetryJobCommand,
             unknownOutcomeMessage;
         import camunda.transport : JobLease, logDoneOnRetry;
@@ -783,7 +795,21 @@ final class JobWorker
             }
         }
         long activationSentMs;
-        const cap = max(1, config.maxJobsActive);
+        // Slot accounting and the activation AIMD limit follow the
+        // SPARK-proved contract (camunda.contract): held jobs never exceed
+        // the capacity, a release never underflows, and the batch asked for
+        // is min(free slots, AIMD limit).
+        auto slots = WorkerSlotState.make(max(1, config.maxJobsActive));
+        const cap = slots.capacity;
+        auto aimd = BackpressureState.make(1, cap, 16);
+        // LEGACY is observe-only (as in BackpressureManager): the batch
+        // limit stays at the capacity; the activation backoff still applies.
+        import camunda.config : BackpressureProfile;
+        const adaptive = transport.config.backpressureProfile != BackpressureProfile.legacy;
+        // Only activation is gated; job commands drain the broker.
+        static assert(usesBackpressureGate(RpcKind.activate));
+        static assert(!usesBackpressureGate(RpcKind.complete) && !usesBackpressureGate(RpcKind.fail)
+            && !usesBackpressureGate(RpcKind.throwError));
         // Activate again once 30% of the capacity is free, as the Java
         // client does: no tiny one-job activations under load.
         const threshold = max(1, (cap * 3 + 9) / 10);
@@ -823,11 +849,10 @@ final class JobWorker
         const idleTimeout = config.effectiveIdleTimeoutMs;
         const shutdownTimeout = config.effectiveShutdownTimeoutMs;
         long stopDeadlineMs = long.max; // set when stopping starts
-        int held;  // activated and not yet completed, failed, errored or left
         int busy;  // handed to a handler that has not returned yet
         bool activating;
         long nextActivationMs; // no activation before this (backoff, poll interval)
-        long backoff;
+        int failedActivations; // in a row, for the backoff
         Exception fatal;
         Pending[long] inFlight; // sent commands, by tag
         Pending[long] retrying; // commands waiting to be sent again
@@ -842,7 +867,7 @@ final class JobWorker
         void settled(JobAction.Kind kind, ulong leaseId = 0)
         {
             forget(leaseId);
-            held--;
+            slots.releaseSlots(1);
             final switch (kind)
             {
             case JobAction.Kind.complete: ctl.count!"completed"; break;
@@ -875,14 +900,16 @@ final class JobWorker
                 }
                 else ctl.count!"actionFailures";
                 forget(p.command.leaseId);
-                held--;
+                slots.releaseSlots(1);
             }
         }
-        void activationFailed()
+        void activationFailed(Exception e = null)
         {
             ctl.count!"activationFailures";
-            backoff = backoff ? min(backoffMaxMs, backoff * 8 / 5) : backoffMinMs;
-            nextActivationMs = clock.nowMs + backoff;
+            if (auto api = cast(ApiException) e)
+                if (adaptive && isBackpressureStatus(api.status)) aimd.onBackpressure();
+            if (failedActivations < 100) failedActivations++;
+            nextActivationMs = clock.nowMs + retryDelayMs(failedActivations, backoffMinMs, backoffMaxMs);
         }
         void activate()
         {
@@ -892,7 +919,7 @@ final class JobWorker
                 // Before submitting: the local lease bound (sent + timeout)
                 // must never be later than the engine's deadline.
                 activationSentMs = clock.nowMs;
-                transport.submitJson("POST", "/jobs/activation", activationBody(cap - held), sink,
+                transport.submitJson("POST", "/jobs/activation", activationBody(slots.requestedBatchSize(aimd.currentLimit)), sink,
                     activationTag, true, timeout);
                 activating = true;
             }
@@ -912,11 +939,12 @@ final class JobWorker
             catch (Exception e)
             {
                 transport.recordOutcome(e); // activations are not retried
-                activationFailed();
+                activationFailed(e);
                 return;
             }
             transport.recordOutcome(null);
-            backoff = 0;
+            failedActivations = 0;
+            if (adaptive) aimd.onHealthy();
             ctl.count!"activated"(jobs.length);
             if (config.withLease)
                 foreach (j; jobs)
@@ -931,9 +959,17 @@ final class JobWorker
                         return;
                     }
                 }
+            // Over-activation (more jobs than free slots) saturates: the
+            // excess is left, and the engine hands it out again after its
+            // timeout.
+            const taken = slots.reserveSlots(jobs.length);
+            if (taken < jobs.length)
+            {
+                ctl.count!"overActivated"(jobs.length - taken);
+                jobs = jobs[0 .. taken];
+            }
             foreach (j; jobs)
             {
-                held++;
                 // Register the job's lease: its token (if any) and its
                 // deadline on the monotonic clock. The engine's deadline is
                 // wall-clock; the local bound (activation sent + timeout) is
@@ -1002,7 +1038,7 @@ final class JobWorker
                 {
                     forget(ev.command.leaseId);
                     countHandlerOutcome(ev.command);
-                    held--;
+                    slots.releaseSlots(1);
                 }
                 else settled(JobAction.Kind.leave, ev.command.leaseId);
                 ctl.poolShrank(live + retiring, 0);
@@ -1013,7 +1049,7 @@ final class JobWorker
                 {
                     forget(ev.command.leaseId);
                     countHandlerOutcome(ev.command);
-                    held--;
+                    slots.releaseSlots(1);
                     return;
                 }
                 if (ev.command.kind == JobAction.Kind.leave || !ev.command.path.length)
@@ -1023,7 +1059,7 @@ final class JobWorker
                     {
                         // The command could not even be built (counted by the handler).
                         forget(ev.command.leaseId);
-                        held--;
+                        slots.releaseSlots(1);
                     }
                     return;
                 }
@@ -1060,7 +1096,7 @@ final class JobWorker
                         logDoneOnRetry(logLevel, key, kind, e);
                         ctl.count!"doneOnRetry";
                         forget(pending.command.leaseId);
-                        held--;
+                        slots.releaseSlots(1);
                         return;
                     }
                     long delay = backoffDelayMs(retry, pending.attempts - 1);
@@ -1097,7 +1133,7 @@ final class JobWorker
                         ctl.count!"outcomeUnknown";
                     else ctl.count!"actionFailures";
                     forget(pending.command.leaseId);
-                    held--;
+                    slots.releaseSlots(1);
                 }
                 return;
             }
@@ -1129,7 +1165,7 @@ final class JobWorker
                             commandKind(p.command.kind), p.attempts));
                         ctl.count!"outcomeUnknown";
                         forget(p.command.leaseId);
-                        held--;
+                        slots.releaseSlots(1);
                         continue;
                     }
                     send(tag, p);
@@ -1153,7 +1189,7 @@ final class JobWorker
                 lastFullMs = now;
             }
             const stopping = ctl.stopping || fatal !is null;
-            if (stopping && !activating && held == 0) break;
+            if (stopping && !activating && slots.inFlight == 0) break;
             if (stopping && stopDeadlineMs == long.max) stopDeadlineMs = now + shutdownTimeout;
             if (stopping && now >= stopDeadlineMs)
             {
@@ -1168,7 +1204,7 @@ final class JobWorker
                 // not applied.
                 size_t retryUnknown;
                 foreach (ref p; retrying) if (p.unknownSeen) retryUnknown++;
-                const drained = drainAccounting(held, inFlight.length + retryUnknown,
+                const drained = drainAccounting(slots.inFlight, inFlight.length + retryUnknown,
                     retrying.length - retryUnknown);
                 const warn = warnEnabled(transport.config.logLevel);
                 foreach (p; inFlight) reportAbandonedCommand(p.command.path, true, warn);
@@ -1182,7 +1218,7 @@ final class JobWorker
                 retrying = null;
                 if (drained.unknown > 0) ctl.count!"outcomeUnknown"(drained.unknown);
                 if (drained.notApplied > 0) ctl.count!"actionFailures"(drained.notApplied);
-                held -= cast(int) (drained.unknown + drained.notApplied);
+                slots.releaseSlots(drained.unknown + drained.notApplied);
                 if (drained.unaccounted > 0) ctl.count!"unaccounted"(drained.unaccounted);
                 // An activation long poll may outlast the timeout; the jobs
                 // it returns are not seen here, so record the request.
@@ -1195,7 +1231,7 @@ final class JobWorker
             }
             // Activate when enough capacity is free, unless queued jobs wait
             // for slots that retiring threads still hold.
-            const wanted = !stopping && !activating && cap - held >= threshold
+            const wanted = !stopping && !activating && slots.freeSlots >= threshold
                 && !(busy > live && retiring > 0);
             if (wanted && now >= nextActivationMs) activate();
 
@@ -3081,6 +3117,17 @@ unittest
         .leaseMarginMs == 0);
 }
 
+// maxJobsActive outside the slot contract's 1 .. maxSlots is rejected, not clamped.
+unittest
+{
+    import std.exception : assertThrown;
+    import camunda.contract : maxSlots;
+    auto client = CamundaClient.fromEnv(["CAMUNDA_REST_ADDRESS": "http://127.0.0.1:1"]);
+    assert(client.createJobWorker(JobWorkerConfig.create("t").maxJobs(maxSlots)).config.maxJobsActive == maxSlots);
+    assertThrown!ConfigException(client.createJobWorker(JobWorkerConfig.create("t").maxJobs(maxSlots + 1)));
+    assertThrown!ConfigException(client.createJobWorker(JobWorkerConfig.create("t").maxJobs(-1)));
+}
+
 version (unittest)
 {
     /// After `done`, wait (up to 5 s) for the pool to shrink back to its
@@ -3764,6 +3811,107 @@ version (unittest)
         }
         return r;
     }
+}
+
+// 429/503 on activation: each halves the batch asked for (AIMD) and backs
+// off exponentially; healthy activations raise it again by one per
+// recovery window, and a success resets the backoff.
+unittest
+{
+    import std.format : format;
+    immutable(string)[] script = ["429", "503", "429"];
+    foreach (_; 0 .. 16) script ~= "0";
+    script ~= ["429", "0"];
+    WorkerStats s;
+    auto log = scriptedRun(script, 0, 0, 8, 0, s);
+    auto a = activations(log);
+    assert(a.length >= script.length, format("%s", log));
+    // Asked for: 8, halved per throttle to 4, 2, then 1.
+    assert(a[0][0] == 8 && a[1][0] == 4 && a[2][0] == 2 && a[3][0] == 1, format("%s", log));
+    // Exponential delays after each throttle: >= 50, 100, 200 ms.
+    assert(a[1][1] - a[0][1] >= 50 && a[2][1] - a[1][1] >= 100 && a[3][1] - a[2][1] >= 200,
+        format("%s", log));
+    // 16 healthy activations (a[3] .. a[18]) recover the limit by one.
+    foreach (i; 4 .. 19) assert(a[i][0] == 1, format("%d: %s", i, log));
+    assert(a[19][0] == 2, format("%s", log));
+    // The throttle at a[19] halves it again and backs off from the base
+    // again: the earlier success reset the backoff (a 4th failure in a
+    // row would wait 400 ms).
+    assert(a[19][2] == 429 && a[20][0] == 1, format("%s", log));
+    // Compared with the 200 ms step measured in the same run rather than
+    // an absolute wall-clock bound: without the reset this wait would be
+    // 400 ms, twice that step.
+    const gap = a[20][1] - a[19][1];
+    assert(gap >= 50 && gap < a[3][1] - a[2][1], format("backoff not reset (%d ms): %s", gap, log));
+    assert(s.activationFailures == 4, format("%s", s));
+}
+
+// Activation backoff gates only activation: jobs already held complete
+// while the worker waits out a throttle.
+unittest
+{
+    import std.algorithm.searching : countUntil;
+    import std.format : format;
+    WorkerStats s;
+    // Handlers pause 150 ms, so both jobs are still running when the
+    // first throttle lands and settle while the worker waits out >= 750 ms
+    // of activation backoff (50+100+200+400) before the last throttle.
+    auto log = scriptedRun(["2", "429", "429", "429", "429", "429"], 2, 0, 4, 150, s);
+    auto a = activations(log);
+    assert(a.length >= 6 && a[1][2] == 429 && a[5][2] == 429, format("%s", log));
+    // Log position of the n-th activation (timestamps can tie).
+    long indexOf(size_t n)
+    {
+        foreach (i, e; log)
+            if (e.length && e[0] == 'A' && n-- == 0) return i;
+        return -1;
+    }
+    const firstThrottle = indexOf(1);
+    const lastThrottle = indexOf(5);
+    assert(firstThrottle > 0 && lastThrottle > firstThrottle, format("%s", log));
+    foreach (key; ["C1@", "C2@"])
+    {
+        const at = log.countUntil!(e => e.length >= key.length && e[0 .. key.length] == key);
+        assert(at > firstThrottle, format("%s settled before any backoff began: %s", key, log));
+        assert(at < lastThrottle, format("%s settled only after the backoff: %s", key, log));
+    }
+    assert(s.completed == 2 && s.actionFailures == 0, format("%s", s));
+}
+
+// Over-activation: the engine hands out more jobs than free slots. Only
+// the jobs that fit reach a handler; the excess gets no command, is
+// counted in overActivated, and no slot leaks (the worker activates its
+// full capacity again afterwards).
+unittest
+{
+    import std.algorithm.searching : canFind;
+    import std.format : format;
+    WorkerStats s;
+    auto log = scriptedRun(["6"], 4, 4, 4, 20, s);
+    auto a = activations(log);
+    bool settled(int k)
+    {
+        const key = format("C%d@", k);
+        return log.canFind!(e => e.length >= key.length && e[0 .. key.length] == key);
+    }
+    foreach (k; 1 .. 5) assert(settled(k), format("job %d not settled: %s", k, log));
+    assert(!settled(5) && !settled(6), format("excess job settled: %s", log));
+    assert(!log.canFind!(e => e.length && e[0] == 'X'), format("unexpected command: %s", log));
+    assert(s.activated == 6 && s.overActivated == 2 && s.completed == 4, format("%s", s));
+    assert(a[$ - 1][0] == 4, format("slots leaked: %s", log));
+}
+
+// LEGACY is observe-only: throttles back off activation but never shrink
+// the batch asked for.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto log = scriptedRun(["429", "503", "0"], 0, 0, 8, 0, s, "LEGACY");
+    auto a = activations(log);
+    assert(a.length >= 3, format("%s", log));
+    foreach (x; a) assert(x[0] == 8, format("LEGACY shrank the batch: %s", log));
+    assert(a[1][1] - a[0][1] >= 50, format("%s", log));
 }
 
 // #84: a handler-issued, unfenced failJob follows the worker's job-command
