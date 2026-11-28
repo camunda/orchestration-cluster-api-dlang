@@ -1584,6 +1584,8 @@ unittest
         auto done = Chan!string.make;
         auto quit = Chan!int.make;
         auto server = spawn(&scriptedCompletionServer, [status].idup, 1, port, done, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
         int p;
         port.take(p);
         auto client = CamundaClient.fromEnv([
@@ -1602,6 +1604,7 @@ unittest
         sleepMs(200);
         quit.put(1);
         server.join();
+        joined = true;
         done.take(summary);
         auto s = worker.stats;
         assert(n == 1);
