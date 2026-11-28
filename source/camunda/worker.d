@@ -195,13 +195,8 @@ final class WorkerControl
     // watermark: every generation up to it stays abandoned, so a second
     // timed-out run does not revive the first one's handlers.
     private shared long runGen_, abandonedGen_;
-<<<<<<< HEAD
     private shared long activated, completed, failed, errored, left,
-        handlerExceptions, actionFailures, activationFailures,
-=======
-    private shared long activated, completed, failed, errored, left, overActivated,
         handlerExceptions, actionFailures, outcomeUnknown, activationFailures,
->>>>>>> 7f1c822 (fix: retry job commands only when not applied (429/503) (#77))
         handlerAborts, unaccounted, abandonedActivations;
     private shared int poolLive, poolPeak;
     private shared long poolSpawned, poolRetired;
@@ -564,13 +559,7 @@ final class JobWorker
     void run(Ctx)(JobAction function(Job, Ctx) @safe handler, Ctx context)
         if (isSendable!Ctx)
     {
-<<<<<<< HEAD
-        import camunda.retry : backoffDelayMs, isRetryable;
-=======
-        import camunda.contract : BackpressureState, RpcKind, WorkerSlotState,
-            isBackpressureStatus, retryDelayMs, usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isJobCommandRetryable;
->>>>>>> 7f1c822 (fix: retry job commands only when not applied (429/503) (#77))
         import std.algorithm.comparison : max, min;
         ctl.restart();
         long gen = ctl.generation;
@@ -782,14 +771,9 @@ final class JobWorker
                     else
                     {
                         transport.recordOutcome(e);
-<<<<<<< HEAD
-                        ctl.count!"actionFailures";
-                        held--;
-=======
                         if (reportCommandFailure(pending.command.path, e, warnEnabled(transport.config.logLevel))) ctl.count!"outcomeUnknown";
                         else ctl.count!"actionFailures";
-                        slots.releaseSlots(1);
->>>>>>> 7f1c822 (fix: retry job commands only when not applied (429/503) (#77))
+                        held--;
                     }
                 }
                 return;
