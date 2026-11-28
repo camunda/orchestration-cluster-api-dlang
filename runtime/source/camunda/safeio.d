@@ -364,7 +364,12 @@ private JoinHandle startSpawned(Args...)(void function(Args) @safe fn, bool daem
     static foreach (i; 0 .. Args.length)
         box.args[i] = move(*cast(Unqual!(Args[i])*) &args[i]);
     auto t = new Thread({
-        scope (exit) if (daemon) endedDaemons(Thread.getThis);
+        scope (exit) if (daemon)
+        {
+            endedDaemons(Thread.getThis);
+            // Only now, queued for the join in `fenceDaemonExits`.
+            daemonExits.release();
+        }
         mixin("fn(" ~ callArgs!(Args.length) ~ ");");
     });
     JoinHandle h;
@@ -390,6 +395,99 @@ void spawnDaemon(Args...)(void function(Args) @safe fn, auto ref Args args)
     endedDaemons(null);
     auto h = startSpawned(fn, true, args);
     markDaemon(h);
+}
+
+/// Coordinates daemon threads that end with program shutdown: a daemon
+/// thread that exits while druntime tears down its thread list crashes the
+/// process at exit. A daemon `claim`s its exit before it commits to ending;
+/// `close` refuses every later claim, waits for the claimed ones to finish,
+/// and only then returns. A refused daemon `park`s until the process ends.
+final class ExitFence
+{
+    private static struct State { bool closed; int exiting; }
+    private shared Locked!State state;
+    private static bool claimed; // thread-local: this thread holds a claim
+
+    this() { state = new shared Locked!State; }
+
+    /// Ask to end the calling thread: false once `close` has begun.
+    bool claim()
+    {
+        if (claimed) return true;
+        claimed = state.update((ref State s) {
+            if (s.closed) return false;
+            s.exiting++;
+            return true;
+        });
+        return claimed;
+    }
+
+    /// Give back a claim (the thread keeps running after all), or mark the
+    /// claimed exit complete. No-op without a claim.
+    void release()
+    {
+        if (!claimed) return;
+        claimed = false;
+        state.update((ref State s) { s.exiting--; });
+    }
+
+    /// Refuse new claims and wait until every claimed exit is released.
+    void close()
+    {
+        state.update((ref State s) { s.closed = true; });
+        state.await((ref const State s) => s.exiting == 0, (ref State s) {});
+    }
+
+    /// Block the calling thread for good (it was refused an exit).
+    void park()
+    {
+        state.await((ref const State s) => false, (ref State s) {});
+    }
+}
+
+/// The process-wide fence for `spawnDaemon` threads; a daemon's claim is
+/// released once it is queued for joining, so `fenceDaemonExits` can join it.
+package(camunda) ExitFence daemonExits() { return liveSingleton!ExitFence; }
+
+/// At shutdown: stop daemons from ending, and join every one that already
+/// claimed its exit, so no daemon thread is still exiting once this returns.
+shared static ~this() { fenceDaemonExits(); }
+
+/// See the module destructor above.
+void fenceDaemonExits()
+{
+    daemonExits.close();
+    endedDaemons(null);
+}
+
+@safe unittest
+{
+    import core.atomic : atomicLoad, atomicStore;
+    static shared bool holding, exited, refused;
+    // `ExitFence` is internally synchronized; its claim flag is thread-local.
+    auto fence = ThreadSafe!ExitFence.assumeThreadSafe(new ExitFence);
+    // A thread that has claimed its exit and is still on its way out.
+    static void leaving(ThreadSafe!ExitFence f) @safe
+    {
+        assert(f.get.claim());
+        atomicStore(holding, true);
+        sleepMs(50);
+        atomicStore(exited, true);
+        f.get.release();
+    }
+    auto h = spawn(&leaving, fence);
+    scope (exit) h.join();
+    foreach (_; 0 .. 5_000)
+        if (atomicLoad(holding)) break;
+        else sleepMs(1);
+    assert(atomicLoad(holding));
+    fence.get.close();
+    // `close` returned only after the claimed exit completed.
+    assert(atomicLoad(exited));
+    // A thread asking to exit after `close` is refused (and would park).
+    static void late(ThreadSafe!ExitFence f) @safe { atomicStore(refused, !f.get.claim()); }
+    spawn(&late, fence).join();
+    assert(atomicLoad(refused));
 }
 
 /// Ended daemons joined so far (for tests).
