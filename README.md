@@ -253,19 +253,6 @@ worker.run(&handle); // until worker.stop() / worker.control.get.stop()
 auto stats = worker.stats; // activated, completed, failed, activationFailures, ...
 ```
 
-<<<<<<< HEAD
-=======
-One `CamundaClient` is safe to use from many threads: authentication and
-backpressure state are locked, and every request runs on the client's own
-I/O thread, which drives libcurl's multi interface over a small pool of
-keep-alive connections (at most `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`
-requests in flight, default 16; more wait in a queue). The connections and
-file descriptors a client uses therefore do not grow with the number of
-threads that send requests, and a slow engine link does not hold up
-threads that are not waiting for a response. Hand the client to threads you
-`spawn` yourself with `client.threadSafe`. The I/O thread starts with the
-first request and exits after 5 s without one.
-
 ### Retries for job commands
 
 Requests are retried on transient failures (429, 502, 503, 504, network
@@ -287,27 +274,6 @@ idempotent: a command that was applied but whose response was lost gets
 - A 404 on a job command is logged as "job not found (already completed,
   failed or timed out)" and counted in `worker.stats.actionFailures`.
 
-### Memory tuning
-
-Each handler thread costs about 0.25 MB of RSS, which the elastic pool only
-pays under load. The D garbage collector's default heap growth adds more. A
-library can't set the runtime's GC options for your program, so set them in
-the application, either in code:
-
-<!-- snippet-exempt: defines the program-wide rt_options symbol -->
-```d
-extern (C) __gshared string[] rt_options = [
-    "gcopt=heapSizeFactor:1.1 minPoolSize:1 incPoolSize:1",
-];
-```
-
-or on the command line with
-`"--DRT-gcopt=heapSizeFactor:1.1 minPoolSize:1 incPoolSize:1"` (requires
-`rt_cmdline_enabled`). In the SDK performance benchmarks (5 workers × 32
-slots) this cut worker RSS from 60 MB to 47 MB with no measurable throughput
-cost. `MALLOC_ARENA_MAX=2` and `gc:precise` made no difference.
-
->>>>>>> 7f1c822 (fix: retry job commands only when not applied (429/503) (#77))
 ## Eventual consistency
 
 Reads against secondary storage may lag a write. `eventual` polls until the

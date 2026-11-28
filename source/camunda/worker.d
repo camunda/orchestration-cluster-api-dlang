@@ -457,6 +457,19 @@ final class JobWorker
             try applyBlocking(job, action);
             catch (Exception e)
             {
+                // Same rule as the pool: an unknown outcome (504, 502,
+                // 500, read timeout, reset) or a 404 is logged and the
+                // worker carries on; no failJob follows either.
+                const notFound = isJobNotFound(e);
+                import camunda.retry : isUnknownOutcome;
+                if (notFound || isUnknownOutcome(e))
+                {
+                    if (reportCommandFailure(command(job, action).path, e,
+                            warnEnabled(client.transport.config.logLevel)))
+                        ctl.count!"outcomeUnknown";
+                    else ctl.count!"actionFailures";
+                    continue;
+                }
                 ctl.count!"actionFailures";
                 throw e;
             }
@@ -1073,6 +1086,13 @@ private bool reportCommandFailure(string path, Exception e, bool warn)
     return isUnknownOutcome(e);
 }
 
+/// Whether `e` is a 404 from a job command (the job is gone).
+private bool isJobNotFound(Exception e)
+{
+    if (auto api = cast(ApiException) e) return api.status == 404;
+    return false;
+}
+
 /// Whether `level` lets warnings through (`off` and `error` suppress them).
 private bool warnEnabled(LogLevel level) pure nothrow @nogc
 {
@@ -1549,6 +1569,48 @@ unittest
     auto summary = scriptedCompletionRun([404], 1, s);
     assert(summary == "1 0", summary);
     assert(s.actionFailures == 1 && s.outcomeUnknown == 0, format("%s", s));
+}
+
+// The serial delegate path follows the same rule: a 504 is an unknown
+// outcome and a 404 an action failure; neither is retried, followed by a
+// failJob, or thrown out of the worker.
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+    foreach (status; [504, 404])
+    {
+        auto port = Chan!int.make;
+        auto done = Chan!string.make;
+        auto quit = Chan!int.make;
+        auto server = spawn(&scriptedCompletionServer, [status].idup, 1, port, done, quit);
+        int p;
+        port.take(p);
+        auto client = CamundaClient.fromEnv([
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "5",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "1",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "5",
+            "CAMUNDA_SDK_LOG_LEVEL": "error",
+        ]);
+        auto worker = client.createJobWorker(JobWorkerConfig.create("t").maxJobs(1).threads(1));
+        const n = worker.pollOnce((Job j) => JobAction.complete());
+        string summary;
+        done.take(summary);
+        import camunda.safeio : sleepMs;
+        sleepMs(200);
+        quit.put(1);
+        server.join();
+        done.take(summary);
+        auto s = worker.stats;
+        assert(n == 1);
+        assert(summary == "1 0", summary);
+        if (status == 504)
+            assert(s.outcomeUnknown == 1 && s.actionFailures == 0, format("%s", s));
+        else
+            assert(s.actionFailures == 1 && s.outcomeUnknown == 0, format("%s", s));
+    }
 }
 
 version (unittest)
