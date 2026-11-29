@@ -137,7 +137,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
         {
             // `close` waits for this thread: end every request now (the
             // transfers are abandoned by the `scope (exit)` above).
-            foreach (t; active) deliver(t.sub, closedResult(t.sub));
+            foreach (t; active) deliver(t.sub, abandonedResult(t.sub));
             foreach (w; waiting) deliver(w, closedResult(w));
             engine.closedExit(); // before `scope (exit)` frees `multi`
             return;

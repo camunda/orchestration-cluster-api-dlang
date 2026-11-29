@@ -72,6 +72,7 @@ bool isJobCommandRetryable(Exception err)
 /// `isJobCommandRetryable` refuses that are not plain rejections).
 bool isUnknownOutcome(Exception err)
 {
+    if (cast(RequestAbandonedException) err) return true;
     if (isJobCommandRetryable(err)) return false;
     if (cast(NetworkException) err) return true;
     if (auto api = cast(ApiException) err) return api.status >= 500 || api.status == 408;
@@ -221,6 +222,9 @@ unittest
     assert(isUnknownOutcome(new ApiException(504, "")));
     assert(isUnknownOutcome(new NetworkException("Timeout was reached")));
     assert(!isUnknownOutcome(new ApiException(404, "")));
+    assert(isUnknownOutcome(new RequestAbandonedException("closed")));
+    assert(!isRetryable(new RequestAbandonedException("closed")));
+    assert(!isJobCommandRetryable(new RequestAbandonedException("closed")));
     assert(!isUnknownOutcome(new ApiException(503, "")));
 }
 

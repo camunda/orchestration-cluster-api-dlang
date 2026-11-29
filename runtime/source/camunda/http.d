@@ -373,6 +373,9 @@ struct HttpResult
     /// `error` is an authentication failure (the token request failed):
     /// `get` throws `AuthException`, as the blocking transport does.
     bool authError;
+    /// `error` ends a request that was in flight when the engine closed:
+    /// `get` throws `RequestAbandonedException` (the outcome is unknown).
+    bool abandoned;
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
@@ -383,6 +386,7 @@ struct HttpResult
         enum authPrefix = "authentication error: ";
         if (authError)
             throw new AuthException(error.startsWith(authPrefix) ? error[authPrefix.length .. $] : error);
+        if (abandoned) throw new RequestAbandonedException(error);
         if (configError) throw new CamundaException(error);
         if (error.length) throw new NetworkException(error);
         return cast(HttpResponse) response;
@@ -454,6 +458,18 @@ HttpResult closedResult(ref const Submission s)
     r.tag = s.tag;
     r.error = engineClosedError;
     r.configError = true;
+    return r;
+}
+
+/// The result for a request in flight when the engine closed: it was sent,
+/// so the server may have applied it. Not retried, and reported as an
+/// unknown outcome rather than a configuration error.
+HttpResult abandonedResult(ref const Submission s)
+{
+    HttpResult r;
+    r.tag = s.tag;
+    r.error = engineClosedError;
+    r.abandoned = true;
     return r;
 }
 
@@ -1344,7 +1360,8 @@ unittest
     // flight (not merely queued) when `close` runs.
     int got;
     assert(received.takeFor(got, 10_000), "the server never received the request");
-    assert(engine.threadsAlive == 1);
+    // On Windows the pool thread and the queue reaper may both be alive.
+    version (Windows) assert(engine.threadsAlive >= 1); else assert(engine.threadsAlive == 1);
     const start = monoNowMs;
     engine.close();
     // On Windows a pool thread finishes the request it is in (the slow
@@ -1357,7 +1374,14 @@ unittest
     HttpResult r;
     assert(results.takeFor(r, 1_000), "the request in flight was never ended");
     assert(r.tag == 7);
-    version (Windows) {} else assert(r.error == engineClosedError && r.configError);
+    version (Windows) {} else
+    {
+        assert(r.error == engineClosedError && r.abandoned && !r.configError);
+        auto ab = collectException!RequestAbandonedException(r.get);
+        assert(ab !is null, "an abandoned request must not read as a configuration error");
+        import camunda.retry : isUnknownOutcome, isRetryable;
+        assert(isUnknownOutcome(ab) && !isRetryable(ab));
+    }
     auto e = collectException!CamundaException(engine.submit(req, ChanSink.of(results), 8));
     assert(e !is null && e.msg == engineClosedError);
     engine.close(); // idempotent
