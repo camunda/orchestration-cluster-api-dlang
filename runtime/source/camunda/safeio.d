@@ -392,6 +392,20 @@ void spawnDaemon(Args...)(void function(Args) @safe fn, auto ref Args args)
     markDaemon(h);
 }
 
+/// `spawn` for a background thread its owner joins when it shuts down (an
+/// I/O thread stopped by `close`): like a daemon, it does not keep the
+/// process alive at exit if the owner is never closed, but unlike one it
+/// is not reaped behind the owner's back, so the owner must `join` it
+/// (exactly once) to release it.
+JoinHandle spawnBackground(Args...)(void function(Args) @safe fn, auto ref Args args)
+    if (allSatisfy!(isSendable, Args))
+{
+    endedDaemons(null);
+    auto h = startSpawned(fn, false, args);
+    markDaemon(h);
+    return h;
+}
+
 /// Ended daemons joined so far (for tests).
 private shared size_t reapedDaemons;
 

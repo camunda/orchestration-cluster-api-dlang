@@ -15,7 +15,7 @@ import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
 import camunda.retry;
-import camunda.safeio : Chan, Lock, ThreadSafe, spawnDaemon;
+import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, spawnBackground;
 import camunda.version_ : sdkUserAgent;
 import std.json;
 
@@ -131,6 +131,11 @@ final class Transport
     private Lock _prepLock;
     private Chan!Prepared _prep;
     private bool _prepRunning;
+    private bool _closed;
+    // The preparation thread (running, or the last one); joined by the next
+    // start and by `close`.
+    private JoinHandle _prepThread;
+    private Lock _closeLock;
 
     /// This transport as a value other threads may hold (`spawn` arguments).
     ThreadSafe!Transport threadSafe()
@@ -149,8 +154,15 @@ final class Transport
         _auth = new Authentication(_config, _clock);
         _bp = new BackpressureManager(_config.backpressureProfile, _clock);
         _engine = new HttpEngine(_config.httpMaxConnections);
+<<<<<<< HEAD
         _auth.engine = _engine; // token requests share this client's engine
+=======
+        // OAuth token requests run on this transport's engine, so `close`
+        // ends and joins them too (never on the shared default engine).
+        _auth.engine = _engine;
+>>>>>>> b2f9a22 (fix: join SDK I/O threads on close and bound shutdown tests (#80))
         _prepLock = new Lock;
+        _closeLock = new Lock;
         _prep = Chan!Prepared.make;
         // Programmatic headers win over CAMUNDA_DEFAULT_HEADERS on the same
         // (case-insensitive) name. Validate here too: `options.headers` is a
@@ -250,9 +262,17 @@ final class Transport
     /// the caller releases only what it acquired.
     private bool admit(string method, string path)
     {
+        ensureOpen();
         if (isBackpressureExempt(method, path)) return false;
-        _bp.acquire();
+        _bp.acquire(() => isClosed, engineClosedError);
         return true;
+    }
+
+    /// Throw the engine-closed `CamundaException` once `close` was called:
+    /// every request entry point checks this before admission or auth.
+    private void ensureOpen()
+    {
+        if (isClosed) throw new CamundaException(engineClosedError);
     }
 
     private HttpResponse guardedRequest(string method, string path, JSONValue body_, string[string] query,
@@ -348,6 +368,7 @@ final class Transport
     package(camunda) void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink,
         long tag, bool longPoll = false, long timeoutMs = 0)
     {
+        ensureOpen();
         auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs);
         string[string] authHeaders;
         if (_auth.tryHeaders(authHeaders))
@@ -355,6 +376,7 @@ final class Transport
             dispatch(p, authHeaders);
             return;
         }
+<<<<<<< HEAD
         _prepLock.run({
             // Start the thread before recording it: if spawning throws,
             // nothing is queued and `_prepRunning` stays false, so the next
@@ -365,7 +387,66 @@ final class Transport
                 _prepRunning = true;
             }
             _prep.put(p);
+=======
+        const refused = _prepLock.run({
+            if (_closed) return true;
+            _prep.put(p);
+            if (!_prepRunning)
+            {
+                _prepRunning = true;
+                // The last one gave up the loop under this lock and takes
+                // no lock after that, so this only waits for it to return.
+                _prepThread.join(false);
+                _prepThread = spawnBackground(&prepLoop, threadSafe);
+            }
+            return false;
+>>>>>>> b2f9a22 (fix: join SDK I/O threads on close and bound shutdown tests (#80))
         });
+        if (refused) throw new CamundaException(engineClosedError);
+    }
+
+    /// Shut the transport down: refuse new requests (they throw
+    /// `CamundaException`), end the queued and in-flight ones with
+    /// `CamundaException` ("the HTTP engine is closed"), and join every
+    /// thread the transport started. Once it returns, none of them is
+    /// running. OAuth token requests run on this transport's engine, so a
+    /// token request in flight is ended too. Idempotent and thread-safe.
+    void close()
+    {
+        _closeLock.run({
+            JoinHandle h;
+            _prepLock.run({
+                _closed = true;
+                h = _prepThread;
+                _prepThread = JoinHandle.init;
+                // Wake the preparation thread now (a `Prepared` with no
+                // method is the stop signal).
+                if (_prepRunning) _prep.put(Prepared.init);
+            });
+            // Stop authentication: no new token wait, disk cache I/O or
+            // token request starts, so the join below waits for none.
+            _auth.close();
+            // Close the engine first: it ends a token request in flight
+            // (it runs on this engine), so the join below does not wait
+            // for it.
+            _engine.close();
+            h.join(false);
+            Prepared p;
+            while (_prep.tryTake(p)) if (p.method.length) refuse(p);
+        });
+    }
+
+    /// Whether `close` was called.
+    bool isClosed() { return _prepLock.run({ return _closed; }); }
+
+    private static void refuse(ref Prepared p)
+    {
+        HttpResult r;
+        r.tag = p.tag;
+        r.error = engineClosedError;
+        r.configError = true;
+        try p.sink.get.deliver(r);
+        catch (Exception) {}
     }
 
     private void dispatch(ref Prepared p, string[string] authHeaders)
@@ -390,14 +471,22 @@ final class Transport
         for (;;)
         {
             Prepared p;
-            if (!t._prep.takeFor(p, 5_000))
-            {
-                const exit = t._prepLock.run({
-                    if (t._prep.tryTake(p)) return false;
+            const got = t._prep.takeFor(p, 5_000);
+            const exit = t._prepLock.run({
+                if (t._closed)
+                {
                     t._prepRunning = false;
                     return true;
-                });
-                if (exit) return;
+                }
+                if (got || t._prep.tryTake(p)) return false;
+                t._prepRunning = false;
+                return true;
+            });
+            if (exit)
+            {
+                // Closing: `close` ends what is still queued.
+                if (got && p.method.length) refuse(p);
+                return;
             }
             try t.dispatch(p, t._auth.headers());
             catch (Exception e)
@@ -406,7 +495,8 @@ final class Transport
                 r.tag = p.tag;
                 r.error = e.msg;
                 r.authError = (cast(AuthException) e) !is null;
-                r.configError = !r.authError && !isRetryable(e);
+                r.abandoned = (cast(RequestAbandonedException) e) !is null;
+                r.configError = !r.authError && !r.abandoned && !isRetryable(e);
                 try p.sink.get.deliver(r);
                 catch (Exception) {}
             }
@@ -966,10 +1056,19 @@ unittest
     assert(blocking !is null && delivered !is null);
     assert(typeid(blocking) == typeid(delivered),
         typeid(blocking).toString ~ " became " ~ typeid(delivered).toString);
+<<<<<<< HEAD
     // Same message, up to the connect timing libcurl reports ("after N ms").
     import std.regex : regex, replaceAll;
     const timing = regex(`\d+ ms`);
     assert(blocking.msg.replaceAll(timing, "") == delivered.msg.replaceAll(timing, ""), delivered.msg);
+=======
+    // curl reports how long the connect took ("after N ms"): compare the
+    // messages without their numbers.
+    import std.regex : regex, replaceAll;
+    auto digits = regex(`[0-9]+`);
+    assert(blocking.msg.replaceAll(digits, "#") == delivered.msg.replaceAll(digits, "#"),
+        blocking.msg ~ " <> " ~ delivered.msg);
+>>>>>>> b2f9a22 (fix: join SDK I/O threads on close and bound shutdown tests (#80))
 }
 
 unittest
@@ -981,4 +1080,100 @@ unittest
     r.authError = true;
     try { r.get; assert(false); }
     catch (AuthException e) assert(e.msg == "authentication error: token endpoint returned 401", e.msg);
+}
+
+// After `close`, every request entry point fails at once with the
+// engine-closed error, before backpressure admission or authentication:
+// no OAuth token request is sent (an unreachable token endpoint would
+// otherwise surface as `AuthException`). Token requests run on the
+// transport's own engine, so a fetch after close is refused there too
+// (camunda/orchestration-cluster-api-dlang#79).
+unittest
+{
+    import std.exception : collectException;
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1"));
+    t.close();
+    foreach (m; ["GET", "POST"])
+    {
+        auto e = collectException!CamundaException(t.requestJson(m, "/topology", JSONValue.init, null));
+        assert(e !is null && e.msg == engineClosedError, e is null ? "no error" : e.msg);
+    }
+    auto raw = collectException!CamundaException(t.requestRaw("POST", "/resources", "text/plain", null));
+    assert(raw !is null && raw.msg == engineClosedError);
+    auto job = collectException!CamundaException(t.requestJson("POST", "/jobs/1/completion", JSONValue.init, null));
+    assert(job !is null && job.msg == engineClosedError);
+    auto sub = collectException!CamundaException(t.submitJson("POST", "/jobs/1/completion", "{}",
+        ThreadSafe!HttpSink.init, 1));
+    assert(sub !is null && sub.msg == engineClosedError);
+    auto tok = collectException!CamundaException(t.auth.headers());
+    assert(tok !is null && tok.msg == engineClosedError, tok is null ? "no error" : tok.msg);
+}
+
+// `close` is bounded while an OAuth token fetch is in flight with a disk
+// cache configured: it does not wait behind the fetch slot, a thread
+// waiting for that fetch gives up, and the token that arrives after close
+// is not written to the cache (camunda/orchestration-cluster-api-dlang#79).
+unittest
+{
+    import camunda.safeio : monoNowMs, spawn;
+    import std.conv : to;
+    import std.file : exists, mkdirRecurse, rmdirRecurse, dirEntries, SpanMode;
+    import std.process : thisProcessID;
+    const dir = "oauth-close-test-" ~ thisProcessID.to!string;
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", dir));
+    auto started = Chan!int.make;
+    auto idle = Chan!int.make; // never written: a sleep that needs no clock
+    // The token request ends only once authentication is closed (as the
+    // engine close ends a real one), then succeeds: the worst case for a
+    // cache write after close.
+    t.auth.tokenPerformOverride = (HttpRequest) {
+        started.put(1);
+        const deadline = monoNowMs + 10_000;
+        while (!t.auth.isClosing && monoNowMs < deadline) { int v; idle.takeFor(v, 5); }
+        HttpResponse r;
+        r.status = 200;
+        r.body_ = `{"access_token":"tok","expires_in":3600}`;
+        return r;
+    };
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/1/completion", "{}", ChanSink.of(ch), 7);
+    int v;
+    if (!started.takeFor(v, 10_000))
+    {
+        HttpResult early;
+        ch.takeFor(early, 10);
+        assert(false, "the token fetch did not start: " ~ early.error);
+    }
+    // A blocking caller now waits for the fetch slot.
+    static void waiter(ThreadSafe!Transport tt, Chan!string res)
+    {
+        try { tt.get.auth.headers(); res.put("no error"); }
+        catch (Exception e) res.put(e.msg);
+    }
+    auto res = Chan!string.make;
+    auto h = spawn(&waiter, ThreadSafe!Transport.assumeThreadSafe(t), res);
+    const start = monoNowMs;
+    t.close();
+    const took = monoNowMs - start;
+    assert(took < 2_000, "close took " ~ took.to!string ~ " ms");
+    string msg;
+    assert(res.takeFor(msg, 2_000), "the waiting caller did not give up after close");
+    h.join();
+    assert(msg == engineClosedError, msg);
+    HttpResult r;
+    assert(ch.takeFor(r, 2_000) && r.tag == 7 && r.error.length, "the request was not ended");
+    foreach (e; dirEntries(dir, SpanMode.shallow)) assert(false, "cache written after close: " ~ e.name);
 }

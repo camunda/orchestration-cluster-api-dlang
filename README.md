@@ -209,6 +209,36 @@ auto loose = JobKey.assumeExists("123");
 
 ## Job workers
 
+<<<<<<< HEAD
+=======
+A worker keeps engine I/O and your code apart. The thread that calls `run`
+dispatches: it sends the activation long poll and every complete, fail and
+error call through the client's I/O thread without waiting on them, and
+hands each job, already parsed, to a pool of handler threads. Handler
+threads only run your handler and hand its `JobAction` back. `maxJobs` caps
+how many jobs the worker holds at once (activated and not yet completed);
+it activates more as soon as 30% of that capacity is free, asking only for
+what fits. `threads` sets the most handler threads (default: 4 per CPU
+core, at most `maxJobs`). That is enough for CPU-bound handlers; a handler
+that blocks on I/O of its own (an HTTP call, a database) needs more, up to
+one per job slot. More threads do not mean more engine connections: those
+stay within the client's limit (`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`, default
+16, plus one activation long poll per running worker). The pool is elastic: it
+starts with `coreThreads` threads (default `min(2, threads)`), adds one whenever a job
+arrives and no thread is free, and retires the extra threads once the pool
+has not been fully busy for `idleTimeoutMs` (default 30 s). An idle worker
+therefore holds only its core threads.
+`worker.pool` reports the live, peak, spawned and retired thread counts. A handler that throws fails its job with one retry
+fewer; failed activations back off from 50 ms to 5 s. `stop()` (or
+`job.stopWorker()`, or `worker.control.get.stop()` from another thread) ends
+`run` after the jobs in hand finish; `worker.stats` counts what happened.
+To shut down, stop the workers, then call `client.close()`: it ends any
+request still in flight, refuses new ones, and returns once every I/O thread
+the client started has exited. A handler still running after a worker's
+`shutdownTimeoutMs` is not waited for (it runs your code); its client calls
+then fail with a `CamundaException`.
+
+>>>>>>> b2f9a22 (fix: join SDK I/O threads on close and bound shutdown tests (#80))
 <!-- snippet-source: examples/readme.d | regions: JobWorker -->
 
 ```d
