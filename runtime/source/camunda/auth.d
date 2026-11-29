@@ -39,10 +39,27 @@ private final class FileCacheIo : DiskCacheIo
     {
         import std.path : dirName;
         makeDirRecurse(dirName(path));
-        auto tmp = path ~ ".tmp-" ~ thisPidString();
+        auto tmp = uniqueTempPath(path);
         writeText(tmp, text);
         renamePath(tmp, path);
     }
+}
+
+private shared ulong diskWriteSeq;
+
+/// A temporary path next to `path` that no other write uses: the PID alone
+/// is not enough, because a timed-out write can outlive its client and
+/// overlap a replacement client's write in the same process.
+private string uniqueTempPath(string path)
+{
+    import core.atomic : atomicOp;
+    import std.conv : to;
+    return path ~ ".tmp-" ~ thisPidString() ~ "-" ~ atomicOp!"+="(diskWriteSeq, 1).to!string;
+}
+
+unittest
+{
+    assert(uniqueTempPath("a") != uniqueTempPath("a"));
 }
 
 private struct DiskReadResult
@@ -114,6 +131,8 @@ final class Authentication
     package long diskCacheTimeoutMs = 2_000;
     // Tests only: replaces the file operations of the disk cache.
     package DiskCacheIo diskCacheIo;
+    // Tests only: makes cache worker launches fail (1: reads, 2: writes).
+    package int failDiskLaunch;
     private Clock clock;
     private CachedToken cached;
     private bool hasCached;
@@ -249,6 +268,8 @@ final class Authentication
         // than start a disk write that `close` would wait for.
         ensureNotClosing();
         writeDiskToken(fetched);
+        // Closed while the write was blocked: fail like an interrupted read.
+        ensureNotClosing();
         cacheLock.run({ cached = fetched; hasCached = true; });
         return fetched.token;
     }
@@ -283,6 +304,24 @@ final class Authentication
         }
     }
 
+    /// Start a cache worker. The cache is optional, so a launch failure
+    /// (e.g. no threads left) disables it instead of failing authentication.
+    private bool launchDisk(int kind, scope void delegate() @safe spawn)
+    {
+        import core.atomic : atomicStore;
+        try
+        {
+            if (failDiskLaunch & kind) throw new Exception("test: launch failed");
+            spawn();
+            return true;
+        }
+        catch (Exception)
+        {
+            atomicStore(diskCacheDisabled, true);
+            return false;
+        }
+    }
+
     private bool diskCacheUsable() const
     {
         import core.atomic : atomicLoad;
@@ -294,8 +333,9 @@ final class Authentication
         CachedToken none;
         if (!diskCacheUsable) return none;
         auto res = Chan!DiskReadResult.make;
-        spawnDaemon(&diskReadWorker, ThreadSafe!DiskCacheIo.assumeThreadSafe(diskCacheIo),
-            cacheFilePath(), res);
+        if (!launchDisk(1, { spawnDaemon(&diskReadWorker,
+                ThreadSafe!DiskCacheIo.assumeThreadSafe(diskCacheIo), cacheFilePath(), res); }))
+            return none;
         DiskReadResult r;
         if (!awaitDisk(res, r) || !r.ok || r.text is null) return none;
         try
@@ -324,8 +364,9 @@ final class Authentication
         jsonSet(obj, "refresh_after_unix_ms", JSONValue(token.refreshAfterWall));
         auto res = Chan!bool.make;
         // Best-effort: a failed or overrunning write only loses the cache.
-        spawnDaemon(&diskWriteWorker, ThreadSafe!DiskCacheIo.assumeThreadSafe(diskCacheIo),
-            cacheFilePath(), obj.toString, res);
+        if (!launchDisk(2, { spawnDaemon(&diskWriteWorker,
+                ThreadSafe!DiskCacheIo.assumeThreadSafe(diskCacheIo), cacheFilePath(), obj.toString, res); }))
+            return;
         bool ok;
         awaitDisk(res, ok);
     }
