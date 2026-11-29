@@ -121,7 +121,10 @@ final class Transport
     private Lock _closeLock;
     // Job leases registered by this client's job workers, by job key.
     private Lock _leaseLock;
-    private JobLease[string] _leases;
+    // A key holds more than one lease only while activations of the same
+    // job overlap (an old handler outlives its lease); see `jobLease`.
+    private JobLease[][string] _leases;
+    private ulong _nextLeaseId;
 
     /// This transport as a value other threads may hold (`spawn` arguments).
     ThreadSafe!Transport threadSafe()
@@ -216,24 +219,41 @@ final class Transport
     /// commands sent through this client for that key then carry the token
     /// (unless the body sets one) and are retried per the lease
     /// (camunda/orchestration-cluster-api-dlang#84). Job workers register
-    /// the jobs they activate and forget them once settled.
-    void registerJobLease(string jobKey, JobLease lease)
+    /// the jobs they activate and forget them once settled. Returns the
+    /// lease id, which `forgetJobLease` takes.
+    ulong registerJobLease(string jobKey, JobLease lease)
     {
-        _leaseLock.run({ _leases[jobKey] = lease; });
+        return _leaseLock.run({
+            lease.id = ++_nextLeaseId;
+            _leases[jobKey] ~= lease;
+            return lease.id;
+        });
     }
 
-    /// Drop the lease of `jobKey` (see `registerJobLease`).
-    void forgetJobLease(string jobKey)
+    /// Drop the lease `id` of `jobKey` (the id `registerJobLease` returned).
+    /// Another activation's lease of the same job is kept.
+    void forgetJobLease(string jobKey, ulong id)
     {
-        _leaseLock.run({ _leases.remove(jobKey); });
+        _leaseLock.run({
+            auto p = jobKey in _leases;
+            if (p is null) return;
+            JobLease[] kept;
+            foreach (l; *p) if (l.id != id) kept ~= l;
+            if (kept.length) *p = kept;
+            else _leases.remove(jobKey);
+        });
     }
 
     /// The lease registered for `jobKey`, or `JobLease.init` (no token, no
-    /// known deadline).
+    /// known deadline). While two activations of the job are registered
+    /// (an old handler still runs after its lease ran out), a command sent
+    /// by key cannot tell which one it belongs to: `JobLease.init` then, so
+    /// it never borrows the newer activation's token or deadline.
     JobLease jobLease(string jobKey)
     {
         return _leaseLock.run({
-            if (auto p = jobKey in _leases) return *p;
+            if (auto p = jobKey in _leases)
+                if (p.length == 1) return (*p)[0];
             return JobLease.init;
         });
     }
@@ -340,8 +360,19 @@ final class Transport
         const commandRetry = lease.hasCommandRetry ? lease.commandRetry : _config.jobCommandRetry;
         const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
         uint attempt;
+        bool unknownSeen; // an earlier attempt's outcome was unknown
+        Exception last;
         for (;;)
         {
+            // Re-check the lease bound when the retry is due (a slow sleep
+            // or clock jump must not send it late).
+            if (attempt > 0 && !jobCommandRetryAllowedAt(kind, fenced, unknownSeen, commandRetry,
+                    _clock.nowMs, deadline))
+            {
+                jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
+                noteJobCommandFailure(last, key, true);
+                throw last;
+            }
             attempt++;
             try return once();
             catch (Exception e)
@@ -353,14 +384,20 @@ final class Transport
                 }
                 const delay = backoffDelayMs(_config.retry, attempt - 1);
                 const retry = shouldRetryJobCommand(e, kind, fenced, commandRetry,
-                    _clock.nowMs + delay, deadline);
+                    _clock.nowMs + delay, deadline, unknownSeen);
+                if (isUnknownOutcome(e)) unknownSeen = true;
                 if (!retry || attempt >= maxAttempts)
                 {
+                    // Warn once when the command may have landed: after
+                    // exhausted retries, or when the rule stops retrying.
                     if (retry)
                         jobCommandLog(_config.logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, attempt));
-                    noteJobCommandFailure(e, key);
+                    else if (unknownSeen && !cast(RequestAbandonedException) e)
+                        jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
+                    noteJobCommandFailure(e, key, unknownSeen);
                     throw e;
                 }
+                last = e;
                 _clock.sleep(delay);
             }
         }
@@ -616,6 +653,8 @@ struct JobLease
     /// The job-command retry settings of the worker that registered the
     /// lease (they take precedence over the client's for this job).
     JobCommandRetryConfig commandRetry;
+    /// Set by `registerJobLease`: identifies this activation's lease.
+    ulong id;
 }
 
 /// Whether a job command body carries a non-empty `jobLeaseToken`.
@@ -702,15 +741,31 @@ void logDoneOnRetry(LogLevel configured, string jobKey, JobCommandKind kind, Exc
             ~ " retry got 404: the first attempt landed or the job is gone; treated as done");
 }
 
-// The last job command that failed on this thread (thread-local), so a job
-// worker can tell a handler's own failure from an SDK job command's.
-private Exception lastJobCommandFailure;
-private string lastJobCommandFailureKey;
-
-private void noteJobCommandFailure(Exception e, string jobKey)
+// The job commands that failed recently on this thread (thread-local), so
+// a job worker can tell a handler's own failure from an SDK job command's,
+// even when the handler caught one and a later one failed too. Bounded.
+private struct JobCommandFailure
 {
-    lastJobCommandFailure = e;
-    lastJobCommandFailureKey = jobKey;
+    Exception error;
+    string jobKey;
+    bool unknown;
+}
+private JobCommandFailure[] recentJobCommandFailures;
+private enum maxRecentJobCommandFailures = 32;
+
+private void noteJobCommandFailure(Exception e, string jobKey, bool unknown)
+{
+    if (recentJobCommandFailures.length >= maxRecentJobCommandFailures)
+        recentJobCommandFailures = recentJobCommandFailures[1 .. $].dup;
+    recentJobCommandFailures ~= JobCommandFailure(e, jobKey, unknown);
+}
+
+private const(JobCommandFailure)* findJobCommandFailure(const Exception e, string jobKey)
+{
+    if (e is null) return null;
+    foreach_reverse (ref f; recentJobCommandFailures)
+        if (f.error is e && f.jobKey == jobKey) return &f;
+    return null;
 }
 
 /// Whether `e` was thrown, on this thread, by a job command
@@ -718,7 +773,22 @@ private void noteJobCommandFailure(Exception e, string jobKey)
 /// worker never turns such an error into `failJob` for that job.
 bool isJobCommandFailureFor(const Exception e, string jobKey)
 {
-    return e !is null && e is lastJobCommandFailure && lastJobCommandFailureKey == jobKey;
+    return findJobCommandFailure(e, jobKey) !is null;
+}
+
+/// Whether `e` is such a job command failure (see `isJobCommandFailureFor`)
+/// whose outcome is unknown: some attempt may have been applied.
+bool isUnknownJobCommandFailureFor(const Exception e, string jobKey)
+{
+    auto f = findJobCommandFailure(e, jobKey);
+    return f !is null && f.unknown;
+}
+
+/// Forget this thread's recorded job command failures (a job worker calls
+/// it before each job, so the record never outlives a handler).
+void clearJobCommandFailures()
+{
+    recentJobCommandFailures = null;
 }
 
 /// A job command (`POST /jobs/{key}/completion|failure|error`). Job
@@ -1541,4 +1611,42 @@ unittest
         t.close();
     }
     assert(fetches == 1, "fetches: " ~ fetches.to!string);
+}
+
+// #84: overlapping activations of one job keep separate leases: a command
+// by key borrows neither while both are registered, and forgetting one
+// keeps the other.
+unittest
+{
+    auto t = new Transport(CamundaOptions.create.withKey("CAMUNDA_AUTH_STRATEGY", "NONE"));
+    scope (exit) t.close();
+    JobLease a, b;
+    a.token = "old";
+    b.token = "new";
+    const ida = t.registerJobLease("1", a);
+    assert(t.jobLease("1").token == "old");
+    const idb = t.registerJobLease("1", b);
+    assert(t.jobLease("1").token == "" && t.jobLease("1").deadlineMs == long.max);
+    t.forgetJobLease("1", ida);
+    assert(t.jobLease("1").token == "new");
+    t.forgetJobLease("1", ida);
+    assert(t.jobLease("1").token == "new");
+    t.forgetJobLease("1", idb);
+    assert(t.jobLease("1").token == "");
+}
+
+// #84: a handler that catches one job command failure and later hits
+// another still has the first recognised as an SDK command failure.
+unittest
+{
+    clearJobCommandFailures();
+    auto a = new Exception("a");
+    auto b = new Exception("b");
+    noteJobCommandFailure(a, "A", true);
+    noteJobCommandFailure(b, "B", false);
+    assert(isJobCommandFailureFor(a, "A") && isUnknownJobCommandFailureFor(a, "A"));
+    assert(isJobCommandFailureFor(b, "B") && !isUnknownJobCommandFailureFor(b, "B"));
+    assert(!isJobCommandFailureFor(a, "B"));
+    clearJobCommandFailures();
+    assert(!isJobCommandFailureFor(a, "A"));
 }

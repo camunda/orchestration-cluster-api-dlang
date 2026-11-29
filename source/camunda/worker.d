@@ -353,7 +353,7 @@ struct Job
     JSONValue customHeaders() const { return raw.customHeaders; }
     string leaseToken() const
     {
-        return raw.has_jobLeaseToken ? raw.jobLeaseToken.value : null;
+        return leaseTokenOf(raw);
     }
     Clock clock() { return _clock; }
     /// The worker's client, for calls the handler makes itself.
@@ -489,7 +489,8 @@ final class JobWorker
         import camunda.contract : BackpressureState, RpcKind, WorkerSlotState,
             isBackpressureStatus, retryDelayMs, usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
-            jobCommandLog, retriesExhaustedMessage, shouldRetryJobCommand;
+            jobCommandLog, jobCommandRetryAllowedAt, retriesExhaustedMessage, shouldRetryJobCommand,
+            unknownOutcomeMessage;
         import camunda.transport : JobLease, logDoneOnRetry;
         import std.algorithm.comparison : max, min;
         ctl.restart();
@@ -511,13 +512,18 @@ final class JobWorker
         const logLevel = transport.config.logLevel;
         // Jobs whose lease this run registered on the transport; dropped as
         // they settle, and the rest when `run` returns.
-        long[string] leased; // key -> deadline (monotonic)
-        scope (exit) foreach (k; leased.keys) transport.forgetJobLease(k);
-        void forget(string key)
+        // By lease id: activations of the same job may overlap (an old
+        // handler outlives its lease), and each keeps its own lease.
+        struct Leased { string key; long deadlineMs; }
+        Leased[ulong] leased;
+        scope (exit) foreach (id, l; leased) transport.forgetJobLease(l.key, id);
+        void forget(ulong leaseId)
         {
-            if (!key.length) return;
-            leased.remove(key);
-            transport.forgetJobLease(key);
+            if (auto l = leaseId in leased)
+            {
+                transport.forgetJobLease(l.key, leaseId);
+                leased.remove(leaseId);
+            }
         }
         long activationSentMs;
         // Slot accounting and the activation AIMD limit follow the
@@ -585,9 +591,9 @@ final class JobWorker
             live++;
             ctl.poolGrew(live + retiring);
         }
-        void settled(JobAction.Kind kind, string key = null)
+        void settled(JobAction.Kind kind, ulong leaseId = 0)
         {
-            forget(key);
+            forget(leaseId);
             slots.releaseSlots(1);
             final switch (kind)
             {
@@ -606,7 +612,7 @@ final class JobWorker
             {
                 inFlight.remove(tag);
                 ctl.count!"actionFailures";
-                forget(p.command.jobKey);
+                forget(p.command.leaseId);
                 slots.releaseSlots(1);
             }
         }
@@ -623,10 +629,12 @@ final class JobWorker
             try
             {
                 const timeout = max(30_000, config.requestTimeoutMs + 10_000);
+                // Before submitting: the local lease bound (sent + timeout)
+                // must never be later than the engine's deadline.
+                activationSentMs = clock.nowMs;
                 transport.submitJson("POST", "/jobs/activation", activationBody(slots.requestedBatchSize(aimd.currentLimit)), sink,
                     activationTag, true, timeout);
                 activating = true;
-                activationSentMs = clock.nowMs;
             }
             catch (Exception e) activationFailed();
         }
@@ -655,7 +663,7 @@ final class JobWorker
                 foreach (j; jobs)
                 {
                     auto a = ActivatedJobResult.fromJson(j);
-                    if (!a.has_jobLeaseToken || !a.jobLeaseToken.value.length)
+                    if (!leaseTokenOf(a).length)
                     {
                         // The server ignored the lease request: hand out
                         // nothing and stop, as these jobs cannot be settled
@@ -680,22 +688,23 @@ final class JobWorker
                 // wall-clock; the local bound (activation sent + timeout) is
                 // never later than the true one.
                 auto a = ActivatedJobResult.fromJson(j);
+                ulong leaseId;
                 if (a.has_jobKey && a.jobKey.value.length)
                 {
                     JobLease l;
-                    if (a.has_jobLeaseToken) l.token = a.jobLeaseToken.value;
+                    l.token = leaseTokenOf(a);
                     l.deadlineMs = activationSentMs + config.jobTimeoutMs;
                     l.hasCommandRetry = true;
                     l.commandRetry = commandRetry;
                     if (a.has_deadline && a.deadline > 0)
                         l.deadlineMs = min(l.deadlineMs, clock.nowMs + (a.deadline - clock.nowWallMs));
-                    transport.registerJobLease(a.jobKey.value, l);
-                    leased[a.jobKey.value] = l.deadlineMs;
+                    leaseId = transport.registerJobLease(a.jobKey.value, l);
+                    leased[leaseId] = Leased(a.jobKey.value, l.deadlineMs);
                 }
                 busy++;
                 // The parsed response is dropped below; each job subtree
                 // goes to exactly one handler thread.
-                tickets.put(Ticket(false, assumeIsolated(j)));
+                tickets.put(Ticket(false, assumeIsolated(j), leaseId));
             }
             if (!jobs.length && config.pollIntervalMs > 0)
                 nextActivationMs = clock.nowMs + config.pollIntervalMs;
@@ -715,24 +724,24 @@ final class JobWorker
                 busy--;
                 live--;
                 ctl.count!"handlerAborts";
-                settled(JobAction.Kind.leave, ev.command.jobKey);
+                settled(JobAction.Kind.leave, ev.command.leaseId);
                 ctl.poolShrank(live + retiring, 0);
                 return;
             case Event.Kind.handled:
                 busy--;
                 if (ev.command.kind == JobAction.Kind.leave || !ev.command.path.length)
                 {
-                    if (ev.command.kind == JobAction.Kind.leave) settled(JobAction.Kind.leave, ev.command.jobKey);
+                    if (ev.command.kind == JobAction.Kind.leave) settled(JobAction.Kind.leave, ev.command.leaseId);
                     else
                     {
                         // The command could not even be built (counted by the handler).
-                        forget(ev.command.jobKey);
+                        forget(ev.command.leaseId);
                         slots.releaseSlots(1);
                     }
                     return;
                 }
                 auto fresh = Pending(ev.command);
-                fresh.deadlineMs = leased.get(ev.command.jobKey, long.max);
+                if (auto l = ev.command.leaseId in leased) fresh.deadlineMs = l.deadlineMs;
                 send(nextTag++, fresh);
                 return;
             case Event.Kind.http:
@@ -751,7 +760,7 @@ final class JobWorker
                 {
                     transport.checked(ev.http);
                     transport.recordOutcome(null);
-                    settled(pending.command.kind, key);
+                    settled(pending.command.kind, pending.command.leaseId);
                 }
                 catch (Exception e)
                 {
@@ -763,15 +772,15 @@ final class JobWorker
                         transport.recordOutcome(null);
                         logDoneOnRetry(logLevel, key, kind, e);
                         ctl.count!"doneOnRetry";
-                        forget(key);
+                        forget(pending.command.leaseId);
                         slots.releaseSlots(1);
                         return;
                     }
-                    if (isUnknownOutcome(e)) pending.unknownSeen = true;
                     long delay = backoffDelayMs(retry, pending.attempts - 1);
                     version (unittest) if (fixedRetryDelayMs >= 0) delay = fixedRetryDelayMs;
                     const again = shouldRetryJobCommand(e, kind, pending.command.fenced, commandRetry,
-                        clock.nowMs + delay, pending.deadlineMs);
+                        clock.nowMs + delay, pending.deadlineMs, pending.unknownSeen);
+                    if (isUnknownOutcome(e)) pending.unknownSeen = true;
                     if (again && pending.attempts < maxAttempts)
                     {
                         // Like the blocking path, only a command given up
@@ -792,7 +801,7 @@ final class JobWorker
                     else if (reportCommandFailure(pending.command.path, e, warnEnabled(logLevel)))
                         ctl.count!"outcomeUnknown";
                     else ctl.count!"actionFailures";
-                    forget(key);
+                    forget(pending.command.leaseId);
                     slots.releaseSlots(1);
                 }
                 return;
@@ -816,6 +825,18 @@ final class JobWorker
                 {
                     auto p = retrying[tag];
                     retrying.remove(tag);
+                    // Re-check the lease bound at dispatch: a late loop
+                    // must not send an unfenced retry past it.
+                    if (!jobCommandRetryAllowedAt(commandKind(p.command.kind), p.command.fenced,
+                            p.unknownSeen, commandRetry, now, p.deadlineMs))
+                    {
+                        jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
+                            commandKind(p.command.kind), p.attempts));
+                        ctl.count!"outcomeUnknown";
+                        forget(p.command.leaseId);
+                        slots.releaseSlots(1);
+                        continue;
+                    }
                     send(tag, p);
                 }
             // Join retirees that have exited (they left their slot already).
@@ -995,6 +1016,7 @@ private struct Ticket
 {
     bool retire;
     Isolated!JSONValue job;
+    ulong leaseId; // the job's lease on the transport (0: none)
 }
 
 /// The engine call that settles a job once its handler returned (none for
@@ -1006,6 +1028,7 @@ private struct Command
     string body_;
     string jobKey;
     bool fenced; // carries a job lease token
+    ulong leaseId; // the activation's lease on the transport (0: none)
 }
 
 /// The job command a `JobAction.Kind` sends (`leave` sends none).
@@ -1084,18 +1107,27 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             Event aborted;
             aborted.kind = Event.Kind.aborted;
             aborted.command.jobKey = jobKeyOf(job);
+            aborted.command.leaseId = t.leaseId;
             events.put(aborted);
         }
         job.raw = ActivatedJobResult.fromJson(t.job.take);
         job._clock = c.clock;
         job._client = client;
         job._control = control;
+        import camunda.transport : clearJobCommandFailures;
+        clearJobCommandFailures();
         JobAction action;
         try action = handler(job, context);
         catch (Exception e)
         {
-            import camunda.transport : isJobCommandFailureFor;
-            if (isJobCommandFailureFor(e, jobKeyOf(job)))
+            import camunda.transport : isJobCommandFailureFor, isUnknownJobCommandFailureFor;
+            if (isUnknownJobCommandFailureFor(e, jobKeyOf(job)))
+            {
+                // The command may have landed (warned once by the client).
+                ctl.count!"outcomeUnknown";
+                action = JobAction.leave();
+            }
+            else if (isJobCommandFailureFor(e, jobKeyOf(job)))
             {
                 // The SDK's own job command for this job failed (it was
                 // already retried per the job-command rule): never answer
@@ -1118,7 +1150,9 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             ctl.count!"actionFailures";
             done.command = Command(JobAction.Kind.complete); // no path: the dispatcher drops the job
             done.command.jobKey = jobKeyOf(job);
+            done.command.leaseId = t.leaseId;
         }
+        done.command.leaseId = t.leaseId;
         reported = true;
         events.put(done);
     }
@@ -1133,6 +1167,16 @@ private string jobKeyOf(const ref Job job)
 /// Log a failed job command at warn level (no stack trace). Returns
 /// whether its outcome is unknown (it may have been applied). No `failJob`
 /// follows either way.
+/// The job lease token of an activated job: only a non-empty string counts
+/// (`jobLeaseToken: null` means the job is not fenced).
+private string leaseTokenOf(const ActivatedJobResult a)
+{
+    if (a.raw.type != JSONType.object) return null;
+    if (auto p = "jobLeaseToken" in a.raw.objectNoRef)
+        if (p.type == JSONType.string) return p.str;
+    return null;
+}
+
 private bool reportCommandFailure(string path, Exception e, bool warn)
 {
     import camunda.retry : isUnknownOutcome;
@@ -1915,6 +1959,26 @@ unittest
     summary = scriptedCommandRun([400], 1, Act.clientComplete, leasedJob, s);
     assert(summary == "1 0 1", summary);
     assert(s.failed == 0 && s.handlerExceptions == 0 && s.actionFailures == 1, format("%s", s));
+}
+
+// #84: a handler-issued unfenced failJob whose outcome is unknown (504,
+// retries off) counts as outcome unknown, not as an action failure. (The
+// client warns on the handler thread, which the log capture cannot see.)
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 1, Act.clientFail, plainJob, s);
+    assert(summary == "1 0 0", summary);
+    assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
+}
+
+// #84: `jobLeaseToken: null` is not a lease token (the job is unfenced).
+unittest
+{
+    assert(leaseTokenOf(ActivatedJobResult.fromJson(parseJSON(`{"jobKey":"1","jobLeaseToken":null}`))) is null);
+    assert(leaseTokenOf(ActivatedJobResult.fromJson(parseJSON(`{"jobKey":"1"}`))) is null);
+    assert(leaseTokenOf(ActivatedJobResult.fromJson(parseJSON(`{"jobKey":"1","jobLeaseToken":"t"}`))) == "t");
 }
 
 // #84: precedence of the unfenced retry switch: per worker, then explicit

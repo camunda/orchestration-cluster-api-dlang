@@ -96,15 +96,29 @@ enum JobCommandKind { complete, fail, throwError }
 ///
 /// `retryAtMs` and `leaseDeadlineMs` are on the same (monotonic) clock.
 bool shouldRetryJobCommand(Exception err, JobCommandKind kind, bool fenced,
-    const ref JobCommandRetryConfig cfg, long retryAtMs, long leaseDeadlineMs)
+    const ref JobCommandRetryConfig cfg, long retryAtMs, long leaseDeadlineMs, bool unknownSeen = false)
 {
     if (cast(RequestAbandonedException) err) return false;
-    if (isJobCommandRetryable(err)) return true;
-    if (!isUnknownOutcome(err)) return false;
-    if (kind == JobCommandKind.complete || fenced) return true;
+    const notApplied = isJobCommandRetryable(err);
+    if (!notApplied && !isUnknownOutcome(err)) return false;
+    // A not-applied answer proves only that this attempt was not applied:
+    // after an unknown outcome the command stays under the lease bound.
+    return jobCommandRetryAllowedAt(kind, fenced, unknownSeen || !notApplied, cfg,
+        retryAtMs, leaseDeadlineMs);
+}
+
+/// Whether a retry of a job command that failed with a retryable error may
+/// be sent at `atMs`. `unknownSeen`: some attempt's outcome was unknown.
+/// Only an unfenced `failJob` / `throwError` after an unknown outcome is
+/// bounded (see `shouldRetryJobCommand`); callers re-check this when the
+/// retry is due, so a late dispatch is dropped.
+bool jobCommandRetryAllowedAt(JobCommandKind kind, bool fenced, bool unknownSeen,
+    const ref JobCommandRetryConfig cfg, long atMs, long leaseDeadlineMs)
+{
+    if (!unknownSeen || kind == JobCommandKind.complete || fenced) return true;
     if (cfg.unfencedFailAndError != UnfencedJobCommandRetry.withinLease) return false;
     if (leaseDeadlineMs == long.max) return false;
-    return retryAtMs < leaseDeadlineMs - cfg.leaseMarginMs;
+    return atMs < leaseDeadlineMs - cfg.leaseMarginMs;
 }
 
 /// Whether a failure of a job command's retry (attempt 2 or later) means
@@ -125,6 +139,18 @@ string retriesExhaustedMessage(string jobKey, JobCommandKind kind, uint attempts
     static immutable names = ["completeJob", "failJob", "throwError"];
     return "job " ~ jobKey ~ ": " ~ names[kind] ~ " outcome unknown after " ~ attempts.to!string
         ~ " attempts; the job will time out and be re-activated";
+}
+
+/// The warning when the job-command rule stops retrying a command whose
+/// outcome is unknown (an unfenced fail/error past its lease bound, or with
+/// retries off).
+string unknownOutcomeMessage(string jobKey, JobCommandKind kind, uint attempts)
+{
+    import std.conv : to;
+    static immutable names = ["completeJob", "failJob", "throwError"];
+    return "job " ~ jobKey ~ ": " ~ names[kind] ~ " outcome unknown after " ~ attempts.to!string
+        ~ " attempt(s) and not retried (unfenced, outside the lease bound); the job will time out"
+        ~ " and be re-activated if it did not land";
 }
 
 /// Whether `configured` lets a message of `level` through.
@@ -373,7 +399,16 @@ unittest
             assert(shouldRetryJobCommand(unknown, k, false, within, 57_999, 60_000));
             assert(!shouldRetryJobCommand(unknown, k, false, within, 58_000, 60_000));
             assert(!shouldRetryJobCommand(unknown, k, false, within, 0, long.max));
+            // Not applied after an earlier unknown outcome: still bounded.
+            assert(shouldRetryJobCommand(notApplied, k, false, within, 57_999, 60_000, true));
+            assert(!shouldRetryJobCommand(notApplied, k, false, within, 58_000, 60_000, true));
+            assert(!shouldRetryJobCommand(notApplied, k, false, off, 0, 60_000, true));
+            assert(shouldRetryJobCommand(notApplied, k, true, off, 0, 60_000, true));
+            // Re-checked at dispatch.
+            assert(!jobCommandRetryAllowedAt(k, false, true, within, 58_000, 60_000));
+            assert(jobCommandRetryAllowedAt(k, false, false, within, 99_000, 60_000));
         }
+        assert(shouldRetryJobCommand(notApplied, complete, false, off, 0, 60_000, true));
         assert(!shouldRetryJobCommand(new ApiException(400, ""), complete, true, within, 0, 60_000));
         assert(!shouldRetryJobCommand(new RequestAbandonedException("closed"), complete, true, off, 0, long.max));
     }
