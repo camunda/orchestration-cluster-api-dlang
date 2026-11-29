@@ -1121,3 +1121,218 @@ unittest
     assert(ch.takeFor(r, 2_000) && r.tag == 7 && r.error.length, "the request was not ended");
     foreach (e; dirEntries(dir, SpanMode.shallow)) assert(false, "cache written after close: " ~ e.name);
 }
+
+// A hung OAuth disk cache (camunda/orchestration-cluster-api-dlang#82):
+// a read or write that blocks costs token preparation at most
+// `diskCacheTimeoutMs`, after which the cache is skipped and a fresh token
+// is fetched; and `close` returns promptly while one is stuck mid-I/O.
+version (unittest) private final class BlockingCacheIo : DiskCacheIo
+{
+    import core.atomic : atomicLoad, atomicOp, atomicStore;
+    private shared bool blockReads, blockWrites, released;
+    private shared int reads, writes;
+    private Chan!int idle;
+    this(bool r, bool w) { blockReads = r; blockWrites = w; idle = Chan!int.make; }
+    private void hang() { while (!atomicLoad(released)) { int v; idle.takeFor(v, 5); } }
+    void release() { atomicStore(released, true); }
+    override string read(string path) { atomicOp!"+="(reads, 1); if (atomicLoad(blockReads)) hang(); return null; }
+    override void write(string path, string text) { atomicOp!"+="(writes, 1); if (atomicLoad(blockWrites)) hang(); }
+}
+
+unittest
+{
+    import camunda.safeio : monoNowMs;
+    import std.conv : to;
+    foreach (blockRead; [true, false])
+    {
+        auto t = new Transport(CamundaOptions.create
+            .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+            .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+            .withKey("CAMUNDA_CLIENT_ID", "id")
+            .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+            .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+            .withKey("CAMUNDA_OAUTH_CACHE_DIR", "unused-cache-dir"));
+        auto io = new BlockingCacheIo(blockRead, !blockRead);
+        scope (exit) io.release();
+        t.auth.diskCacheIo = io;
+        t.auth.diskCacheTimeoutMs = 200;
+        int fetches;
+        t.auth.tokenPerformOverride = (HttpRequest) {
+            ++fetches;
+            HttpResponse r;
+            r.status = 200;
+            r.body_ = `{"access_token":"tok","expires_in":3600}`;
+            return r;
+        };
+        // Token preparation completes within the bound despite the hang.
+        auto start = monoNowMs;
+        assert(t.auth.headers()["Authorization"] == "Bearer tok");
+        auto took = monoNowMs - start;
+        assert(took < 2_000, "token preparation took " ~ took.to!string ~ " ms");
+        assert(fetches == 1);
+        // The overrunning cache is skipped from now on: no second stuck thread.
+        t.auth.forgetCachedToken();
+        start = monoNowMs;
+        t.auth.headers();
+        assert(monoNowMs - start < 1_000);
+        assert(fetches == 2);
+        import core.atomic : atomicLoad;
+        // Blocked read: one read. Blocked write: one read, one write.
+        assert(atomicLoad(io.reads) + atomicLoad(io.writes) == (blockRead ? 1 : 2));
+        t.close();
+    }
+
+    // `close` returns promptly while a cache read is stuck mid-I/O.
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", "unused-cache-dir"));
+    auto io = new BlockingCacheIo(true, true);
+    scope (exit) io.release();
+    t.auth.diskCacheIo = io;
+    t.auth.diskCacheTimeoutMs = 60_000;
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/1/completion", "{}", ChanSink.of(ch), 9);
+    import core.atomic : atomicLoad;
+    const deadline = monoNowMs + 10_000;
+    while (atomicLoad(io.reads) == 0 && monoNowMs < deadline) { int v; Chan!int.make.takeFor(v, 5); }
+    assert(atomicLoad(io.reads) == 1, "the cache read did not start");
+    const start = monoNowMs;
+    t.close();
+    const took = monoNowMs - start;
+    assert(took < 2_000, "close took " ~ took.to!string ~ " ms");
+    HttpResult r;
+    assert(ch.takeFor(r, 2_000) && r.tag == 9 && r.error.length, "the request was not ended");
+}
+
+// `close` during a blocked cache write fails the token preparation instead
+// of returning the fetched token after shutdown.
+unittest
+{
+    import camunda.safeio : monoNowMs;
+    import core.atomic : atomicLoad;
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", "unused-cache-dir"));
+    auto io = new BlockingCacheIo(false, true);
+    scope (exit) io.release();
+    t.auth.diskCacheIo = io;
+    t.auth.diskCacheTimeoutMs = 60_000;
+    t.auth.tokenPerformOverride = (HttpRequest) {
+        HttpResponse r;
+        r.status = 200;
+        r.body_ = `{"access_token":"tok","expires_in":3600}`;
+        return r;
+    };
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/1/completion", "{}", ChanSink.of(ch), 11);
+    const deadline = monoNowMs + 10_000;
+    while (atomicLoad(io.writes) == 0 && monoNowMs < deadline) { int v; Chan!int.make.takeFor(v, 5); }
+    assert(atomicLoad(io.writes) == 1, "the cache write did not start");
+    t.close();
+    HttpResult r;
+    assert(ch.takeFor(r, 2_000) && r.tag == 11 && r.error.length, "the request was not ended with an error");
+}
+
+// `close` during a cache read that then returns a valid token fails the
+// token preparation instead of returning the cached token after shutdown.
+version (unittest) private final class ClosingReadCacheIo : DiskCacheIo
+{
+    Authentication auth;
+    override string read(string path)
+    {
+        auth.close();
+        return `{"access_token":"disk-tok","refresh_after_unix_ms":9999999999999}`;
+    }
+    override void write(string path, string text) {}
+}
+
+unittest
+{
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", "unused-cache-dir"));
+    auto io = new ClosingReadCacheIo;
+    io.auth = t.auth;
+    t.auth.diskCacheIo = io;
+    t.auth.diskCacheTimeoutMs = 60_000;
+    bool threw;
+    try t.auth.headers();
+    catch (CamundaException) threw = true;
+    assert(threw, "a token read from disk was returned after close");
+    t.close();
+}
+
+// A cache worker that cannot be launched only loses the cache: a failed
+// read launch is a miss, a failed write launch still returns the token.
+unittest
+{
+    import core.atomic : atomicLoad;
+    foreach (kind; [1, 2])
+    {
+        auto t = new Transport(CamundaOptions.create
+            .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+            .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+            .withKey("CAMUNDA_CLIENT_ID", "id")
+            .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+            .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+            .withKey("CAMUNDA_OAUTH_CACHE_DIR", "unused-cache-dir"));
+        auto io = new BlockingCacheIo(false, false);
+        t.auth.diskCacheIo = io;
+        t.auth.failDiskLaunch = kind;
+        t.auth.tokenPerformOverride = (HttpRequest) {
+            HttpResponse r;
+            r.status = 200;
+            r.body_ = `{"access_token":"tok","expires_in":3600}`;
+            return r;
+        };
+        assert(t.auth.headers()["Authorization"] == "Bearer tok");
+        assert(atomicLoad(io.reads) == (kind == 1 ? 0 : 1));
+        assert(atomicLoad(io.writes) == 0);
+        t.close();
+    }
+}
+
+// A healthy disk cache behaves as before: a token written by one client is
+// read back by the next without a second fetch.
+unittest
+{
+    import std.conv : to;
+    import std.file : mkdirRecurse, rmdirRecurse;
+    import std.process : thisProcessID;
+    const dir = "oauth-cache-healthy-" ~ thisProcessID.to!string;
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    int fetches;
+    foreach (i; 0 .. 2)
+    {
+        auto t = new Transport(CamundaOptions.create
+            .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+            .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+            .withKey("CAMUNDA_CLIENT_ID", "id")
+            .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+            .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+            .withKey("CAMUNDA_OAUTH_CACHE_DIR", dir));
+        t.auth.tokenPerformOverride = (HttpRequest) {
+            ++fetches;
+            HttpResponse r;
+            r.status = 200;
+            r.body_ = `{"access_token":"disk-tok","expires_in":3600}`;
+            return r;
+        };
+        assert(t.auth.headers()["Authorization"] == "Bearer disk-tok");
+        t.close();
+    }
+    assert(fetches == 1, "fetches: " ~ fetches.to!string);
+}
