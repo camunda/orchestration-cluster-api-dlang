@@ -11,8 +11,9 @@ module camunda.curlio;
 @safe:
 
 import camunda.http;
-import camunda.safeio : ThreadSafe, daemonExits, monoNowMs, ownText;
+import camunda.safeio : ThreadSafe, monoNowMs, ownText;
 import core.stdc.config : c_long;
+import core.atomic : atomicLoad, atomicStore;
 
 package(camunda):
 
@@ -111,6 +112,13 @@ private extern (C) size_t onHeaderLine(const(char)* ptr, size_t size, size_t n, 
     return size * n;
 }
 
+/// Set once the program's module destructors run. An idle I/O thread
+/// then stays parked instead of exiting: a thread that exits while
+/// druntime tears down its thread list crashes the process at exit.
+private shared bool runtimeEnding;
+
+shared static ~this() { atomicStore(runtimeEnding, true); }
+
 /// The I/O thread of `engineRef` (started by `HttpEngine.submit`).
 void ioLoop(ThreadSafe!HttpEngine engineRef)
 {
@@ -142,8 +150,6 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
         foreach (w; waiting) deliver(w, r);
         unpublished = true;
         foreach (w; engine.crashed()) deliver(w, r);
-        // Exiting during shutdown would crash the process: park instead.
-        if (!daemonExits.claim()) daemonExits.park();
     }
 }
 
@@ -198,13 +204,9 @@ private void ioRun(HttpEngine engine, CURLM* multi, ref Transfer[size_t] active,
         waiting = later;
         if (!active.length && !waiting.length)
         {
-            // The exit is claimed first: once the program shuts down
-            // (`fenceDaemonExits`), an idle I/O thread keeps running instead,
-            // and shutdown joins any thread that claimed before it.
-            if (monoNowMs - idleSince >= HttpEngine.idleExitMs && daemonExits.claim())
+            if (monoNowMs - idleSince >= HttpEngine.idleExitMs && !atomicLoad(runtimeEnding))
             {
                 if (engine.detach()) return;
-                daemonExits.release();
                 waiting ~= engine.pendingAfterDetach;
                 continue;
             }

@@ -1361,15 +1361,6 @@ version (unittest)
         ctl.get.stop();
         relay.put(summary);
     }
-
-    /// `stopWhenDone`, but stop the worker anyway after `ms`.
-    private void stopWhenDoneWithin(Chan!string done, Chan!string relay, ThreadSafe!WorkerControl ctl, long ms)
-    {
-        string summary;
-        if (!done.takeFor(summary, ms)) summary = "timeout";
-        ctl.get.stop();
-        relay.put(summary);
-    }
 }
 
 // The worker holds at most maxJobsActive jobs, handles them on its handler
@@ -1532,9 +1523,7 @@ version (unittest)
         ]);
         auto worker = client.createJobWorker(JobWorkerConfig.create("t").maxJobs(1).threads(1));
         worker.config.pollIntervalMs = 10;
-        // Bounded: if the worker never settles (a regression), stop it after
-        // a deadline so the assertions on the final counts fail fast.
-        auto stopper = spawn(&stopWhenDoneWithin, done, relay, worker.control, 10_000L);
+        auto stopper = spawn(&stopWhenDone, done, relay, worker.control);
         worker.run(&completeHandler, 0);
         stopper.join();
         // Give a (wrong) retry or follow-up failJob time to arrive.
