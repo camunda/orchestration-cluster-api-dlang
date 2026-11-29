@@ -386,6 +386,9 @@ final class Transport
                 // method is the stop signal).
                 if (_prepRunning) _prep.put(Prepared.init);
             });
+            // Stop authentication: no new token wait, disk cache I/O or
+            // token request starts, so the join below waits for none.
+            _auth.close();
             // Close the engine first: it ends a token request in flight
             // (it runs on this engine), so the join below does not wait
             // for it.
@@ -1053,4 +1056,68 @@ unittest
     assert(sub !is null && sub.msg == engineClosedError);
     auto tok = collectException!CamundaException(t.auth.headers());
     assert(tok !is null && tok.msg == engineClosedError, tok is null ? "no error" : tok.msg);
+}
+
+// `close` is bounded while an OAuth token fetch is in flight with a disk
+// cache configured: it does not wait behind the fetch slot, a thread
+// waiting for that fetch gives up, and the token that arrives after close
+// is not written to the cache (camunda/orchestration-cluster-api-dlang#79).
+unittest
+{
+    import camunda.safeio : monoNowMs, spawn;
+    import std.conv : to;
+    import std.file : exists, mkdirRecurse, rmdirRecurse, dirEntries, SpanMode;
+    import std.process : thisProcessID;
+    const dir = "oauth-close-test-" ~ thisProcessID.to!string;
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", dir));
+    auto started = Chan!int.make;
+    auto idle = Chan!int.make; // never written: a sleep that needs no clock
+    // The token request ends only once authentication is closed (as the
+    // engine close ends a real one), then succeeds: the worst case for a
+    // cache write after close.
+    t.auth.tokenPerformOverride = (HttpRequest) {
+        started.put(1);
+        const deadline = monoNowMs + 10_000;
+        while (!t.auth.isClosing && monoNowMs < deadline) { int v; idle.takeFor(v, 5); }
+        HttpResponse r;
+        r.status = 200;
+        r.body_ = `{"access_token":"tok","expires_in":3600}`;
+        return r;
+    };
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/1/completion", "{}", ChanSink.of(ch), 7);
+    int v;
+    if (!started.takeFor(v, 10_000))
+    {
+        HttpResult early;
+        ch.takeFor(early, 10);
+        assert(false, "the token fetch did not start: " ~ early.error);
+    }
+    // A blocking caller now waits for the fetch slot.
+    static void waiter(ThreadSafe!Transport tt, Chan!string res)
+    {
+        try { tt.get.auth.headers(); res.put("no error"); }
+        catch (Exception e) res.put(e.msg);
+    }
+    auto res = Chan!string.make;
+    auto h = spawn(&waiter, ThreadSafe!Transport.assumeThreadSafe(t), res);
+    const start = monoNowMs;
+    t.close();
+    const took = monoNowMs - start;
+    assert(took < 2_000, "close took " ~ took.to!string ~ " ms");
+    string msg;
+    assert(res.takeFor(msg, 2_000), "the waiting caller did not give up after close");
+    h.join();
+    assert(msg == engineClosedError, msg);
+    HttpResult r;
+    assert(ch.takeFor(r, 2_000) && r.tag == 7 && r.error.length, "the request was not ended");
+    foreach (e; dirEntries(dir, SpanMode.shallow)) assert(false, "cache written after close: " ~ e.name);
 }

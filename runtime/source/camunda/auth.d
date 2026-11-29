@@ -24,12 +24,17 @@ private struct CachedToken
 
 /// Resolves and applies authentication to outgoing requests.
 ///
-/// Thread-safe: the token cache is read and refreshed under `lock`, so when a
-/// token expires one thread fetches it and the others wait for it.
+/// Thread-safe: one thread at a time holds the fetch slot to refresh the
+/// token, so when a token expires one thread fetches it and the others wait
+/// for it. After `close` no wait for the slot, disk cache read or write, or
+/// token request starts, and a waiter gives up within `fetchWaitPollMs`.
 final class Authentication
 {
     import camunda.safeio : Lock;
-    private Lock lock;       // serializes token acquisition
+    // The token fetch slot (one item when free): taken with a timed wait,
+    // so a waiter notices `close` instead of blocking behind a slow fetch.
+    private Chan!int fetchSlot;
+    private shared bool closing;
     private Lock cacheLock;  // guards `cached`/`hasCached`, held only briefly
     private AuthStrategy strategy;
     private string oauthUrl;
@@ -46,6 +51,8 @@ final class Authentication
     // The engine token requests run on; null means `defaultEngine`. A
     // `Transport` sets its own so that closing it also joins OAuth I/O.
     private HttpEngine tokenEngine;
+    // Tests only: replaces the token request.
+    package HttpResponse delegate(HttpRequest) @safe tokenPerformOverride;
 
     this(const ref CamundaConfig config, Clock clock)
     {
@@ -59,7 +66,8 @@ final class Authentication
         this.basicPassword = config.basicAuthPassword;
         this.oauthCacheDir = config.oauthCacheDir;
         this.clock = clock;
-        this.lock = new Lock;
+        this.fetchSlot = Chan!int.make;
+        this.fetchSlot.put(1);
         this.cacheLock = new Lock;
     }
 
@@ -68,6 +76,42 @@ final class Authentication
     /// Run token requests on `engine` (null: the process-wide default).
     /// Configuration: set it before the instance is shared.
     void engine(HttpEngine engine) { tokenEngine = engine; }
+
+    /// Stop authenticating: from now on a token that is not cached in
+    /// memory is not read from disk, fetched, or written to disk, and
+    /// `headers` throws `CamundaException` (`engineClosedError`) instead.
+    /// Threads waiting for another's fetch give up. Idempotent.
+    void close()
+    {
+        import core.atomic : atomicStore;
+        atomicStore(closing, true);
+    }
+
+    package bool isClosing() const
+    {
+        import core.atomic : atomicLoad;
+        return atomicLoad(closing);
+    }
+
+    private void ensureNotClosing() const
+    {
+        if (isClosing) throw new CamundaException(engineClosedError);
+    }
+
+    /// How often a thread waiting for the fetch slot checks for `close`.
+    enum long fetchWaitPollMs = 50;
+
+    private string withFetchSlot(scope string delegate() @safe f)
+    {
+        int v;
+        for (;;)
+        {
+            ensureNotClosing();
+            if (fetchSlot.takeFor(v, fetchWaitPollMs)) break;
+        }
+        scope (exit) fetchSlot.put(1);
+        return f();
+    }
 
     /// Headers to attach to an API request. Refreshes the OAuth token if needed.
     string[string] headers()
@@ -81,7 +125,7 @@ final class Authentication
             h["Authorization"] = "Basic " ~ basicToken(basicUsername, basicPassword);
             break;
         case AuthStrategy.oauth:
-            h["Authorization"] = "Bearer " ~ lock.run(&accessToken);
+            h["Authorization"] = "Bearer " ~ withFetchSlot(&accessToken);
             break;
         }
         return h;
@@ -116,13 +160,18 @@ final class Authentication
             if (hasCached && now < cached.refreshAfterMono) token = cached.token;
         });
         if (token.length) return token;
+        ensureNotClosing();
         auto disk = readDiskToken();
         if (disk.token.length && clock.nowMs() < disk.refreshAfterMono)
         {
             cacheLock.run({ cached = disk; hasCached = true; });
             return disk.token;
         }
+        ensureNotClosing();
         auto fetched = fetchToken();
+        // Closed while the request was in flight: drop the token rather
+        // than start a disk write that `close` would wait for.
+        ensureNotClosing();
         writeDiskToken(fetched);
         cacheLock.run({ cached = fetched; hasCached = true; });
         return fetched.token;
@@ -202,7 +251,8 @@ final class Authentication
         req.contentType = "application/x-www-form-urlencoded";
         req.headers["Accept"] = "application/json";
         auto engine = tokenEngine is null ? defaultEngine() : tokenEngine;
-        auto res = performTokenRequest(() => engine.perform(req));
+        auto res = performTokenRequest(() => tokenPerformOverride !is null
+            ? tokenPerformOverride(req) : engine.perform(req));
 
         if (res.status < 200 || res.status >= 300)
             throw new AuthException(format("token endpoint returned HTTP %s: %s", res.status, res.body_));
