@@ -1241,6 +1241,39 @@ unittest
     assert(ch.takeFor(r, 2_000) && r.tag == 11 && r.error.length, "the request was not ended with an error");
 }
 
+// `close` during a cache read that then returns a valid token fails the
+// token preparation instead of returning the cached token after shutdown.
+version (unittest) private final class ClosingReadCacheIo : DiskCacheIo
+{
+    Authentication auth;
+    override string read(string path)
+    {
+        auth.close();
+        return `{"access_token":"disk-tok","refresh_after_unix_ms":9999999999999}`;
+    }
+    override void write(string path, string text) {}
+}
+
+unittest
+{
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", "unused-cache-dir"));
+    auto io = new ClosingReadCacheIo;
+    io.auth = t.auth;
+    t.auth.diskCacheIo = io;
+    t.auth.diskCacheTimeoutMs = 60_000;
+    bool threw;
+    try t.auth.headers();
+    catch (CamundaException) threw = true;
+    assert(threw, "a token read from disk was returned after close");
+    t.close();
+}
+
 // A cache worker that cannot be launched only loses the cache: a failed
 // read launch is a miss, a failed write launch still returns the token.
 unittest

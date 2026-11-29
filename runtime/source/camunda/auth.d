@@ -40,6 +40,9 @@ private final class FileCacheIo : DiskCacheIo
         import std.path : dirName;
         makeDirRecurse(dirName(path));
         auto tmp = uniqueTempPath(path);
+        // Each write has its own temp file, so one left by a failed write
+        // or rename would never be reused: remove it (best effort).
+        scope (failure) try removePath(tmp); catch (Exception) {}
         writeText(tmp, text);
         renamePath(tmp, path);
     }
@@ -60,6 +63,23 @@ private string uniqueTempPath(string path)
 unittest
 {
     assert(uniqueTempPath("a") != uniqueTempPath("a"));
+}
+
+// A failed rename does not leave the write's temp file behind.
+unittest
+{
+    import std.conv : to;
+    import std.file : dirEntries, mkdirRecurse, rmdirRecurse, SpanMode;
+    import std.process : thisProcessID;
+    const dir = "oauth-cache-tmpclean-" ~ thisProcessID.to!string;
+    mkdirRecurse(dir ~ "/target/sub"); // a non-empty directory: rename onto it fails
+    scope (exit) rmdirRecurse(dir);
+    bool threw;
+    try new FileCacheIo().write(dir ~ "/target", "{}");
+    catch (Exception) threw = true;
+    assert(threw, "rename onto a non-empty directory did not fail");
+    foreach (e; dirEntries(dir, SpanMode.shallow))
+        assert(e.name == dir ~ "/target", "temp file left behind: " ~ e.name);
 }
 
 private struct DiskReadResult
@@ -257,6 +277,8 @@ final class Authentication
         if (token.length) return token;
         ensureNotClosing();
         auto disk = readDiskToken();
+        // Closed while the read was in flight: fail like an interrupted read.
+        ensureNotClosing();
         if (disk.token.length && clock.nowMs() < disk.refreshAfterMono)
         {
             cacheLock.run({ cached = disk; hasCached = true; });
