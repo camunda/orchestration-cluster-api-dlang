@@ -133,6 +133,14 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
     {
         Submission s;
         while (engine.next(s)) waiting ~= s;
+        if (engine.closing)
+        {
+            // `close` waits for this thread: end every request now (the
+            // transfers are abandoned by the `scope (exit)` above).
+            foreach (t; active) deliver(t.sub, closedResult(t.sub));
+            foreach (w; waiting) deliver(w, closedResult(w));
+            return;
+        }
         Submission[] later;
         foreach (w; waiting)
         {

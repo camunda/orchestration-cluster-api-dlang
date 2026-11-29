@@ -15,7 +15,7 @@ import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
 import camunda.retry;
-import camunda.safeio : Chan, Lock, ThreadSafe, spawnDaemon;
+import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, spawnBackground;
 import camunda.version_ : sdkUserAgent;
 import std.json;
 
@@ -114,6 +114,11 @@ final class Transport
     private Lock _prepLock;
     private Chan!Prepared _prep;
     private bool _prepRunning;
+    private bool _closed;
+    // The preparation thread (running, or the last one); joined by the next
+    // start and by `close`.
+    private JoinHandle _prepThread;
+    private Lock _closeLock;
 
     /// This transport as a value other threads may hold (`spawn` arguments).
     ThreadSafe!Transport threadSafe()
@@ -133,6 +138,7 @@ final class Transport
         _bp = new BackpressureManager(_config.backpressureProfile, _clock);
         _engine = new HttpEngine(_config.httpMaxConnections);
         _prepLock = new Lock;
+        _closeLock = new Lock;
         _prep = Chan!Prepared.make;
         // Programmatic headers win over CAMUNDA_DEFAULT_HEADERS on the same
         // (case-insensitive) name. Validate here too: `options.headers` is a
@@ -334,14 +340,58 @@ final class Transport
             dispatch(p, authHeaders);
             return;
         }
-        _prepLock.run({
+        const refused = _prepLock.run({
+            if (_closed) return true;
             _prep.put(p);
             if (!_prepRunning)
             {
                 _prepRunning = true;
-                spawnDaemon(&prepLoop, threadSafe);
+                // The last one gave up the loop under this lock and takes
+                // no lock after that, so this only waits for it to return.
+                _prepThread.join(false);
+                _prepThread = spawnBackground(&prepLoop, threadSafe);
             }
+            return false;
         });
+        if (refused) throw new CamundaException(engineClosedError);
+    }
+
+    /// Shut the transport down: refuse new requests (they throw
+    /// `CamundaException`), end the queued and in-flight ones with
+    /// `CamundaException` ("the HTTP engine is closed"), and join every
+    /// thread the transport started. Once it returns, none of them is
+    /// running. Bounded: a request waiting for an OAuth token waits at most
+    /// for that token request's timeout. Idempotent and thread-safe.
+    void close()
+    {
+        _closeLock.run({
+            JoinHandle h;
+            _prepLock.run({
+                _closed = true;
+                h = _prepThread;
+                _prepThread = JoinHandle.init;
+                // Wake the preparation thread now (a `Prepared` with no
+                // method is the stop signal).
+                if (_prepRunning) _prep.put(Prepared.init);
+            });
+            h.join(false);
+            Prepared p;
+            while (_prep.tryTake(p)) if (p.method.length) refuse(p);
+            _engine.close();
+        });
+    }
+
+    /// Whether `close` was called.
+    bool isClosed() { return _prepLock.run({ return _closed; }); }
+
+    private static void refuse(ref Prepared p)
+    {
+        HttpResult r;
+        r.tag = p.tag;
+        r.error = engineClosedError;
+        r.configError = true;
+        try p.sink.get.deliver(r);
+        catch (Exception) {}
     }
 
     private void dispatch(ref Prepared p, string[string] authHeaders)
@@ -366,14 +416,22 @@ final class Transport
         for (;;)
         {
             Prepared p;
-            if (!t._prep.takeFor(p, 5_000))
-            {
-                const exit = t._prepLock.run({
-                    if (t._prep.tryTake(p)) return false;
+            const got = t._prep.takeFor(p, 5_000);
+            const exit = t._prepLock.run({
+                if (t._closed)
+                {
                     t._prepRunning = false;
                     return true;
-                });
-                if (exit) return;
+                }
+                if (got || t._prep.tryTake(p)) return false;
+                t._prepRunning = false;
+                return true;
+            });
+            if (exit)
+            {
+                // Closing: `close` ends what is still queued.
+                if (got && p.method.length) refuse(p);
+                return;
             }
             try t.dispatch(p, t._auth.headers());
             catch (Exception e)

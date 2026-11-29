@@ -8,7 +8,7 @@ module camunda.http;
 
 import camunda.errors;
 import camunda.jsonx;
-import camunda.safeio : Chan, Lock, ThreadSafe, ownText, readBytes, spawn, spawnDaemon;
+import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, ownText, readBytes, spawn, spawnBackground;
 import camunda.transport : hasHeaderNamed, mergeHeadersCaseInsensitive;
 import std.json;
 import std.string : toLower;
@@ -443,6 +443,20 @@ HttpResult queuedTimeout(ref const Submission s)
     return r;
 }
 
+/// The message of a request refused or cut short by `HttpEngine.close`.
+enum string engineClosedError = "the HTTP engine is closed";
+
+/// The result for a submission the closed engine will not send (or sent
+/// and abandoned): a configuration error, so it is never retried.
+HttpResult closedResult(ref const Submission s)
+{
+    HttpResult r;
+    r.tag = s.tag;
+    r.error = engineClosedError;
+    r.configError = true;
+    return r;
+}
+
 /// Runs HTTP requests on its own I/O thread over a small pool of keep-alive
 /// connections, for any number of calling threads.
 ///
@@ -457,10 +471,13 @@ HttpResult queuedTimeout(ref const Submission s)
 ///
 /// The I/O thread starts with the first request and exits after a few
 /// seconds without work (closing its connections); the next request starts
-/// it again.
+/// it again. `close` stops and joins every thread the engine started.
 final class HttpEngine
 {
     private Lock lock;
+    private Lock closeLock;
+    /// Set by `close`: no request is accepted, the threads exit.
+    private bool closed;
     private Chan!Submission queue;
     private int maxConns;
     private shared long opened, sent;
@@ -481,6 +498,8 @@ final class HttpEngine
         private bool[long] live;
         private long nextId;
         private bool reaping;
+        /// Every pool and reaper thread started and not yet joined.
+        private JoinHandle[] started;
         // `waiting` counts queued requests no thread has taken yet: an idle
         // thread may already hold one it has not reported, so a new request
         // starts a thread unless there are more idle threads than waiting ones.
@@ -488,6 +507,9 @@ final class HttpEngine
     else
     {
         private bool running;
+        /// The I/O thread (running, or the last one, which has exited or
+        /// is exiting); joined before the next starts and by `close`.
+        private JoinHandle io;
         /// The I/O thread's multi handle while it runs (only for wakeups).
         private void* multi;
     }
@@ -498,6 +520,7 @@ final class HttpEngine
     this(int maxConnections = 16)
     {
         lock = new Lock;
+        closeLock = new Lock;
         queue = Chan!Submission.make;
         version (Windows) pollQueue = Chan!Submission.make;
         maxConns = maxConnections > 0 ? maxConnections : 16;
@@ -545,16 +568,23 @@ final class HttpEngine
     {
         import camunda.safeio : monoNowMs;
         auto s = Submission(toWire(req), sink, tag, monoNowMs);
+        bool refused;
+        scope (success) if (refused) throw new CamundaException(engineClosedError);
         version (Windows)
         {
             lock.run({
+                if (closed)
+                {
+                    refused = true;
+                    return;
+                }
                 if (s.req.longPoll)
                 {
                     pollQueue.put(s);
                     if (++pollWaiting > pollIdle)
                     {
                         pollThreads++;
-                        spawnDaemon(&poolLoop, threadSafe, true);
+                        startThread(&poolLoop, true);
                     }
                 }
                 else
@@ -565,13 +595,13 @@ final class HttpEngine
                     if (!reaping)
                     {
                         reaping = true;
-                        spawnDaemon(&reapLoop, threadSafe);
+                        startThread(&reapLoop);
                     }
                     queue.put(s);
                     if (++waiting > idle && threads < maxConns)
                     {
                         threads++;
-                        spawnDaemon(&poolLoop, threadSafe, false);
+                        startThread(&poolLoop, false);
                     }
                 }
             });
@@ -579,12 +609,21 @@ final class HttpEngine
         else
         {
             lock.run({
+                if (closed)
+                {
+                    refused = true;
+                    return;
+                }
                 queue.put(s);
                 if (!running)
                 {
                     import camunda.curlio : ioLoop;
                     running = true;
-                    spawnDaemon(&ioLoop, threadSafe);
+                    // The last I/O thread gave up the engine (`detach` or
+                    // `crashed`) and takes no lock after that, so this
+                    // join only waits for it to return.
+                    io.join(false);
+                    io = spawnBackground(&ioLoop, threadSafe);
                 }
                 else if (multi !is null)
                 {
@@ -593,6 +632,81 @@ final class HttpEngine
                 }
             });
         }
+    }
+
+    /// Stop the engine: refuse new requests (`submit` throws), end the
+    /// queued ones (and on POSIX the ones in flight) with a
+    /// `CamundaException` ("the HTTP engine is closed", never retried),
+    /// and wait for every thread the
+    /// engine started to return. Once it returns, no engine thread is
+    /// running. Bounded: the POSIX I/O thread abandons its transfers at
+    /// once; a Windows pool thread finishes the request it is in (within
+    /// that request's timeout) first. Idempotent and thread-safe; a second
+    /// call also waits for the threads.
+    void close()
+    {
+        closeLock.run({
+            version (Windows)
+            {
+                JoinHandle[] hs;
+                lock.run({
+                    closed = true;
+                    hs = started;
+                    started = null;
+                    // Wake every idle pool thread now rather than after
+                    // its idle timeout: a stop signal each.
+                    Submission stop;
+                    stop.id = stopSignal;
+                    foreach (_; 0 .. threads) queue.put(stop);
+                    foreach (_; 0 .. pollThreads) pollQueue.put(stop);
+                });
+                foreach (ref h; hs) h.join(false);
+                // A request no thread took (they all exited): end it.
+                Submission s;
+                while (queue.tryTake(s))
+                    if (s.id != stopSignal && lock.run({ return live.remove(s.id); })) deliverQuietly(s, closedResult(s));
+                while (pollQueue.tryTake(s)) if (s.id != stopSignal) deliverQuietly(s, closedResult(s));
+            }
+            else
+            {
+                JoinHandle h;
+                lock.run({
+                    closed = true;
+                    h = io;
+                    io = JoinHandle.init;
+                    if (multi !is null)
+                    {
+                        import camunda.curlio : multiWakeup;
+                        multiWakeup(multi);
+                    }
+                });
+                h.join(false);
+                // Nothing is queued without a running I/O thread, but end
+                // anything left rather than drop it silently.
+                Submission s;
+                while (queue.tryTake(s)) deliverQuietly(s, closedResult(s));
+            }
+        });
+    }
+
+    /// Whether `close` was called.
+    bool isClosed() { return lock.run({ return closed; }); }
+
+    /// Engine threads alive now (for tests and diagnostics).
+    int threadsAlive()
+    {
+        return lock.run({
+            int n;
+            version (Windows) { foreach (ref h; started) if (h.running) n++; }
+            else { if (io.running) n++; }
+            return n;
+        });
+    }
+
+    private static void deliverQuietly(ref Submission s, HttpResult r)
+    {
+        try s.sink.get.deliver(r);
+        catch (Exception) {}
     }
 
     package void counted(long newConnections)
@@ -621,6 +735,10 @@ final class HttpEngine
             });
         }
 
+        /// Whether `close` was called (the I/O thread then ends everything
+        /// it holds and returns).
+        package bool closing() { return lock.run({ return closed; }); }
+
         /// A request `detach` found, for the I/O thread to pick up.
         package Submission pendingAfterDetach;
 
@@ -636,6 +754,21 @@ final class HttpEngine
 
     version (Windows)
     {
+        /// `Submission.id` of the signal `close` sends each pool thread.
+        private enum long stopSignal = -1;
+
+        /// Start a pool or reaper thread (under `lock`), keeping its handle
+        /// for `close`; threads that have returned are joined first.
+        private void startThread(Args...)(void function(ThreadSafe!HttpEngine, Args) @safe fn, Args args)
+        {
+            JoinHandle[] keep;
+            foreach (ref h; started)
+                if (h.running) keep ~= h;
+                else h.join(false);
+            started = keep;
+            started ~= spawnBackground(fn, threadSafe, args);
+        }
+
         private static void poolLoop(ThreadSafe!HttpEngine self, bool polls)
         {
             auto e = self.get;
@@ -647,6 +780,7 @@ final class HttpEngine
                 const got = q.takeFor(s, idleExitMs);
                 const exit = e.lock.run({
                     if (polls) e.pollIdle--; else e.idle--;
+                    if (e.closed) return true;
                     if (got || q.tryTake(s))
                     {
                         if (polls) e.pollWaiting--; else e.waiting--;
@@ -655,7 +789,14 @@ final class HttpEngine
                     if (polls) e.pollThreads--; else e.threads--;
                     return true;
                 });
-                if (exit) return;
+                if (exit)
+                {
+                    // Closing: end the request taken (if any) and leave the
+                    // rest to `close`.
+                    if (got && s.id != stopSignal && (polls || e.lock.run({ return e.live.remove(s.id); })))
+                        deliverQuietly(s, closedResult(s));
+                    return;
+                }
                 // The reaper may already have timed it out in the queue.
                 if (!polls && !e.lock.run({ return e.live.remove(s.id); })) continue;
                 import camunda.safeio : monoNowMs;
@@ -695,6 +836,14 @@ final class HttpEngine
                 Submission[] expired;
                 long wait = 50;
                 const stop = e.lock.run({
+                    if (e.closed)
+                    {
+                        foreach (ref s; e.pending)
+                            if (e.live.remove(s.id)) expired ~= s;
+                        e.pending = null;
+                        e.reaping = false;
+                        return true;
+                    }
                     const now = monoNowMs;
                     Submission[] keep;
                     foreach (ref s; e.pending)
@@ -717,9 +866,10 @@ final class HttpEngine
                     e.reaping = false;
                     return true;
                 });
+                const closing = stop && e.lock.run({ return e.closed; });
                 foreach (ref s; expired)
                 {
-                    try s.sink.get.deliver(queuedTimeout(s));
+                    try s.sink.get.deliver(closing ? closedResult(s) : queuedTimeout(s));
                     catch (Exception) {}
                 }
                 if (stop) return;
@@ -1154,6 +1304,45 @@ version (unittest)
         Thread.sleep(delayMs.msecs);
         conn.send("{}");
     }
+}
+
+// `close` ends a request in flight at once (it is not retried), refuses
+// later ones, and returns only after the I/O thread has exited
+// (camunda/orchestration-cluster-api-dlang#79).
+unittest
+{
+    import std.conv : to;
+    import std.exception : collectException;
+    import camunda.safeio : monoNowMs, sleepMs;
+
+    auto port = Chan!int.make;
+    auto server = spawn(&slowServer, port, 1_500);
+    scope (exit) server.join();
+    int p;
+    port.take(p);
+    auto engine = new HttpEngine;
+    HttpRequest req;
+    req.method = "GET";
+    req.url = "http://127.0.0.1:" ~ p.to!string ~ "/v2/slow";
+    req.timeoutMs = 10_000;
+    auto results = Chan!HttpResult.make;
+    engine.submit(req, ChanSink.of(results), 7);
+    sleepMs(200);
+    assert(engine.threadsAlive == 1);
+    const start = monoNowMs;
+    engine.close();
+    // On Windows a pool thread finishes the request it is in (the slow
+    // server's 3 s exchange); on POSIX the transfer is abandoned at once.
+    version (Windows) enum long bound = 5_000; else enum long bound = 1_000;
+    assert(monoNowMs - start < bound, "close waited too long for the request");
+    assert(engine.threadsAlive == 0, "an I/O thread outlived close");
+    HttpResult r;
+    assert(results.takeFor(r, 1_000), "the request in flight was never ended");
+    assert(r.tag == 7);
+    version (Windows) {} else assert(r.error == engineClosedError && r.configError);
+    auto e = collectException!CamundaException(engine.submit(req, ChanSink.of(results), 8));
+    assert(e !is null && e.msg == engineClosedError);
+    engine.close(); // idempotent
 }
 
 // The request timeout bounds the whole exchange, not each step: a head that
