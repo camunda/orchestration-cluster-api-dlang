@@ -107,10 +107,15 @@ final class BackpressureManager
 
     /// Acquire a permit. Blocks (via the injected clock) while the cap is held.
     /// Fail-fast if the waiter queue is at capacity.
-    /// Wait for a permit. `cancelled`, when given, is checked before each
+    void acquire()
+    {
+        acquire(null);
+    }
+
+    /// Wait for a permit. `cancelled`, when not null, is checked before each
     /// attempt; once it returns true the wait ends with `CamundaException`
     /// carrying `cancelMsg` and no permit is held.
-    void acquire(scope bool delegate() @safe cancelled = null, string cancelMsg = "the request was cancelled")
+    void acquire(scope bool delegate() @safe cancelled, string cancelMsg = "the request was cancelled")
     {
         if (observeOnly) return;
         bool waiting;

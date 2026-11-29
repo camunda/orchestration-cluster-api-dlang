@@ -157,16 +157,8 @@ struct WorkerStats
     long failed;             /// failJob calls that succeeded (incl. handler exceptions)
     long errored;            /// throwJobError calls that succeeded
     long left;               /// jobs the handler chose to leave
-    /// Jobs the server returned beyond the free slots. They are dropped
-    /// without a command and time out on the engine.
-    long overActivated;
     long handlerExceptions;  /// handler threw; the job was failed with retries - 1
     long actionFailures;     /// a complete/fail/error call itself failed (incl. 404 job not found)
-    /// A complete/fail/error call whose outcome is unknown (504, 502, 500,
-    /// read timeout, reset after sending): it may have been applied. It is
-    /// not retried and no `failJob` follows; if it was not applied, the job
-    /// times out and is activated again.
-    long outcomeUnknown;
     long activationFailures; /// activation requests that failed (then backed off)
     long handlerAborts;      /// a handler thread died (an `Error`) holding a job; the job is counted as left
     long unaccounted;        /// jobs still held when the shutdown timeout ran out
@@ -174,6 +166,16 @@ struct WorkerStats
     /// out. Jobs such a request activates are never seen by the worker and
     /// stay locked on the engine until their job timeout.
     long abandonedActivations;
+    // Fields added after v11.0.0 go below, at the end, to keep the layout
+    // compatible (see README "API compatibility").
+    /// Jobs the server returned beyond the free slots. They are dropped
+    /// without a command and time out on the engine.
+    long overActivated;
+    /// A complete/fail/error call whose outcome is unknown (504, 502, 500,
+    /// read timeout, reset after sending): it may have been applied. It is
+    /// not retried and no `failJob` follows; if it was not applied, the job
+    /// times out and is activated again.
+    long outcomeUnknown;
 }
 
 /// A worker's run state, shared by its poller, its handler threads and
