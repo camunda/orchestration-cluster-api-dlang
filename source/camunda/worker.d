@@ -29,6 +29,7 @@ import camunda.config : JobCommandRetryConfig, LogLevel, UnfencedJobCommandRetry
 import camunda.errors;
 import camunda.generated;
 import camunda.http : HttpResult, HttpSink;
+import camunda.transport : JobCommandStats;
 import camunda.jsonx;
 import camunda.retry : JobCommandKind;
 import camunda.safeio : Chan, Isolated, JoinHandle, ThreadSafe, assumeIsolated, isSendable, spawn;
@@ -219,7 +220,7 @@ struct WorkerStats
 
 /// A worker's run state, shared by its poller, its handler threads and
 /// whoever stops it. Every member is atomic.
-final class WorkerControl
+final class WorkerControl : JobCommandStats
 {
     import core.atomic : atomicLoad, atomicOp, atomicStore;
     private shared bool stopping_;
@@ -239,6 +240,10 @@ final class WorkerControl
     /// Ask the worker to stop: it activates no more jobs, finishes the ones
     /// it holds, and `run` returns (within the shutdown timeout).
     void stop() { atomicStore(stopping_, true); }
+
+    /// A handler-issued job command was done on a retry (see
+    /// `JobLease.stats`).
+    override void countDoneOnRetry() { count!"doneOnRetry"; }
 
     /// Whether the shutdown timeout ran out with jobs held.
     /// Cleared when the worker runs again.
@@ -444,6 +449,9 @@ final class JobWorker
         if (config.maxJobsActive < 1 || config.maxJobsActive > maxSlots)
             throw new ConfigException(text("JobWorkerConfig.maxJobsActive must be in 1 .. ", maxSlots,
                 ", got ", config.maxJobsActive));
+        if (!config.leaseMarginMs.isNull && config.leaseMarginMs.get < 0)
+            throw new ConfigException(text("JobWorkerConfig.leaseMarginMs must not be negative, got ",
+                config.leaseMarginMs.get));
         this.config = config;
         this.ctl = new WorkerControl;
     }
@@ -516,7 +524,16 @@ final class JobWorker
         // handler outlives its lease), and each keeps its own lease.
         struct Leased { string key; long deadlineMs; }
         Leased[ulong] leased;
-        scope (exit) foreach (id, l; leased) transport.forgetJobLease(l.key, id);
+        bool abandoned; // the shutdown timeout ran out with jobs held
+        // After a shutdown timeout, detached handlers may still send
+        // commands: their leases stay registered, so a later activation of
+        // the same job is ambiguous and its token is never borrowed by them
+        // (see `Transport.jobLease`).
+        // A detached handler forgets its own lease when it returns; leases
+        // of jobs no handler holds (`unheld`) are dropped here.
+        bool[ulong] unheld;
+        scope (exit) foreach (id, l; leased)
+            if (!abandoned || id in unheld) transport.forgetJobLease(l.key, id);
         void forget(ulong leaseId)
         {
             if (auto l = leaseId in leased)
@@ -551,7 +568,6 @@ final class JobWorker
         JoinHandle[] handlers;
         int live;     // threads serving jobs
         int retiring; // threads sent a retire signal and not yet exited
-        bool abandoned; // the shutdown timeout ran out with jobs held
         scope (exit)
         {
             // After a shutdown timeout, jobs still queued for a handler are
@@ -560,7 +576,12 @@ final class JobWorker
             if (abandoned)
             {
                 Ticket dropped;
-                while (tickets.tryTake(dropped)) {}
+                while (tickets.tryTake(dropped)) unheld[dropped.leaseId] = true;
+                // Jobs a handler already finished with: settled by nobody.
+                Event ev;
+                while (events.tryTake(ev))
+                    if (ev.kind == Event.Kind.handled || ev.kind == Event.Kind.aborted)
+                        unheld[ev.command.leaseId] = true;
             }
             tickets.close();
             // A thread that died was reported (`aborted`) and accounted
@@ -696,6 +717,7 @@ final class JobWorker
                     l.deadlineMs = activationSentMs + config.jobTimeoutMs;
                     l.hasCommandRetry = true;
                     l.commandRetry = commandRetry;
+                    l.stats = ctl;
                     if (a.has_deadline && a.deadline > 0)
                         l.deadlineMs = min(l.deadlineMs, clock.nowMs + (a.deadline - clock.nowWallMs));
                     leaseId = transport.registerJobLease(a.jobKey.value, l);
@@ -1097,7 +1119,16 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
     {
         // After a shutdown timeout, a ticket taken during or after the
         // drain is already counted in `unaccounted`: do not run it.
-        if (ctl.abandonedRun(gen)) return;
+        if (ctl.abandonedRun(gen))
+        {
+            if (t.leaseId)
+            {
+                // Not run: drop its lease (the dispatcher may be gone).
+                auto a = ActivatedJobResult.fromJson(t.job.take);
+                if (a.has_jobKey) c.transport.forgetJobLease(a.jobKey.value, t.leaseId);
+            }
+            return;
+        }
         Event done;
         if (t.retire)
         {
@@ -1117,6 +1148,10 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             aborted.command.leaseId = t.leaseId;
             events.put(aborted);
         }
+        // A handler that outlives a shutdown timeout drops its own lease
+        // once it returns: nobody else settles it (see `run`).
+        scope (exit) if (ctl.abandonedRun(gen) && t.leaseId)
+            c.transport.forgetJobLease(jobKeyOf(job), t.leaseId);
         job.raw = ActivatedJobResult.fromJson(t.job.take);
         job._clock = c.clock;
         job._client = client;
@@ -1995,6 +2030,20 @@ unittest
     assert(s.failed == 0 && s.handlerExceptions == 0 && s.actionFailures == 1, format("%s", s));
 }
 
+// #84: a handler-issued command treated as done on a retry (404; 409 when
+// fenced) counts in doneOnRetry, once, like a dispatcher-issued one.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504, 404], 2, Act.clientComplete, plainJob, s);
+    assert(summary == "2 0 0", summary);
+    assert(s.doneOnRetry == 1 && s.left == 1 && s.actionFailures == 0, format("%s", s));
+    summary = scriptedCommandRun([503, 409], 2, Act.clientFail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.doneOnRetry == 1 && s.left == 1 && s.actionFailures == 0, format("%s", s));
+}
+
 // #84: a handler-issued unfenced failJob whose outcome is unknown (504,
 // retries off) counts as outcome unknown, not as an action failure. (The
 // client warns on the handler thread, which the log capture cannot see.)
@@ -2147,6 +2196,21 @@ unittest
     assert(client.createJobWorker(JobWorkerConfig.create("t").maxJobs(maxSlots)).config.maxJobsActive == maxSlots);
     assertThrown!ConfigException(client.createJobWorker(JobWorkerConfig.create("t").maxJobs(maxSlots + 1)));
     assertThrown!ConfigException(client.createJobWorker(JobWorkerConfig.create("t").maxJobs(-1)));
+}
+
+// #84: a negative worker lease margin would let retries pass the lease
+// deadline; it is rejected like the client setting.
+unittest
+{
+    import std.exception : assertThrown;
+    import camunda.config : UnfencedJobCommandRetry;
+    auto client = CamundaClient.fromEnv(["CAMUNDA_REST_ADDRESS": "http://127.0.0.1:1"]);
+    auto cfg = JobWorkerConfig.create("t");
+    cfg.leaseMarginMs = -1000;
+    assertThrown!ConfigException(client.createJobWorker(cfg));
+    cfg.leaseMarginMs = 0;
+    assert(client.createJobWorker(cfg).config.effectiveJobCommandRetry(client.transport.config.jobCommandRetry)
+        .leaseMarginMs == 0);
 }
 
 version (unittest)
@@ -2609,11 +2673,15 @@ unittest
     worker.run(&stuckHandler, gate);
     stopper.join();
     assert(worker.control.get.abandoned);
+    // The detached handler's lease stays registered until it returns, so a
+    // late command of it never borrows a newer activation's token (#84).
+    assert(client.transport.jobLease("1").id != 0, "lease dropped under a running handler");
     auto again = spawn(&stopWhenCompleted, worker.control);
     worker.run(&slowActivationHandler);
     again.join();
     gate.put(1);
     sleepMs(100);
+    assert(client.transport.jobLease("1").id == 0, "detached handler kept its lease");
     const s = worker.stats;
     assert(!worker.control.get.abandoned, format("%s", s));
     assert(s.completed == 1, format("the restarted worker ran no job: %s", s));

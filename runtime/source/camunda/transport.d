@@ -355,7 +355,7 @@ final class Transport
     {
         const key = jobCommandKey(path);
         const kind = jobCommandKind(path);
-        const lease = jobLease(key);
+        auto lease = jobLease(key);
         const deadline = lease.deadlineMs;
         const commandRetry = lease.hasCommandRetry ? lease.commandRetry : _config.jobCommandRetry;
         const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
@@ -380,6 +380,7 @@ final class Transport
                 if (isDoneOnRetry(e, attempt, fenced))
                 {
                     logDoneOnRetry(_config.logLevel, key, kind, e);
+                    if (lease.stats !is null) lease.stats.countDoneOnRetry();
                     return HttpResponse(204);
                 }
                 const delay = backoffDelayMs(_config.retry, attempt - 1);
@@ -655,6 +656,19 @@ struct JobLease
     JobCommandRetryConfig commandRetry;
     /// Set by `registerJobLease`: identifies this activation's lease.
     ulong id;
+    /// When set, told about each command sent through the client for this
+    /// lease that is treated as done on a retry (404, or 409 when fenced):
+    /// a job worker's `doneOnRetry` statistic.
+    JobCommandStats stats;
+}
+
+/// Receives job-command outcomes of a registered lease (see
+/// `JobLease.stats`). Called from any thread: implementations must be
+/// thread-safe.
+interface JobCommandStats
+{
+    /// A command was treated as done on a retry (404, or 409 when fenced).
+    void countDoneOnRetry();
 }
 
 /// Whether a job command body carries a non-empty `jobLeaseToken`.
