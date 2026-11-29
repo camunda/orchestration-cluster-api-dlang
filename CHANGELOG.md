@@ -1,3 +1,11 @@
+## [10.4.2](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.4.1...v10.4.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **gen:** regenerate artifacts ([73a9d96](https://github.com/camunda/orchestration-cluster-api-dlang/commit/73a9d965e7d3d062e2b538373da4a35b3b191773))
+* retry job commands only when not applied (429/503) (backport [#77](https://github.com/camunda/orchestration-cluster-api-dlang/issues/77) to stable/10) ([#78](https://github.com/camunda/orchestration-cluster-api-dlang/issues/78)) ([3a77204](https://github.com/camunda/orchestration-cluster-api-dlang/commit/3a77204d3d347d184e53af4948ddda0c4f9b0f6c))
+
 ## [10.4.1](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.4.0...v10.4.1) (2026-11-26)
 
 
