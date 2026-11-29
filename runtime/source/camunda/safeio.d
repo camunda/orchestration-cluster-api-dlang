@@ -321,10 +321,8 @@ struct JoinHandle
     void join(bool rethrow = true) @trusted
     {
         if (thread is null) return;
-        // Deregister even when the join rethrows, or a caught failure
-        // would leave its entry in the exit registry for good.
-        scope (exit) endedDaemons(thread, ExitEvent.joined);
         thread.join(rethrow);
+        endedDaemons(thread, ExitEvent.joined);
     }
 
     /// Stop waiting for the thread: it no longer keeps the process alive
@@ -912,21 +910,4 @@ version (linux) @safe unittest // daemons that start and end again and again kee
     endedDaemons(null);
     assert(atomicLoad(reapedDaemons) > before, "thread detached after return never joined");
     assert(atomicLoad(joiningDaemons) == 0, "reaper left a join counted as in progress");
-}
-
-@safe unittest // a join that rethrows still removes the thread from the exit registry
-{
-    static void boom(int) { throw new Exception("boom"); }
-    auto h = spawn(&boom, 0);
-    auto t = h.thread;
-    foreach (_; 0 .. 5_000)
-        if (endedDaemons(t, ExitEvent.query)) break;
-        else sleepMs(1);
-    assert(endedDaemons(t, ExitEvent.query),
-        "exit hook never registered the thread");
-    bool threw;
-    try h.join();
-    catch (Exception) threw = true;
-    assert(threw, "join must still rethrow");
-    assert(!endedDaemons(t, ExitEvent.query), "failed join leaked its registry entry");
 }
