@@ -7,7 +7,7 @@ module camunda.http;
 
 import camunda.errors;
 import camunda.jsonx;
-import camunda.safeio : Chan, Lock, ThreadSafe, ownText, readBytes, spawnDaemon;
+import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, ownText, readBytes, spawnBackground;
 import camunda.transport : hasHeaderNamed, mergeHeadersCaseInsensitive;
 import std.json;
 import std.string : toLower;
@@ -302,6 +302,9 @@ package(camunda) struct HttpResult
     /// `error` is an authentication failure (the token request failed):
     /// `get` throws `AuthException`, as the blocking transport does.
     bool authError;
+    /// `error` ends a request that was in flight when the engine closed:
+    /// `get` throws `RequestAbandonedException` (the outcome is unknown).
+    bool abandoned;
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
@@ -312,6 +315,7 @@ package(camunda) struct HttpResult
         enum authPrefix = "authentication error: ";
         if (authError)
             throw new AuthException(error.startsWith(authPrefix) ? error[authPrefix.length .. $] : error);
+        if (abandoned) throw new RequestAbandonedException(error);
         if (configError) throw new CamundaException(error);
         if (error.length) throw new NetworkException(error);
         return cast(HttpResponse) response;
@@ -369,6 +373,32 @@ package(camunda) HttpResult queuedTimeout(ref const Submission s)
     return r;
 }
 
+/// The message of a request refused or cut short by `HttpEngine.close`.
+enum string engineClosedError = "the HTTP engine is closed";
+
+/// The result for a submission the closed engine will not send (or sent
+/// and abandoned): a configuration error, so it is never retried.
+HttpResult closedResult(ref const Submission s)
+{
+    HttpResult r;
+    r.tag = s.tag;
+    r.error = engineClosedError;
+    r.configError = true;
+    return r;
+}
+
+/// The result for a request in flight when the engine closed: it was sent,
+/// so the server may have applied it. Not retried, and reported as an
+/// unknown outcome rather than a configuration error.
+HttpResult abandonedResult(ref const Submission s)
+{
+    HttpResult r;
+    r.tag = s.tag;
+    r.error = engineClosedError;
+    r.abandoned = true;
+    return r;
+}
+
 /// Runs HTTP requests on its own I/O thread over a small pool of keep-alive
 /// connections.
 ///
@@ -380,14 +410,20 @@ package(camunda) HttpResult queuedTimeout(ref const Submission s)
 ///
 /// The I/O thread starts with the first request and exits after a few
 /// seconds without work (closing its connections); the next request starts
-/// it again.
+/// it again. `close` stops and joins every thread the engine started.
 final class HttpEngine
 {
     private Lock lock;
+    private Lock closeLock;
+    /// Set by `close`: no request is accepted, the threads exit.
+    private bool closed;
     private Chan!Submission queue;
     private int maxConns;
     private shared long opened, sent;
     private bool running;
+    /// The I/O thread (running, or the last one, which has exited or
+    /// is exiting); joined before the next starts and by `close`.
+    private JoinHandle io;
     /// The I/O thread's multi handle while it runs (only for wakeups).
     private void* multi;
 
@@ -397,6 +433,7 @@ final class HttpEngine
     this(int maxConnections = 16)
     {
         lock = new Lock;
+        closeLock = new Lock;
         queue = Chan!Submission.make;
         maxConns = maxConnections > 0 ? maxConnections : 16;
     }
@@ -443,7 +480,14 @@ final class HttpEngine
     {
         import camunda.safeio : monoNowMs;
         auto s = Submission(toWire(req), sink, tag, monoNowMs);
+        bool refused;
+        scope (success) if (refused) throw new CamundaException(engineClosedError);
         lock.run({
+            if (closed)
+            {
+                refused = true;
+                return;
+            }
             // Start the thread before marking the engine running or queuing:
             // a failed spawn throws to this caller and leaves nothing queued
             // and no engine wrongly marked running. The new thread blocks on
@@ -451,7 +495,11 @@ final class HttpEngine
             if (!running)
             {
                 import camunda.curlio : ioLoop;
-                spawnDaemon(&ioLoop, threadSafe);
+                // The last I/O thread gave up the engine (`detach` or
+                // `crashed`) and takes no lock after that, so this join
+                // only waits for it to return.
+                io.join(false);
+                io = spawnBackground(&ioLoop, threadSafe);
                 running = true;
                 queue.put(s);
             }
@@ -465,6 +513,55 @@ final class HttpEngine
                 }
             }
         });
+    }
+
+    /// Stop the engine: refuse new requests (`submit` throws), end the
+    /// queued and in-flight ones with a
+    /// `CamundaException` ("the HTTP engine is closed", never retried),
+    /// and wait for every thread the
+    /// engine started to return. Once it returns, no engine thread is
+    /// running. Bounded: the I/O thread abandons its transfers at once.
+    /// Idempotent and thread-safe; a second
+    /// call also waits for the threads.
+    void close()
+    {
+        closeLock.run({
+            JoinHandle h;
+            lock.run({
+                closed = true;
+                h = io;
+                io = JoinHandle.init;
+                if (multi !is null)
+                {
+                    import camunda.curlio : multiWakeup;
+                    multiWakeup(multi);
+                }
+            });
+            h.join(false);
+            // Nothing is queued without a running I/O thread, but end
+            // anything left rather than drop it silently.
+            Submission s;
+            while (queue.tryTake(s)) deliverQuietly(s, closedResult(s));
+        });
+    }
+
+    /// Whether `close` was called.
+    bool isClosed() { return lock.run({ return closed; }); }
+
+    /// Engine threads alive now (for tests and diagnostics).
+    int threadsAlive()
+    {
+        return lock.run({
+            int n;
+            if (io.running) n++;
+            return n;
+        });
+    }
+
+    private static void deliverQuietly(ref Submission s, HttpResult r)
+    {
+        try s.sink.get.deliver(r);
+        catch (Exception) {}
     }
 
     package void counted(long newConnections)
@@ -489,6 +586,19 @@ final class HttpEngine
             multi = null;
             return true;
         });
+    }
+
+    /// Whether `close` was called (the I/O thread then ends everything
+    /// it holds and returns).
+    package bool closing() { return lock.run({ return closed; }); }
+
+    /// The I/O thread returns after `close`: forget its multi handle
+    /// before it is freed, so a later `close` never wakes a freed one.
+    /// Queued submissions stay queued: `close` ends them after the join,
+    /// so one accepted after the I/O thread's last drain is never lost.
+    package void closedExit()
+    {
+        lock.run({ running = false; multi = null; });
     }
 
     /// A request `detach` found, for the I/O thread to pick up.
@@ -915,26 +1025,82 @@ unittest
 version (unittest)
 {
     /// Answers its first request slowly: the head after `delayMs`, then the
-    /// body after another `delayMs`.
-    private void slowServer(Chan!int port, int delayMs)
+    /// body after another `delayMs`. Puts 1 on `received` once it has the
+    /// request. Every wait is bounded (10 s), so a client that never
+    /// connects cannot hang the test's teardown.
+    private void slowServer(Chan!int port, Chan!int received, int delayMs)
     {
         import core.thread : Thread;
-        import core.time : msecs;
-        import std.socket : TcpSocket, InternetAddress;
+        import core.time : msecs, seconds;
+        import std.socket : TcpSocket, InternetAddress, SocketSet, Socket,
+            SocketOptionLevel, SocketOption;
         auto listener = new TcpSocket();
         scope (exit) listener.close();
         listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
         listener.listen(4);
         port.put((cast(InternetAddress) listener.localAddress).port);
+        auto ready = new SocketSet;
+        ready.add(listener);
+        if (Socket.select(ready, null, null, 10.seconds) <= 0) return;
         auto conn = listener.accept();
         scope (exit) conn.close();
+        conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 10.seconds);
         ubyte[4096] chunk;
-        conn.receive(chunk[]);
+        if (conn.receive(chunk[]) <= 0) return;
+        received.put(1);
         Thread.sleep(delayMs.msecs);
         conn.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n");
         Thread.sleep(delayMs.msecs);
         conn.send("{}");
     }
+}
+
+// `close` ends a request in flight at once (it is not retried), refuses
+// later ones, and returns only after the I/O thread has exited
+// (camunda/orchestration-cluster-api-dlang#79).
+unittest
+{
+    import std.conv : to;
+    import std.exception : collectException;
+    import camunda.safeio : monoNowMs, sleepMs;
+
+    auto port = Chan!int.make;
+    auto received = Chan!int.make;
+    auto server = spawn(&slowServer, port, received, 1_500);
+    scope (exit) server.join();
+    int p;
+    port.take(p);
+    auto engine = new HttpEngine;
+    HttpRequest req;
+    req.method = "GET";
+    req.url = "http://127.0.0.1:" ~ p.to!string ~ "/v2/slow";
+    req.timeoutMs = 10_000;
+    auto results = Chan!HttpResult.make;
+    engine.submit(req, ChanSink.of(results), 7);
+    // Close only once the server has the request, so the transfer is in
+    // flight (not merely queued) when `close` runs.
+    int got;
+    assert(received.takeFor(got, 10_000), "the server never received the request");
+    assert(engine.threadsAlive == 1);
+    const start = monoNowMs;
+    engine.close();
+    // The transfer is abandoned at once.
+    enum long bound = 1_000;
+    assert(monoNowMs - start < bound, "close waited too long for the request");
+    assert(engine.threadsAlive == 0, "an I/O thread outlived close");
+    // The freed multi handle is forgotten, so a second close never wakes it.
+    assert(engine.lock.run({ return engine.multi is null; }), "close left a dangling multi handle");
+    HttpResult r;
+    assert(results.takeFor(r, 1_000), "the request in flight was never ended");
+    assert(r.tag == 7);
+    assert(r.error == engineClosedError && r.abandoned && !r.configError);
+    auto ab = collectException!RequestAbandonedException(r.get);
+    assert(ab !is null, "an abandoned request must not read as a configuration error");
+    import camunda.retry : isUnknownOutcome, isRetryable;
+    assert(isUnknownOutcome(ab) && !isRetryable(ab));
+    auto e = collectException!CamundaException(engine.submit(req, ChanSink.of(results), 8));
+    assert(e !is null && e.msg == engineClosedError);
+    engine.close(); // idempotent
 }
 
 // The request timeout bounds the whole exchange, not each step: a head that
@@ -946,7 +1112,7 @@ unittest
     import camunda.errors : NetworkException;
 
     auto port = Chan!int.make;
-    auto server = spawn(&slowServer, port, 700);
+    auto server = spawn(&slowServer, port, Chan!int.make, 700);
     int p;
     port.take(p);
     HttpRequest req;
@@ -968,7 +1134,7 @@ unittest
     import camunda.safeio : monoNowMs;
 
     auto port = Chan!int.make;
-    auto server = spawn(&slowServer, port, 600);
+    auto server = spawn(&slowServer, port, Chan!int.make, 600);
     int p;
     port.take(p);
     auto engine = new HttpEngine(1);

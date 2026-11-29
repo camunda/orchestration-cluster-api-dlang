@@ -1356,11 +1356,64 @@ version (unittest)
 
     private void stopWhenDone(Chan!string done, Chan!string relay, ThreadSafe!WorkerControl ctl)
     {
+        // Bounded: if the job never settles (a regression), stop anyway so
+        // the test fails on its counts instead of hanging.
         string summary;
-        done.take(summary);
+        if (!done.takeFor(summary, 10_000)) summary = "timeout";
         ctl.get.stop();
         relay.put(summary);
     }
+
+    /// Stop the worker after `ms`, with requests in flight.
+    private void stopAfter(long ms, ThreadSafe!WorkerControl ctl)
+    {
+        import camunda.safeio : sleepMs;
+        sleepMs(ms);
+        ctl.get.stop();
+    }
+}
+
+// Stopping the worker and closing the client with requests in flight
+// returns promptly and leaves no SDK thread running: the handler threads
+// were joined by `run`, the I/O and preparation threads by `close`
+// (camunda/orchestration-cluster-api-dlang#79).
+unittest
+{
+    import camunda.safeio : monoNowMs;
+    import std.conv : to;
+    import std.format : format;
+    auto port = Chan!int.make;
+    auto done = Chan!string.make;
+    auto quit = Chan!int.make;
+    // Every engine answer takes 300 ms, so commands and the next
+    // activation are in flight when the worker stops.
+    auto server = spawn(&fakeJobServerWith, 1_000, 300L, port, done, quit);
+    scope (exit) { quit.put(1); server.join(); }
+    int p;
+    port.take(p);
+    auto client = CamundaClient.fromEnv([
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+    ]);
+    auto worker = client.createJobWorker(JobWorkerConfig.create("t").maxJobs(8).threads(4));
+    worker.config.pollIntervalMs = 10;
+    worker.config.shutdownTimeoutMs = 2_000;
+    auto stopper = spawn(&stopAfter, 700L, worker.control);
+    const start = monoNowMs;
+    worker.run(&sleepyHandler, 50L);
+    stopper.join();
+    // Cleanup detaches the handlers of an abandoned run and still reports
+    // an empty pool, so the pool count only proves every handler was
+    // joined when the run was not abandoned.
+    assert(!worker.control.get.abandoned, "the run timed out with handlers running");
+    assert(worker.stats.unaccounted == 0, format("%s", worker.stats));
+    assert(worker.pool.live == 0, format("%s handler threads outlived run", worker.pool.live));
+    client.close();
+    const elapsed = monoNowMs - start;
+    assert(client.transport.engine.threadsAlive == 0, "an I/O thread outlived close");
+    assert(elapsed < 5_000, format("shutdown took %s ms", elapsed));
+    import std.exception : collectException;
+    assert(collectException!CamundaException(client.topology()) !is null, "a closed client sent a request");
 }
 
 // The worker holds at most maxJobsActive jobs, handles them on its handler

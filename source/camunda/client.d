@@ -68,6 +68,14 @@ final class CamundaClient
         return new CamundaClient(options);
     }
 
+    /// Shut the client down (see `Transport.close`): requests still queued
+    /// or in flight end with a `CamundaException`, later ones throw, and
+    /// every I/O thread the client started has been joined when this
+    /// returns. Stop the client's job workers first (`run` returns once a
+    /// worker has stopped): a handler still running afterwards gets the
+    /// same exception from every call. Idempotent.
+    void close() { _t.close(); }
+
     /// The shared transport (also usable on its own via `camunda.runtime`).
     Transport transport() { return _t; }
     const(CamundaConfig) config() const { return _t.config; }

@@ -232,6 +232,11 @@ handled on the calling thread. `run` with a plain function (`JobHandler`)
 uses a handler thread pool: the worker holds up to `maxJobs` jobs at once,
 activates more as soon as capacity frees up, sends every engine call through
 the client's I/O thread, and counts its activity in `stats`.
+To shut down, stop the workers, then call `client.close()`: it ends any
+request still in flight, refuses new ones, and returns once every I/O thread
+the client started has exited. A handler still running after a worker's
+`shutdownTimeoutMs` is not waited for (it runs your code); its client calls
+then fail with a `CamundaException`.
 
 <!-- snippet-source: examples/readme.d | regions: PooledJobWorker -->
 

@@ -161,6 +161,15 @@ private void ioRun(HttpEngine engine, CURLM* multi, ref Transfer[size_t] active,
     {
         Submission s;
         while (engine.next(s)) waiting ~= s;
+        if (engine.closing)
+        {
+            // `close` waits for this thread: end every request now (the
+            // transfers are abandoned by the `scope (exit)` above).
+            foreach (t; active) deliver(t.sub, abandonedResult(t.sub));
+            foreach (w; waiting) deliver(w, closedResult(w));
+            engine.closedExit(); // before `scope (exit)` frees `multi`
+            return;
+        }
         Submission[] later;
         foreach (w; waiting)
         {
