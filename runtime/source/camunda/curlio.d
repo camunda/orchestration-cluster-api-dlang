@@ -13,6 +13,7 @@ module camunda.curlio;
 import camunda.http;
 import camunda.safeio : ThreadSafe, monoNowMs, ownText;
 import core.stdc.config : c_long;
+import core.atomic : atomicLoad, atomicStore;
 
 package(camunda):
 
@@ -111,6 +112,13 @@ private extern (C) size_t onHeaderLine(const(char)* ptr, size_t size, size_t n, 
     return size * n;
 }
 
+/// Set once the program's module destructors run. An idle I/O thread
+/// then stays parked instead of exiting: a thread that exits while
+/// druntime tears down its thread list crashes the process at exit.
+private shared bool runtimeEnding;
+
+shared static ~this() { atomicStore(runtimeEnding, true); }
+
 /// The I/O thread of `engineRef` (started by `HttpEngine.submit`).
 void ioLoop(ThreadSafe!HttpEngine engineRef)
 {
@@ -196,7 +204,7 @@ private void ioRun(HttpEngine engine, CURLM* multi, ref Transfer[size_t] active,
         waiting = later;
         if (!active.length && !waiting.length)
         {
-            if (monoNowMs - idleSince >= HttpEngine.idleExitMs)
+            if (monoNowMs - idleSince >= HttpEngine.idleExitMs && !atomicLoad(runtimeEnding))
             {
                 if (engine.detach()) return;
                 waiting ~= engine.pendingAfterDetach;
