@@ -320,9 +320,7 @@ struct JoinHandle
     /// `@trusted`: `Thread.join` is unattributed; it only waits.
     void join(bool rethrow = true) @trusted
     {
-        if (thread is null) return;
-        thread.join(rethrow);
-        endedDaemons(thread, ExitEvent.joined);
+        if (thread !is null) thread.join(rethrow);
     }
 
     /// Stop waiting for the thread: it no longer keeps the process alive
@@ -331,11 +329,7 @@ struct JoinHandle
     /// native resources are released without anyone waiting for it.
     void detach()
     {
-        if (thread !is null)
-        {
-            markDaemon(this);
-            endedDaemons(thread, ExitEvent.detached);
-        }
+        if (thread !is null) markDaemon(this, true);
         thread = null;
     }
 
@@ -370,15 +364,10 @@ private JoinHandle startSpawned(Args...)(void function(Args) @safe fn, bool daem
     static foreach (i; 0 .. Args.length)
         box.args[i] = move(*cast(Unqual!(Args[i])*) &args[i]);
     auto t = new Thread({
-        // Every spawned thread passes the exit fence, whether it is a
-        // daemon, detached later, or joined by its owner: once shutdown
-        // has begun (`fenceDaemonExits`), a thread that would end parks
-        // instead. A claimed exit is released only once the thread is
-        // registered where `fenceDaemonExits` (or its owner) joins it.
-        scope (exit)
+        scope (exit) if (daemon)
         {
-            if (!daemonExits.claim()) daemonExits.park();
-            endedDaemons(Thread.getThis, daemon ? ExitEvent.daemonEnded : ExitEvent.ended);
+            endedDaemons(Thread.getThis);
+            // Only now, queued for the join in `fenceDaemonExits`.
             daemonExits.release();
         }
         mixin("fn(" ~ callArgs!(Args.length) ~ ");");
@@ -468,11 +457,7 @@ shared static ~this() { fenceDaemonExits(); }
 void fenceDaemonExits()
 {
     daemonExits.close();
-    // Every claimed exit is now registered: join the queued threads, then
-    // wait for joins a concurrent reaper took off the queue before us.
     endedDaemons(null);
-    import core.atomic : atomicLoad;
-    while (atomicLoad(joiningDaemons) != 0) sleepMs(1);
 }
 
 @safe unittest
@@ -508,74 +493,39 @@ void fenceDaemonExits()
 /// Ended daemons joined so far (for tests).
 private shared size_t reapedDaemons;
 
-/// Threads taken off `ended` by a reaper and not yet joined; shutdown
-/// waits for these as well as for the queue.
-private shared size_t joiningDaemons;
-
-/// What `endedDaemons` records about a thread.
-private enum ExitEvent
-{
-    reap,        // join every queued thread (`self` is null)
-    daemonEnded, // a `spawnDaemon` thread returned from its function
-    ended,       // a `spawn` thread returned from its function
-    detached,    // the owner of a `spawn` thread stopped waiting for it
-    joined,      // the owner of a `spawn` thread joined it
-    query,       // (tests) whether `self` is an owned thread that ended
-}
-
-/// Threads whose function has returned and that nobody else joins.
+/// Daemon threads whose function has returned, not yet joined.
 private __gshared Thread[] ended;
 
-/// Detached threads whose function is still running.
-private __gshared bool[Thread] detached;
+/// Detached threads not yet joined (some may still be running).
+private __gshared Thread[] detached;
 
-/// Owned (`spawn`) threads whose function has returned, not yet joined or
-/// detached by their owner.
-private __gshared bool[Thread] exitedOwned;
-
-/// Registers thread exits and joins ended threads. A thread reaches
-/// `ended` exactly once, from its own exit hook (daemon or already
-/// detached) or from `detach` (already returned), so it is joined exactly
-/// once. Each queued thread has already returned from its function, so
-/// the join waits only for its exit.
-/// `@trusted`: the lists are only touched inside this function's one
+/// `endedDaemons(self)`: queue the calling daemon thread, the last thing
+/// it does. `endedDaemons(null)`: join every queued one, and every detached
+/// thread that is no longer running; each has already returned from its
+/// function, so the join waits only for its exit. Each thread leaves its
+/// list under the lock, so it is joined exactly once.
+/// `@trusted`: `ended` is only touched inside the process-wide
 /// `synchronized` section; `Thread.join` is unattributed and only waits
 /// (`false`: what killed the thread was reported where it ran).
-private bool endedDaemons(Thread self, ExitEvent ev = ExitEvent.reap) @trusted nothrow
+private void endedDaemons(Thread self, bool detach = false) @trusted nothrow
 {
-    import core.atomic : atomicOp;
     Thread[] reap;
-    bool found;
-    // The one `synchronized` statement for every list: D gives each
-    // argumentless `synchronized` its own mutex.
+    // The one `synchronized` statement for both lists: D gives each
+    // argumentless `synchronized` its own mutex, so registration and
+    // reaping must go through this same block.
     try synchronized
     {
-        final switch (ev)
+        if (self !is null && detach) detached ~= self;
+        else if (self !is null) ended ~= self;
+        else
         {
-        case ExitEvent.reap:
             reap = ended;
             ended = null;
-            // Counted under the lock, so shutdown never sees the queue
-            // empty while a join is still to come.
-            joiningDaemons.atomicOp!"+="(reap.length);
-            break;
-        case ExitEvent.daemonEnded:
-            ended ~= self;
-            break;
-        case ExitEvent.ended:
-            if (self in detached) { detached.remove(self); ended ~= self; }
-            else exitedOwned[self] = true;
-            break;
-        case ExitEvent.detached:
-            if (self in exitedOwned) { exitedOwned.remove(self); ended ~= self; }
-            else detached[self] = true;
-            break;
-        case ExitEvent.joined:
-            exitedOwned.remove(self);
-            break;
-        case ExitEvent.query:
-            found = (self in exitedOwned) !is null;
-            break;
+            Thread[] still;
+            foreach (t; detached)
+                if (t.isRunning) still ~= t;
+                else reap ~= t;
+            detached = still;
         }
     }
     catch (Exception) {}
@@ -583,17 +533,19 @@ private bool endedDaemons(Thread self, ExitEvent ev = ExitEvent.reap) @trusted n
     {
         try t.join(false);
         catch (Exception) {}
-        reapedDaemons.atomicOp!"+="(1);
-        joiningDaemons.atomicOp!"-="(1);
     }
-    return found;
+    import core.atomic : atomicOp;
+    reapedDaemons.atomicOp!"+="(reap.length);
 }
 
 /// `@trusted`: `Thread.isDaemon` is unattributed; it only sets a flag the
-/// runtime reads at exit.
-private void markDaemon(ref JoinHandle h) @trusted
+/// runtime reads at exit. With `reap`, the thread is queued for
+/// `endedDaemons(null)`; it is registered through `endedDaemons` so
+/// `detached` is only touched inside that function's `synchronized` section.
+private void markDaemon(ref JoinHandle h, bool reap = false) @trusted
 {
     h.thread.isDaemon = true;
+    if (reap) endedDaemons(h.thread, true);
 }
 
 
@@ -891,23 +843,4 @@ version (linux) @safe unittest // daemons that start and end again and again kee
         Thread.sleep(10.msecs);
     }
     assert(atomicLoad(reapedDaemons) - before >= 1_600);
-}
-
-@safe unittest // a thread detached after it returned is queued by `detach` and joined once
-{
-    import core.atomic : atomicLoad;
-    static void quick(int) {}
-    auto h = spawn(&quick, 0);
-    // Wait until its exit hook has registered it as an owned, ended thread.
-    auto t = h.thread;
-    foreach (_; 0 .. 5_000)
-        if (endedDaemons(t, ExitEvent.query)) break;
-        else sleepMs(1);
-    assert(endedDaemons(t, ExitEvent.query),
-        "exit hook never registered the thread");
-    h.detach();
-    const before = atomicLoad(reapedDaemons);
-    endedDaemons(null);
-    assert(atomicLoad(reapedDaemons) > before, "thread detached after return never joined");
-    assert(atomicLoad(joiningDaemons) == 0, "reaper left a join counted as in progress");
 }
