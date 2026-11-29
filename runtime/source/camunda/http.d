@@ -739,6 +739,10 @@ final class HttpEngine
         /// it holds and returns).
         package bool closing() { return lock.run({ return closed; }); }
 
+        /// The I/O thread returns after `close`: forget its multi handle
+        /// before it is freed, so a later `close` never wakes a freed one.
+        package void closedExit() { crashed(); }
+
         /// A request `detach` found, for the I/O thread to pick up.
         package Submission pendingAfterDetach;
 
@@ -1336,6 +1340,8 @@ unittest
     version (Windows) enum long bound = 5_000; else enum long bound = 1_000;
     assert(monoNowMs - start < bound, "close waited too long for the request");
     assert(engine.threadsAlive == 0, "an I/O thread outlived close");
+    // The freed multi handle is forgotten, so a second close never wakes it.
+    version (Windows) {} else assert(engine.lock.run({ return engine.multi is null; }), "close left a dangling multi handle");
     HttpResult r;
     assert(results.takeFor(r, 1_000), "the request in flight was never ended");
     assert(r.tag == 7);
