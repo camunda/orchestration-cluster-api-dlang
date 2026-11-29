@@ -15,6 +15,66 @@ import std.format : format;
 import std.json;
 import std.string : representation;
 
+/// File operations of the OAuth disk cache. Each call runs on a thread of
+/// its own, so a slow or hung filesystem cannot block token preparation or
+/// `close` (camunda/orchestration-cluster-api-dlang#82). Implementations
+/// must be callable from any thread.
+package abstract class DiskCacheIo
+{
+    /// The file's text, or null when it does not exist. May throw.
+    abstract string read(string path);
+    /// Write `text` to `path` atomically. May throw.
+    abstract void write(string path, string text);
+}
+
+private final class FileCacheIo : DiskCacheIo
+{
+    override string read(string path)
+    {
+        if (!pathExists(path)) return null;
+        return readRawText(path);
+    }
+
+    override void write(string path, string text)
+    {
+        import std.path : dirName;
+        makeDirRecurse(dirName(path));
+        auto tmp = path ~ ".tmp-" ~ thisPidString();
+        writeText(tmp, text);
+        renamePath(tmp, path);
+    }
+}
+
+private struct DiskReadResult
+{
+    bool ok;
+    string text;
+}
+
+private void diskReadWorker(ThreadSafe!DiskCacheIo io, string path, Chan!DiskReadResult res)
+{
+    DiskReadResult r;
+    try
+    {
+        r.text = io.get.read(path);
+        r.ok = true;
+    }
+    catch (Exception) {}
+    res.put(r);
+}
+
+private void diskWriteWorker(ThreadSafe!DiskCacheIo io, string path, string text, Chan!bool res)
+{
+    bool ok;
+    try
+    {
+        io.get.write(path, text);
+        ok = true;
+    }
+    catch (Exception) {}
+    res.put(ok);
+}
+
 private struct CachedToken
 {
     string token;
@@ -45,6 +105,15 @@ final class Authentication
     private string basicUsername;
     private string basicPassword;
     private string oauthCacheDir;
+    // Set once a cache operation overran `diskCacheTimeoutMs`: the cache is
+    // then skipped for the life of this instance, so a hung filesystem
+    // costs one bounded wait (and one stuck thread), not one per refresh.
+    private shared bool diskCacheDisabled;
+    /// How long a disk cache read or write may take before the cache is
+    /// treated as absent. Tests lower it.
+    package long diskCacheTimeoutMs = 2_000;
+    // Tests only: replaces the file operations of the disk cache.
+    package DiskCacheIo diskCacheIo;
     private Clock clock;
     private CachedToken cached;
     private bool hasCached;
@@ -69,6 +138,13 @@ final class Authentication
         this.fetchSlot = Chan!int.make;
         this.fetchSlot.put(1);
         this.cacheLock = new Lock;
+        this.diskCacheIo = new FileCacheIo;
+    }
+
+    // Tests only: drop the in-memory token so the next request refreshes.
+    package void forgetCachedToken()
+    {
+        cacheLock.run({ hasCached = false; });
     }
 
     AuthStrategy authStrategy() const { return strategy; }
@@ -186,15 +262,45 @@ final class Authentication
         return oauthCacheDir ~ "/camunda-oauth-" ~ hex ~ ".json";
     }
 
+    /// Wait for a cache operation's result on `res`, at most
+    /// `diskCacheTimeoutMs`, giving up early at `close`. On a timeout the
+    /// disk cache is disabled; the operation's thread is left to finish (a
+    /// blocked syscall cannot be cancelled) and its result is dropped.
+    private bool awaitDisk(T)(Chan!T res, out T v)
+    {
+        import core.atomic : atomicStore;
+        const deadline = monoNowMs() + diskCacheTimeoutMs;
+        for (;;)
+        {
+            if (isClosing) return false;
+            const left = deadline - monoNowMs();
+            if (left <= 0)
+            {
+                atomicStore(diskCacheDisabled, true);
+                return false;
+            }
+            if (res.takeFor(v, left < fetchWaitPollMs ? left : fetchWaitPollMs)) return true;
+        }
+    }
+
+    private bool diskCacheUsable() const
+    {
+        import core.atomic : atomicLoad;
+        return !atomicLoad(diskCacheDisabled) && cacheFilePath() !is null;
+    }
+
     private CachedToken readDiskToken()
     {
         CachedToken none;
-        auto path = cacheFilePath();
-        if (path is null || !pathExists(path)) return none;
+        if (!diskCacheUsable) return none;
+        auto res = Chan!DiskReadResult.make;
+        spawnDaemon(&diskReadWorker, ThreadSafe!DiskCacheIo.assumeThreadSafe(diskCacheIo),
+            cacheFilePath(), res);
+        DiskReadResult r;
+        if (!awaitDisk(res, r) || !r.ok || r.text is null) return none;
         try
         {
-            auto text = readRawText(path);
-            auto j = parseJSON(text);
+            auto j = parseJSON(r.text);
             CachedToken t;
             t.token = jsonGetString(j, "access_token");
             auto refreshWall = jsonGetLong(j, "refresh_after_unix_ms");
@@ -212,23 +318,16 @@ final class Authentication
 
     private void writeDiskToken(const ref CachedToken token)
     {
-        auto path = cacheFilePath();
-        if (path is null) return;
-        try
-        {
-            import std.path : dirName;
-            makeDirRecurse(dirName(path));
-            auto obj = emptyObject();
-            jsonSet(obj, "access_token", JSONValue(token.token));
-            jsonSet(obj, "refresh_after_unix_ms", JSONValue(token.refreshAfterWall));
-            auto tmp = path ~ ".tmp-" ~ thisPidString();
-            writeText(tmp, obj.toString);
-            renamePath(tmp, path);
-        }
-        catch (Exception)
-        {
-            // best-effort cache
-        }
+        if (!diskCacheUsable) return;
+        auto obj = emptyObject();
+        jsonSet(obj, "access_token", JSONValue(token.token));
+        jsonSet(obj, "refresh_after_unix_ms", JSONValue(token.refreshAfterWall));
+        auto res = Chan!bool.make;
+        // Best-effort: a failed or overrunning write only loses the cache.
+        spawnDaemon(&diskWriteWorker, ThreadSafe!DiskCacheIo.assumeThreadSafe(diskCacheIo),
+            cacheFilePath(), obj.toString, res);
+        bool ok;
+        awaitDisk(res, ok);
     }
 
     private CachedToken fetchToken()
