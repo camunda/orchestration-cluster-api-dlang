@@ -250,6 +250,11 @@ therefore holds only its core threads.
 fewer; failed activations back off from 50 ms to 5 s. `stop()` (or
 `job.stopWorker()`, or `worker.control.get.stop()` from another thread) ends
 `run` after the jobs in hand finish; `worker.stats` counts what happened.
+To shut down, stop the workers, then call `client.close()`: it ends any
+request still in flight, refuses new ones, and returns once every I/O thread
+the client started has exited. A handler still running after a worker's
+`shutdownTimeoutMs` is not waited for (it runs your code); its client calls
+then fail with a `CamundaException`.
 
 <!-- snippet-source: examples/readme.d | regions: JobWorker -->
 

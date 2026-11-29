@@ -30,6 +30,17 @@ class AuthException : CamundaException
     }
 }
 
+/// A request that was sent and then cut short by shutdown (the client or
+/// engine was closed while it was in flight). The server may have applied
+/// it: `isUnknownOutcome` reports it as such. Never retried.
+class RequestAbandonedException : CamundaException
+{
+    this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)
+    {
+        super(msg, file, line, next);
+    }
+}
+
 class NetworkException : CamundaException
 {
     this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)

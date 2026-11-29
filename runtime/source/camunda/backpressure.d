@@ -109,6 +109,14 @@ final class BackpressureManager
     /// Fail-fast if the waiter queue is at capacity.
     void acquire()
     {
+        acquire(null);
+    }
+
+    /// Wait for a permit. `cancelled`, when not null, is checked before each
+    /// attempt; once it returns true the wait ends with `CamundaException`
+    /// carrying `cancelMsg` and no permit is held.
+    void acquire(scope bool delegate() @safe cancelled, string cancelMsg = "the request was cancelled")
+    {
         if (observeOnly) return;
         bool waiting;
         // A wait interrupted (the sleep throws, or the waiter queue is full)
@@ -117,6 +125,8 @@ final class BackpressureManager
         scope (failure) if (waiting) lock.run({ waiters -= 1; });
         for (;;)
         {
+            if (cancelled !is null && cancelled())
+                throw new CamundaException(cancelMsg);
             long delay;
             if (lock.run(() => tryAcquire(waiting, delay))) return;
             clock.sleep(delay);
