@@ -10,7 +10,8 @@ module camunda.runtime;
 public import camunda.auth : Authentication;
 public import camunda.backpressure : BackpressureManager, BackpressureSeverity, BackpressureState;
 public import camunda.clock : Clock, LiveClock, TestClock, liveClock;
-public import camunda.config : AuthStrategy, BackpressureProfile, CamundaConfig, LogLevel, RetryConfig, TlsConfig, WorkerDefaults;
+public import camunda.config : AuthStrategy, BackpressureProfile, CamundaConfig, JobCommandRetryConfig, LogLevel, RetryConfig, TlsConfig,
+    UnfencedJobCommandRetry, WorkerDefaults;
 public import camunda.errors;
 public import camunda.eventual : ConsistencyOptions;
 public import camunda.multipart : Multipart, mimeTypeFor;
