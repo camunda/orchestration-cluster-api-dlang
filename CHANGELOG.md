@@ -1,3 +1,12 @@
+# [11.0.0-alpha.24](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.23...v11.0.0-alpha.24) (2026-11-29)
+
+
+### Bug Fixes
+
+* **auth:** bound OAuth disk cache I/O so a hung filesystem cannot block token preparation or close ([#83](https://github.com/camunda/orchestration-cluster-api-dlang/issues/83)) ([ac24442](https://github.com/camunda/orchestration-cluster-api-dlang/commit/ac244427febc4660de710e47dec52e355d6643e8)), closes [#82](https://github.com/camunda/orchestration-cluster-api-dlang/issues/82)
+* join SDK I/O threads on close and bound shutdown tests ([#80](https://github.com/camunda/orchestration-cluster-api-dlang/issues/80)) ([b2f9a22](https://github.com/camunda/orchestration-cluster-api-dlang/commit/b2f9a2292d875e3d608b8936d6936fb1e9471158)), closes [#79](https://github.com/camunda/orchestration-cluster-api-dlang/issues/79)
+* retry job commands only when not applied (429/503) ([#77](https://github.com/camunda/orchestration-cluster-api-dlang/issues/77)) ([7f1c822](https://github.com/camunda/orchestration-cluster-api-dlang/commit/7f1c8223d4a77ad956477cd56b9156e42245f021)), closes [#76](https://github.com/camunda/orchestration-cluster-api-dlang/issues/76)
+
 # [11.0.0-alpha.23](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.22...v11.0.0-alpha.23) (2026-11-26)
 
 
