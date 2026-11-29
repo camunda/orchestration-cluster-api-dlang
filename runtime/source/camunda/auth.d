@@ -201,10 +201,8 @@ final class Authentication
         req.body_ = form;
         req.contentType = "application/x-www-form-urlencoded";
         req.headers["Accept"] = "application/json";
-        HttpResponse res;
-        try res = (tokenEngine is null ? defaultEngine() : tokenEngine).perform(req);
-        catch (NetworkException e)
-            throw new AuthException("Failed to reach the OAuth token endpoint: " ~ e.msg, __FILE__, __LINE__, e);
+        auto engine = tokenEngine is null ? defaultEngine() : tokenEngine;
+        auto res = performTokenRequest(() => engine.perform(req));
 
         if (res.status < 200 || res.status >= 300)
             throw new AuthException(format("token endpoint returned HTTP %s: %s", res.status, res.body_));
@@ -225,6 +223,35 @@ final class Authentication
         c.refreshAfterMono = clock.nowMs() + lead * 1000;
         c.refreshAfterWall = clock.nowWallMs() + lead * 1000;
         return c;
+    }
+}
+
+/// Run a token request, mapping its transport failures to `AuthException`.
+/// The API request that needed the token was never sent, so neither a
+/// network error nor an abandonment at close may escape as such: a
+/// `RequestAbandonedException` would report an unknown outcome, and a
+/// `NetworkException` would be retried as if the API call had failed.
+private HttpResponse performTokenRequest(scope HttpResponse delegate() @safe op)
+{
+    try return op();
+    catch (RequestAbandonedException e)
+        throw new AuthException("OAuth token request abandoned at close: " ~ e.msg, __FILE__, __LINE__, e);
+    catch (NetworkException e)
+        throw new AuthException("Failed to reach the OAuth token endpoint: " ~ e.msg, __FILE__, __LINE__, e);
+}
+
+unittest
+{
+    import std.exception : collectException;
+    import camunda.retry : isJobCommandRetryable, isRetryable, isUnknownOutcome;
+    Exception[] causes = [new RequestAbandonedException("closed"), new NetworkException("connection refused")];
+    foreach (cause; causes)
+    {
+        auto e = collectException(performTokenRequest(delegate HttpResponse() { throw cause; }));
+        assert(cast(AuthException) e !is null);
+        assert(!isUnknownOutcome(e));
+        assert(!isRetryable(e));
+        assert(!isJobCommandRetryable(e));
     }
 }
 
