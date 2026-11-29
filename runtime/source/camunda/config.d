@@ -41,6 +41,44 @@ struct RetryConfig
     long maxDelayMs = 2000;
 }
 
+/// Whether job `failJob` / `throwError` commands sent without a job lease
+/// token are retried after an unknown outcome (504, timeout, reset after
+/// sending). `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED`.
+enum UnfencedJobCommandRetry
+{
+    /// Never: such a command may have been applied, and a late retry could
+    /// act on another worker's activation of the job (the default).
+    off,
+    /// Only while this worker can still hold the job: until its deadline
+    /// minus `JobCommandRetryConfig.leaseMarginMs`.
+    withinLease,
+}
+
+/// Retry of job commands (complete / fail / throw error) after an unknown
+/// outcome. Commands carrying a job lease token, and `completeJob`, are
+/// always retried; this governs unfenced `failJob` / `throwError`.
+struct JobCommandRetryConfig
+{
+    /// `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` (`off` | `within-lease`).
+    UnfencedJobCommandRetry unfencedFailAndError = UnfencedJobCommandRetry.off;
+    /// `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS`: `within-lease` stops
+    /// retrying this long before the job's deadline. Default 2000.
+    long leaseMarginMs = 2000;
+}
+
+/// Parse an `UnfencedJobCommandRetry` setting (`off` | `within-lease`).
+UnfencedJobCommandRetry parseUnfencedJobCommandRetry(string s)
+{
+    switch (s.toLower)
+    {
+    case "off": return UnfencedJobCommandRetry.off;
+    case "within-lease": return UnfencedJobCommandRetry.withinLease;
+    default:
+        throw new ConfigException(
+            format("invalid CAMUNDA_JOB_COMMAND_RETRY_UNFENCED '%s' (expected off or within-lease)", s));
+    }
+}
+
 struct TlsConfig
 {
     string cert;
@@ -102,6 +140,9 @@ struct CamundaConfig
     TlsConfig tls;
     WorkerDefaults workerDefaults;
     bool restAddressExact;
+    /// Retry of job commands after an unknown outcome (see
+    /// `JobCommandRetryConfig`).
+    JobCommandRetryConfig jobCommandRetry;
 
     /// Resolve from the process environment.
     static CamundaConfig fromEnv()
@@ -202,12 +243,18 @@ struct CamundaConfig
         c.workerDefaults.startupJitterMaxSeconds =
             parseLong(get("CAMUNDA_WORKER_STARTUP_JITTER_MAX_SECONDS"), 0);
 
+        auto unfenced = get("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED");
+        if (unfenced.length) c.jobCommandRetry.unfencedFailAndError = parseUnfencedJobCommandRetry(unfenced);
+        c.jobCommandRetry.leaseMarginMs = parseLong(get("CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS"), 2000);
+
         c.validate();
         return c;
     }
 
     private void validate() const
     {
+        if (jobCommandRetry.leaseMarginMs < 0)
+            throw new ConfigException("CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS must not be negative");
         if (httpMaxConnections < 1)
             throw new ConfigException("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS must be at least 1");
         if (authStrategy == AuthStrategy.oauth)
@@ -616,4 +663,39 @@ unittest
     auto ok = CamundaConfig.fromMap(["CAMUNDA_TLS_KEYSTORE_PATH": "c.p12", "CAMUNDA_TLS_KEYSTORE_PASSWORD": "pw",
         "CAMUNDA_MTLS_CA_PATH": "ca.pem"]);
     assert(ok.tls.keystorePath == "c.p12" && ok.tls.keystorePassword == "pw" && ok.tls.isConfigured);
+}
+
+// #84: the unfenced job-command retry switch. Explicit config (overrides)
+// wins over the environment, which wins over the default `off`.
+unittest
+{
+    auto d = CamundaConfig.fromMap(null);
+    assert(d.jobCommandRetry.unfencedFailAndError == UnfencedJobCommandRetry.off);
+    assert(d.jobCommandRetry.leaseMarginMs == 2000);
+    auto c = CamundaConfig.fromMap(["CAMUNDA_JOB_COMMAND_RETRY_UNFENCED": "within-lease",
+        "CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS": "500"]);
+    assert(c.jobCommandRetry.unfencedFailAndError == UnfencedJobCommandRetry.withinLease);
+    assert(c.jobCommandRetry.leaseMarginMs == 500);
+    auto env = function string(string k) @safe {
+        return k == "CAMUNDA_JOB_COMMAND_RETRY_UNFENCED" ? "within-lease" : null;
+    };
+    assert(CamundaConfig.resolve(null, env).jobCommandRetry.unfencedFailAndError
+        == UnfencedJobCommandRetry.withinLease);
+    assert(CamundaConfig.resolve(["CAMUNDA_JOB_COMMAND_RETRY_UNFENCED": "off"], env)
+        .jobCommandRetry.unfencedFailAndError == UnfencedJobCommandRetry.off);
+    foreach (bad; ["always", "on", "within_lease"])
+    {
+        try
+        {
+            CamundaConfig.fromMap(["CAMUNDA_JOB_COMMAND_RETRY_UNFENCED": bad]);
+            assert(false, bad);
+        }
+        catch (ConfigException) {}
+    }
+    try
+    {
+        CamundaConfig.fromMap(["CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS": "-1"]);
+        assert(false);
+    }
+    catch (ConfigException) {}
 }

@@ -119,6 +119,9 @@ final class Transport
     // start and by `close`.
     private JoinHandle _prepThread;
     private Lock _closeLock;
+    // Job leases registered by this client's job workers, by job key.
+    private Lock _leaseLock;
+    private JobLease[string] _leases;
 
     /// This transport as a value other threads may hold (`spawn` arguments).
     ThreadSafe!Transport threadSafe()
@@ -142,6 +145,7 @@ final class Transport
         _auth.engine = _engine;
         _prepLock = new Lock;
         _closeLock = new Lock;
+        _leaseLock = new Lock;
         _prep = Chan!Prepared.make;
         // Programmatic headers win over CAMUNDA_DEFAULT_HEADERS on the same
         // (case-insensitive) name. Validate here too: `options.headers` is a
@@ -207,6 +211,33 @@ final class Transport
         return guardedRequest(method, path, body_, query, server).bytes;
     }
 
+    /// Record the lease of an activated job (its job lease token, if it
+    /// was activated `withLease`, and its deadline on `clock.nowMs`). Job
+    /// commands sent through this client for that key then carry the token
+    /// (unless the body sets one) and are retried per the lease
+    /// (camunda/orchestration-cluster-api-dlang#84). Job workers register
+    /// the jobs they activate and forget them once settled.
+    void registerJobLease(string jobKey, JobLease lease)
+    {
+        _leaseLock.run({ _leases[jobKey] = lease; });
+    }
+
+    /// Drop the lease of `jobKey` (see `registerJobLease`).
+    void forgetJobLease(string jobKey)
+    {
+        _leaseLock.run({ _leases.remove(jobKey); });
+    }
+
+    /// The lease registered for `jobKey`, or `JobLease.init` (no token, no
+    /// known deadline).
+    JobLease jobLease(string jobKey)
+    {
+        return _leaseLock.run({
+            if (auto p = jobKey in _leases) return *p;
+            return JobLease.init;
+        });
+    }
+
     /// Send a pre-built raw body (e.g. multipart/form-data) with auth,
     /// retry and backpressure. Returns the 2xx response.
     HttpResponse requestRaw(string method, string path, string contentType, const(ubyte)[] rawBody,
@@ -217,12 +248,21 @@ final class Transport
         HttpResponse res;
         try
         {
-            res = withRetry!HttpResponse(_config.retry, _clock, {
+            HttpResponse once()
+            {
                 HttpRequest req = baseRequest(method, path, query, server);
                 req.contentType = contentType;
                 req.rawBody = rawBody.dup;
                 return send(req);
-            }, isJobCommand(method, path) ? &isJobCommandRetryable : &isRetryable);
+            }
+            if (isJobCommand(method, path))
+            {
+                bool fenced;
+                try fenced = hasLeaseToken(parseJSON(cast(const(char)[]) rawBody));
+                catch (Exception) {}
+                res = jobCommandWithRetry(path, fenced, &once);
+            }
+            else res = withRetry!HttpResponse(_config.retry, _clock, &once, &isRetryable);
         }
         catch (Exception e)
         {
@@ -260,16 +300,21 @@ final class Transport
         try
         {
             const jobCommand = isJobCommand(method, path);
-            res = withRetry!HttpResponse(_config.retry, _clock, {
+            JSONValue payload = body_;
+            if (jobCommand) payload = withJobLeaseToken(payload, jobLease(jobCommandKey(path)).token);
+            HttpResponse once()
+            {
                 HttpRequest req = baseRequest(method, path, query, server);
-                if (shouldSendJsonBody(method, body_))
+                if (shouldSendJsonBody(method, payload))
                 {
-                    req.body_ = body_.toString;
+                    req.body_ = payload.toString;
                     req.contentType = "application/json";
                 }
                 req.longPoll = req.longPoll || isLongWait(method, path, req.body_);
                 return send(req);
-            }, jobCommand ? &isJobCommandRetryable : &isRetryable);
+            }
+            if (jobCommand) res = jobCommandWithRetry(path, hasLeaseToken(payload), &once);
+            else res = withRetry!HttpResponse(_config.retry, _clock, &once, &isRetryable);
         }
         catch (Exception e)
         {
@@ -278,6 +323,45 @@ final class Transport
         }
         _bp.recordHealthyHint();
         return res;
+    }
+
+    /// Send a job command per the job-command retry rule (see
+    /// `shouldRetryJobCommand`): retry with backoff and jitter, treat 404
+    /// (and 409 when fenced) on a retry as done, and warn once when the
+    /// retries run out. A failure is recorded for `isJobCommandFailureFor`
+    /// before it is rethrown.
+    private HttpResponse jobCommandWithRetry(string path, bool fenced,
+        scope HttpResponse delegate() @safe once)
+    {
+        const key = jobCommandKey(path);
+        const kind = jobCommandKind(path);
+        const deadline = jobLease(key).deadlineMs;
+        const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
+        uint attempt;
+        for (;;)
+        {
+            attempt++;
+            try return once();
+            catch (Exception e)
+            {
+                if (isDoneOnRetry(e, attempt, fenced))
+                {
+                    logDoneOnRetry(_config.logLevel, key, kind, e);
+                    return HttpResponse(204);
+                }
+                const delay = backoffDelayMs(_config.retry, attempt - 1);
+                const retry = shouldRetryJobCommand(e, kind, fenced, _config.jobCommandRetry,
+                    _clock.nowMs + delay, deadline);
+                if (!retry || attempt >= maxAttempts)
+                {
+                    if (retry)
+                        jobCommandLog(_config.logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, attempt));
+                    noteJobCommandFailure(e, key);
+                    throw e;
+                }
+                _clock.sleep(delay);
+            }
+        }
     }
 
     /// Base URL for `server`: the configured REST address (`…/v2`), or its
@@ -513,6 +597,120 @@ bool isJobActivation(string method, string path) pure nothrow @nogc
     auto p = path.findSplitBefore("?")[0];
     if (p.length && p[0] == '/') p = p[1 .. $];
     return p == "jobs/activation";
+}
+
+/// What a job registered with `Transport.registerJobLease` is held under.
+struct JobLease
+{
+    /// The job lease token (`ActivatedJobResult.jobLeaseToken`); empty when
+    /// the job was activated without `withLease`.
+    string token;
+    /// The job's deadline on the client's `Clock.nowMs`; `long.max` when
+    /// unknown.
+    long deadlineMs = long.max;
+}
+
+/// Whether a job command body carries a non-empty `jobLeaseToken`.
+bool hasLeaseToken(const JSONValue body_)
+{
+    if (body_.type != JSONType.object) return false;
+    if (auto p = "jobLeaseToken" in body_.objectNoRef)
+        return p.type == JSONType.string && p.str.length > 0;
+    return false;
+}
+
+/// `body_` with `jobLeaseToken` set to `token`, unless the body sets one
+/// already or `token` is empty. Leased jobs reject commands without it.
+JSONValue withJobLeaseToken(JSONValue body_, string token)
+{
+    if (!token.length || hasLeaseToken(body_)) return body_;
+    if (body_.type == JSONType.null_) body_ = emptyObject();
+    if (body_.type != JSONType.object) return body_;
+    JSONValue copy = emptyObject();
+    foreach (k, v; body_.objectNoRef) copy[k] = v;
+    copy["jobLeaseToken"] = token;
+    return copy;
+}
+
+unittest
+{
+    assert(hasLeaseToken(parseJSON(`{"jobLeaseToken":"t"}`)));
+    assert(!hasLeaseToken(parseJSON(`{"jobLeaseToken":""}`)));
+    assert(!hasLeaseToken(JSONValue.init));
+    auto b = parseJSON(`{"variables":{"a":1}}`);
+    auto w = withJobLeaseToken(b, "tok");
+    assert(w["jobLeaseToken"].str == "tok" && w["variables"]["a"].integer == 1);
+    assert("jobLeaseToken" !in b.objectNoRef, "the caller's body was changed");
+    assert(withJobLeaseToken(JSONValue.init, "tok")["jobLeaseToken"].str == "tok");
+    assert(withJobLeaseToken(parseJSON(`{"jobLeaseToken":"mine"}`), "tok")["jobLeaseToken"].str == "mine");
+    assert(withJobLeaseToken(b, null) == b);
+}
+
+/// The job key of a job command path (see `isJobCommand`).
+string jobCommandKey(string path) pure
+{
+    import std.algorithm.searching : findSplitBefore;
+    import std.string : lastIndexOf;
+    import std.uri : decodeComponent;
+    auto p = path.findSplitBefore("?")[0];
+    if (p.length && p[0] == '/') p = p[1 .. $];
+    if (p.length > 5) p = p[5 .. $]; // "jobs/"
+    const slash = p.lastIndexOf('/');
+    auto key = slash >= 0 ? p[0 .. slash] : p;
+    try return decodeComponent(key);
+    catch (Exception) return key;
+}
+
+/// The command of a job command path (see `isJobCommand`).
+JobCommandKind jobCommandKind(string path) pure
+{
+    import std.algorithm.searching : endsWith, findSplitBefore;
+    auto p = path.findSplitBefore("?")[0];
+    if (p.endsWith("/failure")) return JobCommandKind.fail;
+    if (p.endsWith("/error")) return JobCommandKind.throwError;
+    return JobCommandKind.complete;
+}
+
+unittest
+{
+    assert(jobCommandKey("/jobs/123/completion") == "123");
+    assert(jobCommandKey("jobs/9/failure?x=1") == "9");
+    assert(jobCommandKind("/jobs/1/failure") == JobCommandKind.fail);
+    assert(jobCommandKind("/jobs/1/error") == JobCommandKind.throwError);
+    assert(jobCommandKind("/jobs/1/completion") == JobCommandKind.complete);
+}
+
+/// Log a job command treated as done on a retry: 404 at debug, 409
+/// (stale lease token: superseded) at info.
+void logDoneOnRetry(LogLevel configured, string jobKey, JobCommandKind kind, Exception e)
+{
+    static immutable names = ["completeJob", "failJob", "throwError"];
+    const api = cast(ApiException) e;
+    if (api !is null && api.status == 409)
+        jobCommandLog(configured, LogLevel.info, "job " ~ jobKey ~ ": " ~ names[kind]
+            ~ " retry got 409: the job was re-activated (stale lease token); treated as superseded");
+    else
+        jobCommandLog(configured, LogLevel.debug_, "job " ~ jobKey ~ ": " ~ names[kind]
+            ~ " retry got 404: the first attempt landed or the job is gone; treated as done");
+}
+
+// The last job command that failed on this thread (thread-local), so a job
+// worker can tell a handler's own failure from an SDK job command's.
+private Exception lastJobCommandFailure;
+private string lastJobCommandFailureKey;
+
+private void noteJobCommandFailure(Exception e, string jobKey)
+{
+    lastJobCommandFailure = e;
+    lastJobCommandFailureKey = jobKey;
+}
+
+/// Whether `e` was thrown, on this thread, by a job command
+/// (complete / fail / throw error) this client sent for `jobKey`. A job
+/// worker never turns such an error into `failJob` for that job.
+bool isJobCommandFailureFor(const Exception e, string jobKey)
+{
+    return e !is null && e is lastJobCommandFailure && lastJobCommandFailureKey == jobKey;
 }
 
 /// A job command (`POST /jobs/{key}/completion|failure|error`). Job

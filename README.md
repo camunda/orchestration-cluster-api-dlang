@@ -319,22 +319,87 @@ first request and exits after 5 s without one.
 
 Requests are retried on transient failures (429, 502, 503, 504, network
 errors; see `CAMUNDA_SDK_HTTP_RETRY_*`). Job commands (`completeJob`,
-`failJob`, `throwJobError`) are the exception, because they are not
-idempotent: a command that was applied but whose response was lost gets
-404 when it is sent again.
+`failJob`, `throwJobError`) follow their own rule, the same in every Camunda
+SDK. It sorts a failed attempt into one of three classes:
 
-- A job command is retried only when the server says it was **not applied**
-  (429, 503) or the request was never sent (connection refused, DNS, TLS
-  handshake). This applies to direct calls and to the worker, and the
-  attempts are counted in one place.
-- On 504, 502, 500, a read timeout or a connection reset after sending, the
-  outcome is unknown and the command is **not** retried. The worker sends no
-  `failJob` after it: it logs a warning ("outcome unknown; the job may have
-  completed, otherwise it will time out and be re-activated"), frees the slot
-  and counts `worker.stats.outcomeUnknown`. If the command was not applied,
-  the job times out and is activated again.
-- A 404 on a job command is logged as "job not found (already completed,
-  failed or timed out)" and counted in `worker.stats.actionFailures`.
+- **not applied**: 429, 503, or the request was never sent (connection
+  refused, DNS, TLS handshake);
+- **unknown**: 504, 502, 500, a timeout, or a connection reset after the
+  request was sent. The command may have been applied;
+- **not found**: 404.
+
+Whether a command is retried depends on whether it is **fenced by a job
+lease token**. A job activated with a lease (`JobWorkerConfig.lease(true)`,
+`withLease` on the activation) carries a `jobLeaseToken`; the SDK sends it
+with that job's complete, fail and throw-error commands, from the worker and
+from your own `client.completeJob(key)` / `failJob` / `throwJobError` calls
+for a job the client's worker holds (leased jobs reject commands without
+it). The engine applies a command only with the current token, so a retried
+fenced command can never act on another worker's activation of the job.
+
+| Command | Lease token present | No lease token |
+|---|---|---|
+| `completeJob` | Retry not applied and unknown | Retry not applied and unknown |
+| `failJob` | Retry not applied and unknown | Retry not applied only (default); unknown per the switch below |
+| `throwJobError` (BPMN error) | Retry not applied and unknown | Same as `failJob` |
+
+`completeJob` is always safe to retry: the handler's work is done and the
+command only reports it. If a retry lands after another worker re-activated
+the job, it completes the job early and that worker gets 404, which is
+ordinary at-least-once behaviour. An unfenced `failJob` or `throwJobError`
+is different: once the lease has expired another worker may hold the job,
+and a late retry would fail or error-throw *its* activation.
+
+Retries back off with jitter and use the `CAMUNDA_SDK_HTTP_RETRY_*` attempt
+limit. Their outcome:
+
+- **404 on a retry** (any command): the first attempt landed, or the job is
+  gone. Treated as done and logged at debug; counted in
+  `worker.stats.doneOnRetry`.
+- **409 on a retry of a fenced command**: the job was re-activated (the
+  token is stale). Treated as done (superseded) and logged at info; counted
+  in `worker.stats.doneOnRetry`.
+- **Retries exhausted**: no `failJob` is sent (the engine is unreachable, so
+  it would fail the same way). One warning is logged: "job <key>: <command>
+  outcome unknown after N attempts; the job will time out and be
+  re-activated".
+- An unknown outcome that is not retried logs a warning ("outcome unknown;
+  the job may have completed, otherwise it will time out and be
+  re-activated") and counts `worker.stats.outcomeUnknown`. A 404 on a first
+  attempt is logged as "job not found" and counted in
+  `worker.stats.actionFailures`.
+
+`failJob` is only for errors thrown by **your handler's own code**. When a
+job command the SDK sends for the handler's job fails (including one the
+handler sends itself through `job.client`), the worker never answers it with
+`failJob` for that job; it leaves the job. A failing command for a
+*different* job is an ordinary handler error.
+
+**The switch: unfenced `failJob` / `throwJobError` after an unknown
+outcome.** `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` (or
+`JobWorkerConfig.jobCommandRetry(mode, marginMs)` per worker) takes:
+
+- `off` (default): not retried. Jobs activated without `withLease` are
+  unfenced, so by default their `failJob` behaviour is unchanged.
+- `within-lease`: retried, but only while this worker can still hold the
+  job: up to its deadline minus `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS`
+  (default 2000). Before the deadline no other worker can hold the job, so
+  a retry that lands only brings its re-activation forward; after it, the
+  risk above applies, so the retries stop there. Direct client calls retry
+  this way only for a job the client's worker activated (its deadline is
+  known).
+
+The trade-off: `within-lease` gets a failed job (and its retry count and
+backoff, or its BPMN error) to the engine sooner after a transient outage,
+at the cost of relying on the job's deadline and the margin to keep a late
+retry off another worker's activation; `off` never risks that, and leaves
+the job to time out instead. Precedence: the worker's own setting, then the
+client's explicit configuration (`CamundaOptions` / `fromEnv(overrides)`),
+then the environment, then `off`.
+
+**Handlers must be idempotent.** Under at-least-once delivery a handler can
+run again for the same job: whenever a command's outcome stays unknown, the
+job times out and is activated again.
 
 ### Memory tuning
 
@@ -408,6 +473,8 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_WORKER_REQUEST_TIMEOUT` | `10000` | Default long-poll request timeout, in milliseconds. |
 | `CAMUNDA_WORKER_NAME` | `d-sdk-worker` | Default worker name reported when activating jobs. |
 | `CAMUNDA_WORKER_STARTUP_JITTER_MAX_SECONDS` | `0` | Maximum random startup delay before the first poll, in seconds. |
+| `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` | `off` | `off` or `within-lease`: whether `failJob` / `throwError` without a job lease token are retried after an unknown outcome, until the job's deadline minus the margin (see "Retries for job commands"). |
+| `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS` | `2000` | With `within-lease`, stop retrying this many milliseconds before the job's deadline. |
 | `CAMUNDA_MTLS_CERT` | — | Inline PEM client certificate. |
 | `CAMUNDA_MTLS_KEY` | — | Inline PEM client private key. |
 | `CAMUNDA_MTLS_CA` | — | Inline PEM CA bundle. |
