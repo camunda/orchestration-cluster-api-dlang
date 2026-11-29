@@ -154,13 +154,9 @@ final class Transport
         _auth = new Authentication(_config, _clock);
         _bp = new BackpressureManager(_config.backpressureProfile, _clock);
         _engine = new HttpEngine(_config.httpMaxConnections);
-<<<<<<< HEAD
-        _auth.engine = _engine; // token requests share this client's engine
-=======
         // OAuth token requests run on this transport's engine, so `close`
         // ends and joins them too (never on the shared default engine).
         _auth.engine = _engine;
->>>>>>> b2f9a22 (fix: join SDK I/O threads on close and bound shutdown tests (#80))
         _prepLock = new Lock;
         _closeLock = new Lock;
         _prep = Chan!Prepared.make;
@@ -376,18 +372,6 @@ final class Transport
             dispatch(p, authHeaders);
             return;
         }
-<<<<<<< HEAD
-        _prepLock.run({
-            // Start the thread before recording it: if spawning throws,
-            // nothing is queued and `_prepRunning` stays false, so the next
-            // submission retries instead of queuing behind a missing thread.
-            if (!_prepRunning)
-            {
-                spawnDaemon(&prepLoop, threadSafe);
-                _prepRunning = true;
-            }
-            _prep.put(p);
-=======
         const refused = _prepLock.run({
             if (_closed) return true;
             _prep.put(p);
@@ -400,7 +384,6 @@ final class Transport
                 _prepThread = spawnBackground(&prepLoop, threadSafe);
             }
             return false;
->>>>>>> b2f9a22 (fix: join SDK I/O threads on close and bound shutdown tests (#80))
         });
         if (refused) throw new CamundaException(engineClosedError);
     }
@@ -1056,19 +1039,10 @@ unittest
     assert(blocking !is null && delivered !is null);
     assert(typeid(blocking) == typeid(delivered),
         typeid(blocking).toString ~ " became " ~ typeid(delivered).toString);
-<<<<<<< HEAD
     // Same message, up to the connect timing libcurl reports ("after N ms").
     import std.regex : regex, replaceAll;
     const timing = regex(`\d+ ms`);
     assert(blocking.msg.replaceAll(timing, "") == delivered.msg.replaceAll(timing, ""), delivered.msg);
-=======
-    // curl reports how long the connect took ("after N ms"): compare the
-    // messages without their numbers.
-    import std.regex : regex, replaceAll;
-    auto digits = regex(`[0-9]+`);
-    assert(blocking.msg.replaceAll(digits, "#") == delivered.msg.replaceAll(digits, "#"),
-        blocking.msg ~ " <> " ~ delivered.msg);
->>>>>>> b2f9a22 (fix: join SDK I/O threads on close and bound shutdown tests (#80))
 }
 
 unittest

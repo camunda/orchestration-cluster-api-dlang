@@ -48,17 +48,12 @@ final class Authentication
     private Clock clock;
     private CachedToken cached;
     private bool hasCached;
-<<<<<<< HEAD
     /// The owning client's engine for token requests (null: the
-    /// process-wide default engine).
+    /// process-wide default engine). A `Transport` sets its own so that
+    /// closing it also joins OAuth I/O.
     package(camunda) HttpEngine engine;
-=======
-    // The engine token requests run on; null means `defaultEngine`. A
-    // `Transport` sets its own so that closing it also joins OAuth I/O.
-    private HttpEngine tokenEngine;
     // Tests only: replaces the token request.
     package HttpResponse delegate(HttpRequest) @safe tokenPerformOverride;
->>>>>>> b2f9a22 (fix: join SDK I/O threads on close and bound shutdown tests (#80))
 
     this(const ref CamundaConfig config, Clock clock)
     {
@@ -78,10 +73,6 @@ final class Authentication
     }
 
     AuthStrategy authStrategy() const { return strategy; }
-
-    /// Run token requests on `engine` (null: the process-wide default).
-    /// Configuration: set it before the instance is shared.
-    void engine(HttpEngine engine) { tokenEngine = engine; }
 
     /// Stop authenticating: from now on a token that is not cached in
     /// memory is not read from disk, fetched, or written to disk, and
@@ -256,16 +247,9 @@ final class Authentication
         req.body_ = form;
         req.contentType = "application/x-www-form-urlencoded";
         req.headers["Accept"] = "application/json";
-<<<<<<< HEAD
-        HttpResponse res;
-        try res = engine is null ? perform(req) : engine.perform(req);
-        catch (NetworkException e)
-            throw new AuthException("Failed to reach the OAuth token endpoint: " ~ e.msg, __FILE__, __LINE__, e);
-=======
-        auto engine = tokenEngine is null ? defaultEngine() : tokenEngine;
+        auto eng = engine is null ? defaultEngine() : engine;
         auto res = performTokenRequest(() => tokenPerformOverride !is null
-            ? tokenPerformOverride(req) : engine.perform(req));
->>>>>>> b2f9a22 (fix: join SDK I/O threads on close and bound shutdown tests (#80))
+            ? tokenPerformOverride(req) : eng.perform(req));
 
         if (res.status < 200 || res.status >= 300)
             throw new AuthException(format("token endpoint returned HTTP %s: %s", res.status, res.body_));
