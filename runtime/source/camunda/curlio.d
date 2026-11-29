@@ -309,6 +309,8 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     curl_easy_setopt(e, CurlOption.writeheader, cast(void*) t);
     curl_easy_setopt(e, CurlOption.timeout_ms, cast(c_long) req.timeoutMs);
     curl_easy_setopt(e, CurlOption.connecttimeout_ms, cast(c_long) req.timeoutMs);
+    // No silent re-send on a reused connection (see `WireRequest.freshConnection`).
+    if (req.freshConnection) curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
 
     // TLS.
     if (req.caPath.length) str(CurlOption.cainfo, req.caPath);

@@ -45,6 +45,9 @@ struct HttpRequest
     string keystorePassword;
     /// A long poll (job activation): see `WireRequest.longPoll`.
     bool longPoll;
+    /// Send on a new connection, never a reused one: see
+    /// `WireRequest.freshConnection`.
+    bool freshConnection;
 }
 
 struct HttpResponse
@@ -284,6 +287,11 @@ struct WireRequest
     /// A long poll (job activation): it may wait on the server for a long
     /// time, so it does not count against the engine's connection limit.
     bool longPoll;
+    /// Open a new connection for this request. libcurl silently re-sends a
+    /// request whose reused connection closed before any answer; for a
+    /// command that must not be sent twice (an unfenced `failJob` /
+    /// `throwError`, #84) a fresh connection rules that out.
+    bool freshConnection;
 
     /// The request this was made from.
     HttpRequest toRequest() const
@@ -306,6 +314,7 @@ struct WireRequest
         r.keystorePath = keystorePath;
         r.keystorePassword = keystorePassword;
         r.longPoll = longPoll;
+        r.freshConnection = freshConnection;
         return r;
     }
 }
@@ -355,6 +364,7 @@ WireRequest toWire(const ref HttpRequest req)
     w.keystorePath = req.keystorePath;
     w.keystorePassword = req.keystorePassword;
     w.longPoll = req.longPoll;
+    w.freshConnection = req.freshConnection;
     return w;
 }
 

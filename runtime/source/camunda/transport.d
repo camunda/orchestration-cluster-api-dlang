@@ -279,6 +279,7 @@ final class Transport
                 HttpRequest req = baseRequest(method, path, query, server);
                 req.contentType = contentType;
                 req.rawBody = payload.dup;
+                req.freshConnection = needsFreshConnection(method, path, fenced);
                 return send(req);
             }
             if (jobCommand) res = jobCommandWithRetry(path, fenced, &once);
@@ -343,6 +344,7 @@ final class Transport
                     req.contentType = "application/json";
                 }
                 req.longPoll = req.longPoll || isLongWait(method, path, req.body_);
+                req.freshConnection = needsFreshConnection(method, path, hasLeaseToken(payload));
                 return send(req);
             }
             if (jobCommand) res = jobCommandWithRetry(path, hasLeaseToken(payload), &once);
@@ -558,6 +560,8 @@ final class Transport
         }
         req.longPoll = req.longPoll || p.longPoll || isLongWait(p.method, p.path, req.body_);
         if (p.timeoutMs > 0) req.timeoutMs = p.timeoutMs;
+        if (needsFreshConnection(p.method, p.path, false))
+            req.freshConnection = needsFreshConnection(p.method, p.path, jsonHasLeaseToken(p.jsonBody));
         _engine.submit(req, p.sink, p.tag);
     }
 
@@ -684,6 +688,35 @@ interface JobCommandStats
 }
 
 /// Whether a job command body carries a non-empty `jobLeaseToken`.
+/// Whether a request must go on a new connection (#84): an unfenced
+/// `failJob` / `throwError`. After an unknown outcome it must not be sent
+/// again, and libcurl re-sends a request whose reused connection closed
+/// before any answer. `completeJob` and fenced commands may be retried, so
+/// they keep reusing connections.
+bool needsFreshConnection(string method, string path, bool fenced)
+{
+    return !fenced && isJobCommand(method, path) && jobCommandKind(path) != JobCommandKind.complete;
+}
+
+unittest
+{
+    assert(needsFreshConnection("POST", "/jobs/1/failure", false));
+    assert(needsFreshConnection("POST", "/jobs/1/error", false));
+    assert(!needsFreshConnection("POST", "/jobs/1/failure", true));
+    assert(!needsFreshConnection("POST", "/jobs/1/completion", false));
+    assert(!needsFreshConnection("POST", "/jobs/activation", false));
+    assert(jsonHasLeaseToken(`{"jobLeaseToken":"t"}`));
+    assert(!jsonHasLeaseToken(`{"jobLeaseToken":""}`) && !jsonHasLeaseToken("") && !jsonHasLeaseToken("{nope"));
+}
+
+/// `hasLeaseToken` of a JSON text; false when it is not JSON.
+bool jsonHasLeaseToken(string jsonBody)
+{
+    if (!jsonBody.length) return false;
+    try return hasLeaseToken(parseJSON(jsonBody));
+    catch (Exception) return false;
+}
+
 bool hasLeaseToken(const JSONValue body_)
 {
     if (body_.type != JSONType.object) return false;

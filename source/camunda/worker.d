@@ -1435,6 +1435,7 @@ version (unittest)
         port.put((cast(InternetAddress) listener.localAddress).port);
         Socket[] conns;
         string[] pending;
+        bool[] dead;
         int handedOut, completed, failed, maxOutstanding, badFailures;
         bool reported;
         auto set = new SocketSet();
@@ -1657,6 +1658,8 @@ version (unittest)
     /// arrived, it sends "commands others tokens" on `done`: the requests
     /// to `<command>`, the job commands to other paths (e.g. a follow-up
     /// failJob), and the job commands that carried a `jobLeaseToken`.
+    /// A status of 0 closes the connection after reading the request,
+    /// without an answer: a transport failure after the command was sent.
     /// Serves until `quit`.
     private void scriptedCommandServer(immutable(int)[] statuses, int settle, string command, string jobJson,
         Chan!int port, Chan!string done, Chan!int quit)
@@ -1675,6 +1678,7 @@ version (unittest)
         port.put((cast(InternetAddress) listener.localAddress).port);
         Socket[] conns;
         string[] pending;
+        bool[] dead;
         bool handedOut, reported;
         int commands, others, tokens;
         auto set = new SocketSet();
@@ -1684,16 +1688,17 @@ version (unittest)
         {
             set.reset();
             set.add(listener);
-            foreach (c; conns) set.add(c);
+            foreach (i, c; conns) if (!dead[i]) set.add(c);
             if (Socket.select(set, null, null, 50.msecs) <= 0) continue;
             if (set.isSet(listener))
             {
                 conns ~= listener.accept();
                 pending ~= "";
+                dead ~= false;
             }
             foreach (i, c; conns)
             {
-                if (!set.isSet(c)) continue;
+                if (dead[i] || !set.isSet(c)) continue;
                 ubyte[8192] chunk;
                 const n = c.receive(chunk[]);
                 if (n <= 0) continue;
@@ -1728,8 +1733,19 @@ version (unittest)
                     }
                     else if (head.canFind("/v2/jobs/1/")) others++;
                     if (head.canFind("/v2/jobs/1/") && body_.canFind(`"jobLeaseToken"`)) tokens++;
-                    // Status 0: never answer (the outcome stays unknown).
-                    if (status != 0)
+                    if (status == 0)
+                    {
+                        if (!reported && isTarget && commands >= settle)
+                        {
+                            reported = true;
+                            done.put(format("%d %d %d", commands, others, tokens));
+                        }
+                        c.close();
+                        dead[i] = true;
+                        break;
+                    }
+                    // Status -1: never answer (the outcome stays unknown).
+                    if (status != -1)
                         c.send(format("HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
                             status, reply.length, reply));
                     if (!reported && isTarget && (status == 200 || commands >= settle))
@@ -1740,7 +1756,7 @@ version (unittest)
                 }
             }
         }
-        foreach (c; conns) c.close();
+        foreach (i, c; conns) if (!dead[i]) c.close();
         done.put(format("%d %d %d", commands, others, tokens));
     }
 
@@ -1861,7 +1877,7 @@ unittest
 {
     import std.format : format;
     WorkerStats s;
-    auto summary = scriptedCommandRun([0], 1, Act.complete, plainJob, s, null, null, 200);
+    auto summary = scriptedCommandRun([-1], 1, Act.complete, plainJob, s, null, null, 200);
     assert(summary == "1 0 0", summary);
     assert(s.outcomeUnknown == 1 && s.unaccounted == 0 && s.actionFailures == 0
         && s.completed == 0 && s.failed == 0, format("%s", s));
@@ -2734,6 +2750,7 @@ version (unittest)
         port.put((cast(InternetAddress) listener.localAddress).port);
         Socket[] conns;
         string[] pending;
+        bool[] dead;
         string[] log;
         size_t next;
         int handedOut, completed;
@@ -2999,4 +3016,114 @@ unittest
         ["CAMUNDA_JOB_COMMAND_RETRY_UNFENCED": "within-lease"],
         (JobWorkerConfig c) => c.jobCommandRetry(UnfencedJobCommandRetry.off));
     assert(summary == "1 0 0", summary);
+}
+
+// #84: a transport failure after a job command was sent (the connection
+// closes without an answer) leaves the outcome unknown: the command may have
+// been applied. An unfenced failJob / throwError (retries off) is then not
+// sent again, and no failJob follows, whoever issued the command.
+unittest
+{
+    import std.format : format;
+    foreach (act; [Act.fail, Act.error, Act.clientFail])
+    {
+        WorkerStats s;
+        auto summary = scriptedCommandRun([0, 0, 0], 1, act, plainJob, s);
+        assert(summary == "1 0 0", format("%s: %s", act, summary));
+        assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0 && s.errored == 0
+            && s.handlerExceptions == 0, format("%s: %s", act, s));
+    }
+}
+
+// #84: a completeJob whose outcome is unknown after a transport failure is
+// retried (with and without a token) and no failJob follows.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([0], 2, Act.complete, plainJob, s);
+    assert(summary == "2 0 0", summary);
+    assert(s.completed == 1 && s.outcomeUnknown == 0 && s.failed == 0, format("%s", s));
+    summary = scriptedCommandRun([0], 2, Act.complete, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.completed == 1 && s.outcomeUnknown == 0 && s.failed == 0, format("%s", s));
+}
+
+// #84: the lease deadline on an injected clock. With `within-lease`, an
+// unfenced failJob sent through the client after an unknown outcome is
+// retried only while `deadline - margin` lies ahead: every attempt is sent
+// before it, the retry that would land past it is never sent, and the
+// command ends as outcome unknown (no failJob follow-up).
+unittest
+{
+    import camunda.clock : TestClock;
+    import camunda.config : JobCommandRetryConfig;
+    import camunda.generated : JobKey;
+    import camunda.transport : CamundaOptions, JobLease, isUnknownJobCommandFailureFor, clearJobCommandFailures;
+    import std.conv : to;
+    import std.format : format, formattedRead;
+    immutable(int)[] all504;
+    foreach (_; 0 .. 200) all504 ~= 504;
+    foreach (fenced; [false, true])
+    {
+        auto port = Chan!int.make;
+        auto done = Chan!string.make;
+        auto quit = Chan!int.make;
+        auto server = spawn(&scriptedCommandServer, all504, 1_000, "failure", plainJob, port, done, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        auto clock = new TestClock(10_000);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "200",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "100",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "100",
+        ];
+        auto client = CamundaClient.create(o.withClock(clock));
+        enum deadline = 12_000, margin = 500, bound = deadline - margin;
+        JobLease lease;
+        if (fenced) lease.token = "tok-1";
+        lease.deadlineMs = deadline;
+        lease.hasCommandRetry = true;
+        lease.commandRetry.unfencedFailAndError = UnfencedJobCommandRetry.withinLease;
+        lease.commandRetry.leaseMarginMs = margin;
+        client.transport.registerJobLease("1", lease);
+        clearJobCommandFailures();
+        Exception err;
+        try client.failJob(JobKey.assumeExists("1"));
+        catch (Exception e) err = e;
+        assert(err !is null, "504s must not end as success");
+        quit.put(1);
+        server.join();
+        joined = true;
+        string summary;
+        done.take(summary);
+        int commands, others, tokens;
+        auto rest = summary;
+        rest.formattedRead!"%d %d %d"(commands, others, tokens);
+        assert(others == 0, "a follow-up command was sent: " ~ summary);
+        const sleeps = clock.sleeps;
+        // One sleep before each retry: attempt i is sent at 10_000 + sum(sleeps[0 .. i]).
+        assert(commands == sleeps.length + 1, format("%s %s", summary, sleeps));
+        long at = 10_000;
+        foreach (d; sleeps) at += d;
+        if (fenced)
+        {
+            // A token makes the retry idempotent: it is not bounded by the
+            // lease (#84 table) and runs until the attempts run out.
+            assert(commands == 200 && tokens == 200, summary);
+        }
+        else
+        {
+            assert(commands > 1, summary);
+            assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
+            assert(clock.nowMs < bound, format("%s", clock.nowMs));
+            assert(tokens == 0, summary);
+            assert(isUnknownJobCommandFailureFor(err, "1"), err.msg);
+        }
+    }
 }
