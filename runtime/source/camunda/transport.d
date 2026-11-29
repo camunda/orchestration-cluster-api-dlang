@@ -293,10 +293,7 @@ final class Transport
         return res;
     }
 
-    /// Take a backpressure permit for `method path` unless it is exempt
-    /// (see `isBackpressureExempt`). Returns whether a permit was taken, so
-    /// the caller releases only what it acquired.
-    /// `admit`, recording a refusal of a job command (closed client) for
+    /// Run `admit`, recording a refusal of a job command (closed client) for
     /// `isJobCommandFailureFor`, so a worker never turns it into `failJob`.
     private bool admitRequest(string method, string path)
     {
@@ -308,6 +305,9 @@ final class Transport
         }
     }
 
+    /// Take a backpressure permit for `method path` unless it is exempt
+    /// (see `isBackpressureExempt`). Returns whether a permit was taken, so
+    /// the caller releases only what it acquired.
     private bool admit(string method, string path)
     {
         ensureOpen();
