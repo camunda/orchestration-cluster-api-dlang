@@ -374,15 +374,18 @@ final class Transport
         }
         const refused = _prepLock.run({
             if (_closed) return true;
-            _prep.put(p);
+            // Start the thread before recording it: if spawning throws,
+            // nothing is queued and `_prepRunning` stays false, so the next
+            // submission retries instead of queuing behind a missing thread.
             if (!_prepRunning)
             {
-                _prepRunning = true;
                 // The last one gave up the loop under this lock and takes
                 // no lock after that, so this only waits for it to return.
                 _prepThread.join(false);
                 _prepThread = spawnBackground(&prepLoop, threadSafe);
+                _prepRunning = true;
             }
+            _prep.put(p);
             return false;
         });
         if (refused) throw new CamundaException(engineClosedError);
