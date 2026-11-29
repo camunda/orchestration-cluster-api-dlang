@@ -594,7 +594,12 @@ final class HttpEngine
 
     /// The I/O thread returns after `close`: forget its multi handle
     /// before it is freed, so a later `close` never wakes a freed one.
-    package void closedExit() { crashed(); }
+    /// Queued submissions stay queued: `close` ends them after the join,
+    /// so one accepted after the I/O thread's last drain is never lost.
+    package void closedExit()
+    {
+        lock.run({ running = false; multi = null; });
+    }
 
     /// A request `detach` found, for the I/O thread to pick up.
     package Submission pendingAfterDetach;
