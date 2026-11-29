@@ -254,7 +254,10 @@ To shut down, stop the workers, then call `client.close()`: it ends any
 request still in flight, refuses new ones, and returns once every I/O thread
 the client started has exited. A handler still running after a worker's
 `shutdownTimeoutMs` is not waited for (it runs your code); its client calls
-then fail with a `CamundaException`.
+then fail with a `CamundaException`. At that timeout each job still held is
+reported once in `worker.stats`: a command sent without an answer counts as
+`outcomeUnknown`, a command waiting for a retry as `actionFailures`, and a
+job still with its handler as `unaccounted`. No `failJob` follows any of them.
 
 <!-- snippet-source: examples/readme.d | regions: JobWorker -->
 
