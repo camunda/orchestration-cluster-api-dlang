@@ -914,6 +914,10 @@ final class JobWorker
                 // ticket from now on sees the flag and skips it.
                 ctl.abandon();
                 abandoned = true;
+                // Commands the dispatcher still owns are settled by nobody
+                // now: their jobs' leases are dropped (no handler holds them).
+                foreach (ref p; inFlight) unheld[p.command.leaseId] = true;
+                foreach (ref p; retrying) unheld[p.command.leaseId] = true;
                 break;
             }
             // Activate when enough capacity is free, unless queued jobs wait

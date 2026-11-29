@@ -263,25 +263,25 @@ final class Transport
     HttpResponse requestRaw(string method, string path, string contentType, const(ubyte)[] rawBody,
         ServerBase server = ServerBase.api, string[string] query = null)
     {
-        const gated = admit(method, path);
+        const gated = admitRequest(method, path);
         scope (exit) if (gated) _bp.release();
         HttpResponse res;
         try
         {
+            const(ubyte)[] payload = rawBody;
+            bool fenced;
+            const jobCommand = isJobCommand(method, path);
+            if (jobCommand)
+                payload = rawWithJobLeaseToken(contentType, rawBody,
+                    jobLease(jobCommandKey(path)).token, fenced);
             HttpResponse once()
             {
                 HttpRequest req = baseRequest(method, path, query, server);
                 req.contentType = contentType;
-                req.rawBody = rawBody.dup;
+                req.rawBody = payload.dup;
                 return send(req);
             }
-            if (isJobCommand(method, path))
-            {
-                bool fenced;
-                try fenced = hasLeaseToken(parseJSON(cast(const(char)[]) rawBody));
-                catch (Exception) {}
-                res = jobCommandWithRetry(path, fenced, &once);
-            }
+            if (jobCommand) res = jobCommandWithRetry(path, fenced, &once);
             else res = withRetry!HttpResponse(_config.retry, _clock, &once, &isRetryable);
         }
         catch (Exception e)
@@ -296,6 +296,18 @@ final class Transport
     /// Take a backpressure permit for `method path` unless it is exempt
     /// (see `isBackpressureExempt`). Returns whether a permit was taken, so
     /// the caller releases only what it acquired.
+    /// `admit`, recording a refusal of a job command (closed client) for
+    /// `isJobCommandFailureFor`, so a worker never turns it into `failJob`.
+    private bool admitRequest(string method, string path)
+    {
+        try return admit(method, path);
+        catch (Exception e)
+        {
+            if (isJobCommand(method, path)) noteJobCommandFailure(e, jobCommandKey(path), false);
+            throw e;
+        }
+    }
+
     private bool admit(string method, string path)
     {
         ensureOpen();
@@ -314,7 +326,7 @@ final class Transport
     private HttpResponse guardedRequest(string method, string path, JSONValue body_, string[string] query,
         ServerBase server)
     {
-        const gated = admit(method, path);
+        const gated = admitRequest(method, path);
         scope (exit) if (gated) _bp.release();
         HttpResponse res;
         try
@@ -678,6 +690,61 @@ bool hasLeaseToken(const JSONValue body_)
     if (auto p = "jobLeaseToken" in body_.objectNoRef)
         return p.type == JSONType.string && p.str.length > 0;
     return false;
+}
+
+/// Whether `contentType` is JSON (`application/json`, any parameters).
+bool isJsonContentType(string contentType)
+{
+    import std.string : indexOf, strip, toLower;
+    auto i = contentType.indexOf(';');
+    auto media = (i < 0 ? contentType : contentType[0 .. i]).strip.toLower;
+    return media == "application/json";
+}
+
+unittest
+{
+    assert(isJsonContentType("application/json"));
+    assert(isJsonContentType("Application/JSON; charset=utf-8"));
+    assert(!isJsonContentType("multipart/form-data; boundary=x"));
+    assert(!isJsonContentType(""));
+}
+
+/// A raw job-command body with the activation's `token` added, as
+/// `withJobLeaseToken` does for JSON bodies: only a JSON object body
+/// without its own token changes. `fenced` is set when the sent body
+/// carries a token.
+const(ubyte)[] rawWithJobLeaseToken(string contentType, const(ubyte)[] rawBody, string token,
+    out bool fenced)
+{
+    if (!isJsonContentType(contentType)) return rawBody;
+    try
+    {
+        auto parsed = rawBody.length ? parseJSON(cast(const(char)[]) rawBody) : JSONValue.init;
+        if (hasLeaseToken(parsed)) { fenced = true; return rawBody; }
+        auto withToken = withJobLeaseToken(parsed, token);
+        if (!hasLeaseToken(withToken)) return rawBody;
+        fenced = true;
+        return cast(const(ubyte)[]) withToken.toString;
+    }
+    catch (Exception) return rawBody; // not JSON: sent as given
+}
+
+// #84: requestRaw adds the lease token to JSON job commands like
+// requestJson does, and keeps an explicit one.
+unittest
+{
+    bool fenced;
+    auto b = rawWithJobLeaseToken("application/json", cast(const(ubyte)[]) `{"variables":{}}`, "tok", fenced);
+    assert(fenced && parseJSON(cast(const(char)[]) b)["jobLeaseToken"].str == "tok");
+    b = rawWithJobLeaseToken("application/json; charset=utf-8", null, "tok", fenced);
+    assert(fenced && parseJSON(cast(const(char)[]) b)["jobLeaseToken"].str == "tok");
+    const own = cast(const(ubyte)[]) `{"jobLeaseToken":"mine"}`;
+    assert(rawWithJobLeaseToken("application/json", own, "tok", fenced) is own && fenced);
+    const plain = cast(const(ubyte)[]) `{}`;
+    assert(rawWithJobLeaseToken("application/json", plain, null, fenced) is plain && !fenced);
+    assert(rawWithJobLeaseToken("text/plain", plain, "tok", fenced) is plain && !fenced);
+    const bad = cast(const(ubyte)[]) `{nope`;
+    assert(rawWithJobLeaseToken("application/json", bad, "tok", fenced) is bad && !fenced);
 }
 
 /// `body_` with `jobLeaseToken` set to `token`, unless the body sets one
@@ -1341,6 +1408,13 @@ unittest
     assert(raw !is null && raw.msg == engineClosedError);
     auto job = collectException!CamundaException(t.requestJson("POST", "/jobs/1/completion", JSONValue.init, null));
     assert(job !is null && job.msg == engineClosedError);
+    // Recorded as a job-command failure, so a worker does not fail the job
+    // for it (#84).
+    assert(isJobCommandFailureFor(job, "1"));
+    auto rawJob = collectException!CamundaException(t.requestRaw("POST", "/jobs/2/completion",
+        "application/json", null));
+    assert(rawJob !is null && isJobCommandFailureFor(rawJob, "2"));
+    assert(!isJobCommandFailureFor(raw, "1"));
     auto sub = collectException!CamundaException(t.submitJson("POST", "/jobs/1/completion", "{}",
         ThreadSafe!HttpSink.init, 1));
     assert(sub !is null && sub.msg == engineClosedError);
