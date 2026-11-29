@@ -687,7 +687,6 @@ interface JobCommandStats
     void countDoneOnRetry();
 }
 
-/// Whether a job command body carries a non-empty `jobLeaseToken`.
 /// Whether a request must go on a new connection (#84): an unfenced
 /// `failJob` / `throwError`. After an unknown outcome it must not be sent
 /// again, and libcurl re-sends a request whose reused connection closed
@@ -717,6 +716,7 @@ bool jsonHasLeaseToken(string jsonBody)
     catch (Exception) return false;
 }
 
+/// Whether a job command body carries a non-empty `jobLeaseToken`.
 bool hasLeaseToken(const JSONValue body_)
 {
     if (body_.type != JSONType.object) return false;
