@@ -137,6 +137,9 @@ final class Transport
         _auth = new Authentication(_config, _clock);
         _bp = new BackpressureManager(_config.backpressureProfile, _clock);
         _engine = new HttpEngine(_config.httpMaxConnections);
+        // OAuth token requests run on this transport's engine, so `close`
+        // ends and joins them too (never on the shared default engine).
+        _auth.engine = _engine;
         _prepLock = new Lock;
         _closeLock = new Lock;
         _prep = Chan!Prepared.make;
@@ -235,9 +238,17 @@ final class Transport
     /// the caller releases only what it acquired.
     private bool admit(string method, string path)
     {
+        ensureOpen();
         if (isBackpressureExempt(method, path)) return false;
-        _bp.acquire();
+        _bp.acquire(() => isClosed, engineClosedError);
         return true;
+    }
+
+    /// Throw the engine-closed `CamundaException` once `close` was called:
+    /// every request entry point checks this before admission or auth.
+    private void ensureOpen()
+    {
+        if (isClosed) throw new CamundaException(engineClosedError);
     }
 
     private HttpResponse guardedRequest(string method, string path, JSONValue body_, string[string] query,
@@ -333,6 +344,7 @@ final class Transport
     void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
         bool longPoll = false, long timeoutMs = 0)
     {
+        ensureOpen();
         auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs);
         string[string] authHeaders;
         if (_auth.tryHeaders(authHeaders))
@@ -360,8 +372,8 @@ final class Transport
     /// `CamundaException`), end the queued and in-flight ones with
     /// `CamundaException` ("the HTTP engine is closed"), and join every
     /// thread the transport started. Once it returns, none of them is
-    /// running. Bounded: a request waiting for an OAuth token waits at most
-    /// for that token request's timeout. Idempotent and thread-safe.
+    /// running. OAuth token requests run on this transport's engine, so a
+    /// token request in flight is ended too. Idempotent and thread-safe.
     void close()
     {
         _closeLock.run({
@@ -374,10 +386,13 @@ final class Transport
                 // method is the stop signal).
                 if (_prepRunning) _prep.put(Prepared.init);
             });
+            // Close the engine first: it ends a token request in flight
+            // (it runs on this engine), so the join below does not wait
+            // for it.
+            _engine.close();
             h.join(false);
             Prepared p;
             while (_prep.tryTake(p)) if (p.method.length) refuse(p);
-            _engine.close();
         });
     }
 
@@ -988,7 +1003,12 @@ unittest
     assert(blocking !is null && delivered !is null);
     assert(typeid(blocking) == typeid(delivered),
         typeid(blocking).toString ~ " became " ~ typeid(delivered).toString);
-    assert(blocking.msg == delivered.msg, delivered.msg);
+    // curl reports how long the connect took ("after N ms"): compare the
+    // messages without their numbers.
+    import std.regex : regex, replaceAll;
+    auto digits = regex(`[0-9]+`);
+    assert(blocking.msg.replaceAll(digits, "#") == delivered.msg.replaceAll(digits, "#"),
+        blocking.msg ~ " <> " ~ delivered.msg);
 }
 
 unittest
@@ -1000,4 +1020,36 @@ unittest
     r.authError = true;
     try { r.get; assert(false); }
     catch (AuthException e) assert(e.msg == "authentication error: token endpoint returned 401", e.msg);
+}
+
+// After `close`, every request entry point fails at once with the
+// engine-closed error, before backpressure admission or authentication:
+// no OAuth token request is sent (an unreachable token endpoint would
+// otherwise surface as `AuthException`). Token requests run on the
+// transport's own engine, so a fetch after close is refused there too
+// (camunda/orchestration-cluster-api-dlang#79).
+unittest
+{
+    import std.exception : collectException;
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1"));
+    t.close();
+    foreach (m; ["GET", "POST"])
+    {
+        auto e = collectException!CamundaException(t.requestJson(m, "/topology", JSONValue.init, null));
+        assert(e !is null && e.msg == engineClosedError, e is null ? "no error" : e.msg);
+    }
+    auto raw = collectException!CamundaException(t.requestRaw("POST", "/resources", "text/plain", null));
+    assert(raw !is null && raw.msg == engineClosedError);
+    auto job = collectException!CamundaException(t.requestJson("POST", "/jobs/1/completion", JSONValue.init, null));
+    assert(job !is null && job.msg == engineClosedError);
+    auto sub = collectException!CamundaException(t.submitJson("POST", "/jobs/1/completion", "{}",
+        ThreadSafe!HttpSink.init, 1));
+    assert(sub !is null && sub.msg == engineClosedError);
+    auto tok = collectException!CamundaException(t.auth.headers());
+    assert(tok !is null && tok.msg == engineClosedError, tok is null ? "no error" : tok.msg);
 }

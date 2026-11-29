@@ -1288,21 +1288,29 @@ unittest
 version (unittest)
 {
     /// Answers its first request slowly: the head after `delayMs`, then the
-    /// body after another `delayMs`.
-    private void slowServer(Chan!int port, int delayMs)
+    /// body after another `delayMs`. Puts 1 on `received` once it has the
+    /// request. Every wait is bounded (10 s), so a client that never
+    /// connects cannot hang the test's teardown.
+    private void slowServer(Chan!int port, Chan!int received, int delayMs)
     {
         import core.thread : Thread;
-        import core.time : msecs;
-        import std.socket : TcpSocket, InternetAddress;
+        import core.time : msecs, seconds;
+        import std.socket : TcpSocket, InternetAddress, SocketSet, Socket,
+            SocketOptionLevel, SocketOption;
         auto listener = new TcpSocket();
         scope (exit) listener.close();
         listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
         listener.listen(4);
         port.put((cast(InternetAddress) listener.localAddress).port);
+        auto ready = new SocketSet;
+        ready.add(listener);
+        if (Socket.select(ready, null, null, 10.seconds) <= 0) return;
         auto conn = listener.accept();
         scope (exit) conn.close();
+        conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 10.seconds);
         ubyte[4096] chunk;
-        conn.receive(chunk[]);
+        if (conn.receive(chunk[]) <= 0) return;
+        received.put(1);
         Thread.sleep(delayMs.msecs);
         conn.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n");
         Thread.sleep(delayMs.msecs);
@@ -1320,7 +1328,8 @@ unittest
     import camunda.safeio : monoNowMs, sleepMs;
 
     auto port = Chan!int.make;
-    auto server = spawn(&slowServer, port, 1_500);
+    auto received = Chan!int.make;
+    auto server = spawn(&slowServer, port, received, 1_500);
     scope (exit) server.join();
     int p;
     port.take(p);
@@ -1331,7 +1340,10 @@ unittest
     req.timeoutMs = 10_000;
     auto results = Chan!HttpResult.make;
     engine.submit(req, ChanSink.of(results), 7);
-    sleepMs(200);
+    // Close only once the server has the request, so the transfer is in
+    // flight (not merely queued) when `close` runs.
+    int got;
+    assert(received.takeFor(got, 10_000), "the server never received the request");
     assert(engine.threadsAlive == 1);
     const start = monoNowMs;
     engine.close();
@@ -1360,7 +1372,7 @@ unittest
     import camunda.errors : NetworkException;
 
     auto port = Chan!int.make;
-    auto server = spawn(&slowServer, port, 700);
+    auto server = spawn(&slowServer, port, Chan!int.make, 700);
     int p;
     port.take(p);
     HttpRequest req;
@@ -1382,7 +1394,7 @@ unittest
     import camunda.safeio : monoNowMs;
 
     auto port = Chan!int.make;
-    auto server = spawn(&slowServer, port, 600);
+    auto server = spawn(&slowServer, port, Chan!int.make, 600);
     int p;
     port.take(p);
     auto engine = new HttpEngine(1);

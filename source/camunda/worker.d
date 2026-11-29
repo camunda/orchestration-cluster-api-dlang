@@ -1290,6 +1290,11 @@ unittest
     const start = monoNowMs;
     worker.run(&sleepyHandler, 50L);
     stopper.join();
+    // Cleanup detaches the handlers of an abandoned run and still reports
+    // an empty pool, so the pool count only proves every handler was
+    // joined when the run was not abandoned.
+    assert(!worker.control.get.abandoned, "the run timed out with handlers running");
+    assert(worker.stats.unaccounted == 0, format("%s", worker.stats));
     assert(worker.pool.live == 0, format("%s handler threads outlived run", worker.pool.live));
     client.close();
     const elapsed = monoNowMs - start;

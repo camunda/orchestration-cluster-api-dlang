@@ -43,6 +43,9 @@ final class Authentication
     private Clock clock;
     private CachedToken cached;
     private bool hasCached;
+    // The engine token requests run on; null means `defaultEngine`. A
+    // `Transport` sets its own so that closing it also joins OAuth I/O.
+    private HttpEngine tokenEngine;
 
     this(const ref CamundaConfig config, Clock clock)
     {
@@ -61,6 +64,10 @@ final class Authentication
     }
 
     AuthStrategy authStrategy() const { return strategy; }
+
+    /// Run token requests on `engine` (null: the process-wide default).
+    /// Configuration: set it before the instance is shared.
+    void engine(HttpEngine engine) { tokenEngine = engine; }
 
     /// Headers to attach to an API request. Refreshes the OAuth token if needed.
     string[string] headers()
@@ -195,7 +202,7 @@ final class Authentication
         req.contentType = "application/x-www-form-urlencoded";
         req.headers["Accept"] = "application/json";
         HttpResponse res;
-        try res = perform(req);
+        try res = (tokenEngine is null ? defaultEngine() : tokenEngine).perform(req);
         catch (NetworkException e)
             throw new AuthException("Failed to reach the OAuth token endpoint: " ~ e.msg, __FILE__, __LINE__, e);
 
