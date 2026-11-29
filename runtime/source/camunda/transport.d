@@ -335,7 +335,9 @@ final class Transport
     {
         const key = jobCommandKey(path);
         const kind = jobCommandKind(path);
-        const deadline = jobLease(key).deadlineMs;
+        const lease = jobLease(key);
+        const deadline = lease.deadlineMs;
+        const commandRetry = lease.hasCommandRetry ? lease.commandRetry : _config.jobCommandRetry;
         const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
         uint attempt;
         for (;;)
@@ -350,7 +352,7 @@ final class Transport
                     return HttpResponse(204);
                 }
                 const delay = backoffDelayMs(_config.retry, attempt - 1);
-                const retry = shouldRetryJobCommand(e, kind, fenced, _config.jobCommandRetry,
+                const retry = shouldRetryJobCommand(e, kind, fenced, commandRetry,
                     _clock.nowMs + delay, deadline);
                 if (!retry || attempt >= maxAttempts)
                 {
@@ -608,6 +610,12 @@ struct JobLease
     /// The job's deadline on the client's `Clock.nowMs`; `long.max` when
     /// unknown.
     long deadlineMs = long.max;
+    /// Whether `commandRetry` applies; when false the client's
+    /// `jobCommandRetry` does.
+    bool hasCommandRetry;
+    /// The job-command retry settings of the worker that registered the
+    /// lease (they take precedence over the client's for this job).
+    JobCommandRetryConfig commandRetry;
 }
 
 /// Whether a job command body carries a non-empty `jobLeaseToken`.

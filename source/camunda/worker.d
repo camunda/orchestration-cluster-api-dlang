@@ -685,6 +685,8 @@ final class JobWorker
                     JobLease l;
                     if (a.has_jobLeaseToken) l.token = a.jobLeaseToken.value;
                     l.deadlineMs = activationSentMs + config.jobTimeoutMs;
+                    l.hasCommandRetry = true;
+                    l.commandRetry = commandRetry;
                     if (a.has_deadline && a.deadline > 0)
                         l.deadlineMs = min(l.deadlineMs, clock.nowMs + (a.deadline - clock.nowWallMs));
                     transport.registerJobLease(a.jobKey.value, l);
@@ -1653,7 +1655,7 @@ version (unittest)
     }
 
     /// What `commandHandler` does with its job.
-    private enum Act { complete, fail, error, raise, clientComplete }
+    private enum Act { complete, fail, error, raise, clientComplete, clientFail }
 
     private JobAction commandHandler(Job job, Act act)
     {
@@ -1668,6 +1670,9 @@ version (unittest)
             // The handler sends the command itself, by key, through the
             // client; a failure of it propagates out of the handler.
             job.client.completeJob(JobKey.assumeExists(job.key));
+            return JobAction.leave();
+        case Act.clientFail:
+            job.client.failJob(JobKey.assumeExists(job.key));
             return JobAction.leave();
         }
     }
@@ -1686,7 +1691,7 @@ version (unittest)
         long fixedRetryMs = -1)
     {
         import std.conv : to;
-        static immutable commands = ["completion", "failure", "error", "failure", "completion"];
+        static immutable commands = ["completion", "failure", "error", "failure", "completion", "failure"];
         auto port = Chan!int.make;
         auto done = Chan!string.make;
         auto relay = Chan!string.make;
@@ -2807,4 +2812,21 @@ unittest
     assert(a.length >= 3, format("%s", log));
     foreach (x; a) assert(x[0] == 8, format("LEGACY shrank the batch: %s", log));
     assert(a[1][1] - a[0][1] >= 50, format("%s", log));
+}
+
+// #84: a handler-issued, unfenced failJob follows the worker's job-command
+// retry setting, not the client's: worker within-lease over client off
+// retries after a 504; worker off over client within-lease does not.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 2, Act.clientFail, plainJob, s, null,
+        (JobWorkerConfig c) => c.timeoutMs(60_000).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 0));
+    assert(summary == "2 0 0", summary);
+    assert(s.left == 1, format("%s", s));
+    summary = scriptedCommandRun([504], 1, Act.clientFail, plainJob, s,
+        ["CAMUNDA_JOB_COMMAND_RETRY_UNFENCED": "within-lease"],
+        (JobWorkerConfig c) => c.jobCommandRetry(UnfencedJobCommandRetry.off));
+    assert(summary == "1 0 0", summary);
 }
