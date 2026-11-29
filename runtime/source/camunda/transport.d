@@ -409,6 +409,8 @@ final class Transport
                         jobCommandLog(_config.logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, attempt));
                     else if (unknownSeen && !cast(RequestAbandonedException) e)
                         jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
+                    else if (isFirstAttemptNotFound(e, attempt))
+                        jobCommandLog(_config.logLevel, LogLevel.warn, jobNotFoundMessage(key, kind));
                     noteJobCommandFailure(e, key, unknownSeen);
                     throw e;
                 }
@@ -560,8 +562,7 @@ final class Transport
         }
         req.longPoll = req.longPoll || p.longPoll || isLongWait(p.method, p.path, req.body_);
         if (p.timeoutMs > 0) req.timeoutMs = p.timeoutMs;
-        if (needsFreshConnection(p.method, p.path, false))
-            req.freshConnection = needsFreshConnection(p.method, p.path, jsonHasLeaseToken(p.jsonBody));
+        req.freshConnection = needsFreshConnection(p.method, p.path, jsonHasLeaseToken(p.jsonBody));
         _engine.submit(req, p.sink, p.tag);
     }
 
@@ -691,7 +692,9 @@ interface JobCommandStats
 /// `failJob` / `throwError`. After an unknown outcome it must not be sent
 /// again, and libcurl re-sends a request whose reused connection closed
 /// before any answer. `completeJob` and fenced commands may be retried, so
-/// they keep reusing connections.
+/// they keep reusing connections: forcing a new connection per completion
+/// would lift the worker's connection bound (#54), and a hidden re-send of
+/// them is harmless (at worst a 404/409 reported as a failure).
 bool needsFreshConnection(string method, string path, bool fenced)
 {
     return !fenced && isJobCommand(method, path) && jobCommandKind(path) != JobCommandKind.complete;
@@ -843,6 +846,32 @@ unittest
 
 /// Log a job command treated as done on a retry: 404 at debug, 409
 /// (stale lease token: superseded) at info.
+/// Whether `e` is a 404 on the first attempt: the job was gone before the
+/// command was sent (a 404 on a retry is "done on retry" instead).
+bool isFirstAttemptNotFound(Exception e, uint attempt)
+{
+    auto api = cast(ApiException) e;
+    return attempt == 1 && api !is null && api.status == 404;
+}
+
+/// The warning for a first-attempt 404 of a job command.
+string jobNotFoundMessage(string jobKey, JobCommandKind kind)
+{
+    static immutable names = ["completeJob", "failJob", "throwError"];
+    return "job " ~ jobKey ~ ": " ~ names[kind]
+        ~ " got 404: job not found (already completed, failed or timed out)";
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    assert(isFirstAttemptNotFound(new ApiException(404, ""), 1));
+    assert(!isFirstAttemptNotFound(new ApiException(404, ""), 2));
+    assert(!isFirstAttemptNotFound(new ApiException(409, ""), 1));
+    assert(!isFirstAttemptNotFound(new Exception("x"), 1));
+    assert(jobNotFoundMessage("7", JobCommandKind.fail).canFind("job not found"));
+}
+
 void logDoneOnRetry(LogLevel configured, string jobKey, JobCommandKind kind, Exception e)
 {
     static immutable names = ["completeJob", "failJob", "throwError"];

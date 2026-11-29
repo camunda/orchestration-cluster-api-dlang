@@ -1153,8 +1153,11 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             events.put(aborted);
         }
         // A handler that outlives a shutdown timeout drops its own lease
-        // once it returns: nobody else settles it (see `run`).
-        scope (exit) if (ctl.abandonedRun(gen) && t.leaseId)
+        // once it returns: nobody else settles it (see `run`). An aborted
+        // handler (an `Error` escaped) can issue no more commands, so its
+        // lease goes too, before the aborted event is published: a shutdown
+        // that drains events in between must not leave it registered.
+        scope (exit) if ((!reported || ctl.abandonedRun(gen)) && t.leaseId)
             c.transport.forgetJobLease(jobKeyOf(job), t.leaseId);
         job.raw = ActivatedJobResult.fromJson(t.job.take);
         job._clock = c.clock;
