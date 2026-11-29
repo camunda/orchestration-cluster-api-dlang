@@ -798,6 +798,13 @@ final class JobWorker
                         if (pending.unknownSeen) ctl.count!"outcomeUnknown";
                         else ctl.count!"actionFailures";
                     }
+                    else if (pending.unknownSeen)
+                    {
+                        // An earlier attempt may have landed: same as the
+                        // blocking path, whatever the last error was.
+                        jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, pending.attempts));
+                        ctl.count!"outcomeUnknown";
+                    }
                     else if (reportCommandFailure(pending.command.path, e, warnEnabled(logLevel)))
                         ctl.count!"outcomeUnknown";
                     else ctl.count!"actionFailures";
@@ -1164,9 +1171,6 @@ private string jobKeyOf(const ref Job job)
     return job.raw.has_jobKey ? job.raw.jobKey.value : null;
 }
 
-/// Log a failed job command at warn level (no stack trace). Returns
-/// whether its outcome is unknown (it may have been applied). No `failJob`
-/// follows either way.
 /// The job lease token of an activated job: only a non-empty string counts
 /// (`jobLeaseToken: null` means the job is not fenced).
 private string leaseTokenOf(const ActivatedJobResult a)
@@ -1177,6 +1181,9 @@ private string leaseTokenOf(const ActivatedJobResult a)
     return null;
 }
 
+/// Log a failed job command at warn level (no stack trace). Returns
+/// whether its outcome is unknown (it may have been applied). No `failJob`
+/// follows either way.
 private bool reportCommandFailure(string path, Exception e, bool warn)
 {
     import camunda.retry : isUnknownOutcome;
@@ -1918,6 +1925,33 @@ unittest
     rest.formattedRead!"%d"(commands);
     assert(commands > 1 && commands < 30, summary);
     assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
+}
+
+// #84: an unknown outcome followed by a not-applied stop (504, then 503
+// past the lease bound) still counts as outcome unknown and warns once.
+unittest
+{
+    import camunda.retry : captureJobCommandLog, jobCommandLogLines;
+    import std.format : format;
+    jobCommandLogLines = null;
+    captureJobCommandLog = true;
+    scope (exit) captureJobCommandLog = false;
+    WorkerStats s;
+    immutable(int)[] script = [504];
+    foreach (_; 0 .. 99) script ~= 503;
+    auto summary = scriptedCommandRun(script, 100, Act.fail, plainJob, s, [
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
+        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
+    ], (JobWorkerConfig c) => c.timeoutMs(400).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 200));
+    int commands;
+    import std.format : formattedRead;
+    auto rest = summary;
+    rest.formattedRead!"%d"(commands);
+    assert(commands > 1 && commands < 30, summary);
+    assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
+    assert(logLinesWith("failJob outcome unknown after") == 1, format("%s", jobCommandLogLines));
+    assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
 }
 
 // #84: retries exhausted give no failJob and exactly one warn log.
