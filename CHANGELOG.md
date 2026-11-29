@@ -1,3 +1,10 @@
+## [10.4.3](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.4.2...v10.4.3) (2026-11-29)
+
+
+### Bug Fixes
+
+* join SDK I/O threads on close and bound shutdown tests (backport [#80](https://github.com/camunda/orchestration-cluster-api-dlang/issues/80) to stable/10) ([#81](https://github.com/camunda/orchestration-cluster-api-dlang/issues/81)) ([e86e535](https://github.com/camunda/orchestration-cluster-api-dlang/commit/e86e5356f9269995496bd668b54113c059565ce4))
+
 ## [10.4.2](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.4.1...v10.4.2) (2026-11-29)
 
 
