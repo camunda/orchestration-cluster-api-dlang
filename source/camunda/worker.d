@@ -632,7 +632,15 @@ final class JobWorker
             catch (Exception e)
             {
                 inFlight.remove(tag);
-                ctl.count!"actionFailures";
+                if (p.unknownSeen)
+                {
+                    // An earlier attempt may have landed: report it as
+                    // unknown, not as a definite failure.
+                    jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
+                        commandKind(p.command.kind), p.attempts - 1));
+                    ctl.count!"outcomeUnknown";
+                }
+                else ctl.count!"actionFailures";
                 forget(p.command.leaseId);
                 slots.releaseSlots(1);
             }

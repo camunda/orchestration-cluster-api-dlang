@@ -413,7 +413,7 @@ final class Transport
                     // exhausted retries, or when the rule stops retrying.
                     if (retry)
                         jobCommandLog(_config.logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, attempt));
-                    else if (unknownSeen && !cast(RequestAbandonedException) e)
+                    else if (unknownSeen)
                         jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
                     else if (isFirstAttemptNotFound(e, attempt))
                         jobCommandLog(_config.logLevel, LogLevel.warn, jobNotFoundMessage(key, kind));
