@@ -298,15 +298,12 @@ final class Transport
                 req.contentType = contentType;
                 req.rawBody = payload.dup;
                 req.freshConnection = needsFreshConnection(method, path, fenced);
-<<<<<<< HEAD
                 // An awaited creation sent raw waits just as long as a JSON one.
                 import std.algorithm.searching : startsWith;
                 import std.uni : toLower;
                 if (contentType.toLower.startsWith("application/json"))
                     req.longPoll = req.longPoll || isLongWait(method, path, (cast(const(char)[]) rawBody).idup);
-=======
                 applySendBefore(req, sendBeforeMs);
->>>>>>> a4ca60f (feat(worker): test engine-deadline retry cutoff, warn on definite job-command failures (#96))
                 return send(req);
             }
             HttpResponse unbounded() { return once(long.max); }
@@ -563,17 +560,12 @@ final class Transport
     /// fetched, the request waits for it on this transport's preparation
     /// thread, and a failure to get one is delivered to `sink` like any
     /// other failed request.
-<<<<<<< HEAD
-    package(camunda) void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink,
-        long tag, bool longPoll = false, long timeoutMs = 0)
-=======
     /// `sendBeforeMs` is the latest send time on the transport clock
     /// (`long.max`: none), enforced after authentication and again when a
     /// connection is free; a request not sent by then is delivered with
     /// `HttpResult.notSent` (`checked` throws `SendDeadlineException`).
-    void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
+    package(camunda) void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
         bool longPoll = false, long timeoutMs = 0)
->>>>>>> a4ca60f (feat(worker): test engine-deadline retry cutoff, warn on definite job-command failures (#96))
     {
         submitJson(method, path, jsonBody, sink, tag, longPoll, timeoutMs, long.max);
     }

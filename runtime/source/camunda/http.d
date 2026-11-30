@@ -207,20 +207,7 @@ package(camunda) string[] curlTlsBackendMissingBlobs(const ref HttpRequest req)
     import etc.c.curl : CURLVERSION_NOW, curl_version_info;
     import std.string : fromStringz;
 
-<<<<<<< HEAD
-    // `@trusted`: `curl_version_info` returns a pointer to libcurl's own
-    // static, never-freed info struct; `ssl_version` is a static
-    // NUL-terminated string and `version_num` a plain integer. All read-only.
-    const probe = () @trusted {
-        auto i = curl_version_info(CURLVERSION_NOW);
-        static struct Probe { string ssl; uint num; }
-        return i is null ? Probe("", 0)
-            : Probe(i.ssl_version is null ? "" : fromStringz(i.ssl_version).idup, i.version_num);
-    }();
-=======
     const probe = curlVersionProbe();
-    sslVersion = probe.ssl;
->>>>>>> a4ca60f (feat(worker): test engine-deadline retry cutoff, warn on definite job-command failures (#96))
     return missingInlinePemSupport(probe.ssl, probe.num,
         req.caPem.length != 0, req.certPem.length != 0, req.keyPem.length != 0);
 }
@@ -737,7 +724,6 @@ final class HttpEngine
     /// A request `detach` found, for the I/O thread to pick up.
     package Submission pendingAfterDetach;
 
-<<<<<<< HEAD
     /// The I/O thread is dying: the next request starts a new one.
     /// Returns the requests still queued, for the dying thread to fail:
     /// no I/O thread would ever pick them up otherwise.
@@ -751,117 +737,6 @@ final class HttpEngine
             while (queue.tryTake(s)) orphans ~= s;
             return orphans;
         });
-=======
-        private static void poolLoop(ThreadSafe!HttpEngine self, bool polls)
-        {
-            auto e = self.get;
-            auto q = polls ? e.pollQueue : e.queue;
-            for (;;)
-            {
-                Submission s;
-                e.lock.run({ if (polls) e.pollIdle++; else e.idle++; });
-                const got = q.takeFor(s, idleExitMs);
-                const exit = e.lock.run({
-                    if (polls) e.pollIdle--; else e.idle--;
-                    if (e.closed) return true;
-                    if (got || q.tryTake(s))
-                    {
-                        if (polls) e.pollWaiting--; else e.waiting--;
-                        return false;
-                    }
-                    if (polls) e.pollThreads--; else e.threads--;
-                    return true;
-                });
-                if (exit)
-                {
-                    // Closing: end the request taken (if any) and leave the
-                    // rest to `close`.
-                    if (got && s.id != stopSignal && (polls || e.lock.run({ return e.live.remove(s.id); })))
-                        deliverQuietly(s, closedResult(s));
-                    return;
-                }
-                // The reaper may already have timed it out in the queue.
-                if (!polls && !e.lock.run({ return e.live.remove(s.id); })) continue;
-                import camunda.safeio : monoNowMs;
-                const left = s.remainingMs(monoNowMs);
-                HttpResult r;
-                r.tag = s.tag;
-                if (left <= 0) r = queuedTimeout(s);
-                else if (s.sendDeadlinePassed(monoNowMs)) r = sendDeadlineResult(s);
-                else try
-                {
-                    import camunda.winhttp : winHttpPerform;
-                    auto req = s.req.toRequest;
-                    req.timeoutMs = left;
-                    r.response = winHttpPerform(req);
-                }
-                catch (SendDeadlineException ex) r = sendDeadlineResult(s);
-                catch (NetworkException ex) r.error = ex.msg;
-                catch (Exception ex)
-                {
-                    r.error = ex.msg;
-                    r.configError = true;
-                }
-                e.counted(0);
-                try s.sink.get.deliver(r);
-                catch (Exception) {}
-            }
-        }
-
-        /// Delivers the timeout of every ordinary request that expires while
-        /// queued, without waiting for a pool thread to free up (a busy one
-        /// may hold its connection for a whole 30 s request). Exits when no
-        /// request is queued; `submit` starts it again.
-        private static void reapLoop(ThreadSafe!HttpEngine self)
-        {
-            import camunda.safeio : monoNowMs, sleepMs;
-            auto e = self.get;
-            for (;;)
-            {
-                Submission[] expired;
-                long wait = 50;
-                const stop = e.lock.run({
-                    if (e.closed)
-                    {
-                        foreach (ref s; e.pending)
-                            if (e.live.remove(s.id)) expired ~= s;
-                        e.pending = null;
-                        e.reaping = false;
-                        return true;
-                    }
-                    const now = monoNowMs;
-                    Submission[] keep;
-                    foreach (ref s; e.pending)
-                    {
-                        if (s.id !in e.live) continue; // a pool thread took it
-                        const left = s.remainingMs(now);
-                        if (left <= 0)
-                        {
-                            e.live.remove(s.id);
-                            expired ~= s;
-                        }
-                        else
-                        {
-                            keep ~= s;
-                            if (left < wait) wait = left;
-                        }
-                    }
-                    e.pending = keep;
-                    if (keep.length) return false;
-                    e.reaping = false;
-                    return true;
-                });
-                const closing = stop && e.lock.run({ return e.closed; });
-                foreach (ref s; expired)
-                {
-                    try s.sink.get.deliver(closing ? closedResult(s) : queuedTimeout(s));
-                    catch (Exception) {}
-                }
-                if (stop) return;
-                sleepMs(wait);
-            }
-        }
->>>>>>> a4ca60f (feat(worker): test engine-deadline retry cutoff, warn on definite job-command failures (#96))
     }
 }
 
@@ -1404,7 +1279,6 @@ unittest
     assert(waited < 1_000, "queued timeout fired only after " ~ waited.to!string ~ " ms");
     assert(second.tag == 1 && second.error == "", second.error);
 }
-<<<<<<< HEAD
 // An explicitly empty caller header is sent as "Name:" on the wire, not
 // dropped by curl's empty-value removal; SDK suppression headers still remove.
 unittest
@@ -1524,7 +1398,7 @@ unittest
     seen.take(line);
     server.join();
     assert(line == "GET /v2/final HTTP/1.1", line);
-=======
+}
 
 // A request that waits for a busy connection slot past its latest send
 // time is not sent when the slot frees up: it is delivered as not sent
@@ -1560,5 +1434,4 @@ unittest
     assert(first.tag == 1 && first.error == "", first.error);
     assert(second.tag == 2 && second.notSent, second.error);
     assert(collectException!SendDeadlineException(second.get) !is null);
->>>>>>> a4ca60f (feat(worker): test engine-deadline retry cutoff, warn on definite job-command failures (#96))
 }
