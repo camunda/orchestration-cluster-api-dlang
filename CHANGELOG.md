@@ -1,3 +1,10 @@
+## [10.6.1](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.6.0...v10.6.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **worker:** keep a job command UNKNOWN when its retry after a 504 cannot be sent ([#93](https://github.com/camunda/orchestration-cluster-api-dlang/issues/93)) ([#97](https://github.com/camunda/orchestration-cluster-api-dlang/issues/97)) ([1a495c3](https://github.com/camunda/orchestration-cluster-api-dlang/commit/1a495c35fe68ca72af7cae4dff4f4f97771d5490)), closes [#91](https://github.com/camunda/orchestration-cluster-api-dlang/issues/91)
+
 # [10.6.0](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.5.0...v10.6.0) (2026-11-30)
 
 
