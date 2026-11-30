@@ -1,3 +1,10 @@
+## [10.4.5](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.4.4...v10.4.5) (2026-11-30)
+
+
+### Bug Fixes
+
+* **worker:** report each held job exactly once at a shutdown timeout (backport [#89](https://github.com/camunda/orchestration-cluster-api-dlang/issues/89) to stable/10) ([#99](https://github.com/camunda/orchestration-cluster-api-dlang/issues/99)) ([5c8351e](https://github.com/camunda/orchestration-cluster-api-dlang/commit/5c8351ec2e5b77372cf3095c02485835e1ac1645)), closes [#88](https://github.com/camunda/orchestration-cluster-api-dlang/issues/88)
+
 ## [10.4.4](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.4.3...v10.4.4) (2026-11-30)
 
 
