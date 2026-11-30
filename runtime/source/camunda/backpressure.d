@@ -58,8 +58,9 @@ private enum uint BACKOFF_ESCALATE = 2;
 ///
 /// The cap, severity and permit counters are `HttpGateState` (the proved
 /// kernel). This class is the adapter: the lock, the waiter queue, the
-/// sleep, and the floor backoff. Each `acquire` returns the token the
-/// caller must pass to `release`; a previous-generation token only drains
+/// sleep, and the floor backoff. `acquire` / `release` keep the v11
+/// signatures. `acquireToken` returns the token a generation-correct
+/// `release` must be given; a previous-generation token only drains
 /// carried occupancy and cannot free a permit of the current epoch.
 ///
 /// Thread-safe: every method takes `lock`, and `acquire` sleeps between
@@ -97,17 +98,26 @@ final class BackpressureManager
     }
 
     /// Acquire a permit. Blocks (via the injected clock) while the cap is held.
-    /// Fail-fast if the waiter queue is at capacity. Returns the token
-    /// `release` must be given.
-    PermitToken acquire()
+    /// Fail-fast if the waiter queue is at capacity.
+    ///
+    /// This does not return the token. A later `release()` frees one permit
+    /// of the current epoch (or one carried, if the epoch changed). Call
+    /// `acquireToken` when the release must name the generation it took.
+    void acquire()
     {
-        return acquire(null);
+        cast(void) acquireToken(null);
     }
 
-    /// Wait for a permit. `cancelled`, when not null, is checked before each
-    /// attempt; once it returns true the wait ends with `CamundaException`
-    /// carrying `cancelMsg` and no permit is held.
-    PermitToken acquire(scope bool delegate() @safe cancelled, string cancelMsg = "the request was cancelled")
+    /// ditto, abandoning the wait once `cancelled` returns true.
+    void acquire(scope bool delegate() @safe cancelled, string cancelMsg = "the request was cancelled")
+    {
+        cast(void) acquireToken(cancelled, cancelMsg);
+    }
+
+    /// `acquire` that returns the token `release(PermitToken)` must be given.
+    /// A previous-generation token only drains carried occupancy.
+    PermitToken acquireToken(scope bool delegate() @safe cancelled = null,
+        string cancelMsg = "the request was cancelled")
     {
         bool waiting;
         PermitToken token;
@@ -148,6 +158,25 @@ final class BackpressureManager
         return false;
     }
 
+    /// Free one permit without a token: one of the current epoch if any are
+    /// in flight, otherwise one carried from a previous epoch. A caller that
+    /// held the token should pass it, so a stale generation cannot free a
+    /// permit of the current epoch.
+    void release()
+    {
+        lock.run({
+            if (gate.outstanding == 0) return;
+            PermitToken token;
+            token.counted = true;
+            if (gate.unlimited || gate.inFlight > 0)
+                token.generation = gate.generation;
+            else
+                token.generation = gate.generation == 0 ? 1 : gate.generation - 1;
+            gate.releasePermit(token);
+        });
+    }
+
+    /// ditto, naming the generation `acquireToken` returned.
     void release(PermitToken token)
     {
         lock.run({ gate.releasePermit(token); });
@@ -203,7 +232,7 @@ unittest
     auto clock = new TestClock;
     auto bp = new BackpressureManager(BackpressureProfile.balanced, clock);
     assert(bp.state.unlimited);
-    auto token = bp.acquire();
+    auto token = bp.acquireToken();
     bp.release(token);
     bp.recordBackpressure();
     assert(!bp.state.unlimited);
@@ -234,7 +263,7 @@ unittest
         auto bp = g.get;
         foreach (_; 0 .. 300)
         {
-            auto token = bp.acquire();
+            auto token = bp.acquireToken();
             const s = bp.state();
             assert(s.permitsCurrent <= s.permitsMax, "permit cap exceeded");
             bp.release(token);
@@ -269,7 +298,7 @@ unittest
     bp.recordBackpressure();
     const cap = bp.state.permitsMax;
     PermitToken[] held;
-    foreach (_; 0 .. cap) held ~= bp.acquire(); // the cap is now held
+    foreach (_; 0 .. cap) held ~= bp.acquireToken(); // the cap is now held
     const before = bp.state();
     assert(before.permitsCurrent == cap && before.waiters == 0);
     bool thrown;

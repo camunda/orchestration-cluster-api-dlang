@@ -316,7 +316,7 @@ final class Transport
     {
         ensureOpen();
         if (isBackpressureExempt(method, path)) return PermitToken.init;
-        return _bp.acquire(() => isClosed, engineClosedError);
+        return _bp.acquireToken(() => isClosed, engineClosedError);
     }
 
     /// Throw the engine-closed `CamundaException` once `close` was called:
