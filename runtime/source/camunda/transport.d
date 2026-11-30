@@ -464,10 +464,13 @@ final class Transport
     private void applySendBefore(ref HttpRequest req, long sendBeforeMs)
     {
         if (sendBeforeMs == long.max) return;
+        // The engine's time is read first: a delay before the clock read
+        // then shortens the converted budget instead of extending it.
+        const mono = monoNowMs;
         const now = _clock.nowMs;
         if (sendBeforeMs == long.min || now >= sendBeforeMs)
             throw new SendDeadlineException("not sent: the latest send time passed before the request was ready");
-        req.sendBeforeMonoMs = monoNowMs + (sendBeforeMs - now);
+        req.sendBeforeMonoMs = mono + (sendBeforeMs - now);
     }
 
     private HttpRequest requestWith(string[string] authHeaders, string method, string path,

@@ -429,7 +429,7 @@ unittest
 
 version (Windows)
 {
-    import camunda.errors : CamundaException, ConfigException, NetworkException;
+    import camunda.errors : CamundaException, ConfigException, NetworkException, SendDeadlineException;
     import camunda.http : HttpRequest, HttpResponse;
     import camunda.safeio : ownText;
     import camunda.transport : hasHeaderNamed;
@@ -511,11 +511,15 @@ version (Windows)
         deleteCngKeys(atomicLoad(importedKeys).get);
     }
 
-    /// What the send callback checks one HTTPS request against. Its address
-    /// is the request's WinHTTP context value; winHttpPerform keeps it alive.
+    /// What the send callback checks one request against: the server
+    /// certificate (HTTPS, `engine` set) and the latest send time. Its
+    /// address is the request's WinHTTP context value; winHttpPerform keeps
+    /// it alive.
     private final class TlsCheck
     {
-        HCERTCHAINENGINE engine;
+        HCERTCHAINENGINE engine; // null: no certificate check (plain HTTP)
+        long sendBeforeMonoMs = long.max; // see `HttpRequest.sendBeforeMonoMs`
+        bool sendDeadlineHit;    // the callback stopped a send that was too late
         const(wchar)* host; // NUL-terminated, for the SSL policy
         string hostName;
         string trust;       // what the chain must end in, for messages
@@ -590,8 +594,25 @@ version (Windows)
             return trustFailure(result.dwError, chainStatus, check.hostName, check.trust);
         }
 
-        try check.failure = verify();
-        catch (Exception e) check.failure = e.msg;
+        if (check.engine !is null)
+        {
+            try check.failure = verify();
+            catch (Exception e) check.failure = e.msg;
+        }
+        // Checked last, after connection setup and certificate validation,
+        // right before the first request byte is written.
+        import camunda.safeio : monoNowMs;
+        bool late = check.sendBeforeMonoMs != long.max;
+        if (late)
+        {
+            try late = monoNowMs >= check.sendBeforeMonoMs;
+            catch (Exception) {} // fail closed: an unreadable clock means "too late"
+        }
+        if (!check.failure.length && late)
+        {
+            check.sendDeadlineHit = true;
+            check.failure = "not sent: the latest send time passed while the connection was set up";
+        }
         if (check.failure.length)
         {
             check.closed = true;
@@ -983,13 +1004,17 @@ version (Windows)
         if (h is null) throw lastError("cannot open a request to", req.url);
         scope (exit) if (check is null || !check.closed) WinHttpCloseHandle(h);
 
+        if (u.secure || req.sendBeforeMonoMs != long.max)
+        {
+            check = new TlsCheck;
+            check.sendBeforeMonoMs = req.sendBeforeMonoMs;
+        }
         if (u.secure)
         {
             // Every HTTPS request is checked in the send callback, before any
             // byte goes out: against the custom CA if one is set, else
             // against the Windows store, with revocation soft-fail either
             // way (#28).
-            check = new TlsCheck;
             check.host = u.host.toUTF16z;
             check.hostName = u.host;
             string key;
@@ -1027,6 +1052,9 @@ version (Windows)
                 if (!WinHttpSetOption(h, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, cast(void*) cert, CERT_CONTEXT.sizeof))
                     throw lastError("cannot set the client certificate for", req.url);
             }
+        }
+        if (check !is null)
+        {
             size_t contextValue = cast(size_t) cast(void*) check;
             if (!WinHttpSetOption(h, WINHTTP_OPTION_CONTEXT_VALUE, &contextValue, contextValue.sizeof))
                 throw lastError("cannot set the TLS check for", req.url);
@@ -1104,6 +1132,8 @@ version (Windows)
         if (!WinHttpSendRequest(h, wideHeaders, headers.length ? cast(DWORD) -1 : 0,
                 cast(void*) payload.ptr, len, len, 0))
         {
+            if (check !is null && check.sendDeadlineHit)
+                throw new SendDeadlineException(check.failure);
             if (check !is null && check.failure.length)
                 throw new NetworkException("TLS: " ~ check.failure ~ " (" ~ redactUserinfo(req.url) ~ ")");
             throw lastError("cannot send to", req.url);
@@ -1171,4 +1201,37 @@ version (Windows) unittest
     closed.timeoutMs = 5_000;
     auto n = collectException!NetworkException(winHttpPerform(closed));
     assert(n !is null && n.msg.canFind("could not connect"), n is null ? "no exception" : n.msg);
+}
+
+// A latest send time that passes before the request goes out (here: by the
+// time the connection is set up) stops it in the send callback: no byte is
+// written and the error is `SendDeadlineException`, not a network error.
+version (Windows) unittest
+{
+    import std.conv : to;
+    import std.exception : collectException;
+    import std.socket : InternetAddress, Socket, SocketOption, SocketOptionLevel, TcpSocket;
+    import core.time : dur;
+    import camunda.safeio : monoNowMs;
+
+    auto listener = new TcpSocket;
+    scope (exit) listener.close();
+    listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+    listener.listen(1);
+    const port = (cast(InternetAddress) listener.localAddress).port;
+
+    HttpRequest late;
+    late.method = "POST";
+    late.url = "http://127.0.0.1:" ~ port.to!string ~ "/v2/jobs/1/completion";
+    late.body_ = "{}";
+    late.timeoutMs = 5_000;
+    late.sendBeforeMonoMs = monoNowMs; // already passed when the connection is up
+    auto e = collectException!SendDeadlineException(winHttpPerform(late));
+    assert(e !is null, "a late request was not stopped before sending");
+
+    Socket conn = listener.accept();
+    scope (exit) conn.close();
+    conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(500));
+    ubyte[64] buf;
+    assert(conn.receive(buf[]) <= 0, "a request byte was sent after the latest send time");
 }
