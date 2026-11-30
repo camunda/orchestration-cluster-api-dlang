@@ -613,7 +613,7 @@ final class JobWorker
         import camunda.contract : BackpressureState, RpcKind, WorkerSlotState,
             isBackpressureStatus, retryDelayMs, usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
-            jobCommandLog, jobCommandRetryAllowedAt, retriesExhaustedMessage, shouldRetryJobCommand,
+            jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage, shouldRetryJobCommand,
             unknownOutcomeMessage;
         import camunda.transport : JobLease, definiteFailureMessage, isDefiniteJobCommandFailure, logDoneOnRetry;
         import std.algorithm.comparison : max, min;
@@ -744,11 +744,15 @@ final class JobWorker
         {
             p.attempts++;
             inFlight[tag] = p;
+            // A retry carries its latest send time: the transport enforces it
+            // after authentication and again when a connection is free.
             try
             {
                 version (unittest) if (failSubmitFromAttempt > 0 && p.attempts >= failSubmitFromAttempt)
                     throw new CamundaException("the HTTP engine is closed");
-                transport.submitJson("POST", p.command.path, p.command.body_, sink, tag);
+                transport.submitJson("POST", p.command.path, p.command.body_, sink, tag,
+                    false, 0, p.attempts > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
+                        p.unknownSeen, commandRetry, p.deadlineMs) : long.max);
             }
             catch (Exception e)
             {
@@ -988,8 +992,9 @@ final class JobWorker
                     {
                         // An earlier attempt may have landed: same as the
                         // blocking path, whatever the last error was.
-                        jobCommandLog(logLevel, LogLevel.warn,
-                            sinkUnknownOutcomeWarning(key, kind, pending.attempts, e));
+                        jobCommandLog(logLevel, LogLevel.warn, sinkUnknownOutcomeWarning(key, kind,
+                            // A retry dropped at its latest send time was never sent.
+                            cast(SendDeadlineException) e ? pending.attempts - 1 : pending.attempts, e));
                         ctl.count!"outcomeUnknown";
                     }
                     else if (isDefiniteJobCommandFailure(e))

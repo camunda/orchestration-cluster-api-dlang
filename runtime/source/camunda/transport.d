@@ -15,7 +15,7 @@ import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
 import camunda.retry;
-import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, spawnBackground;
+import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, monoNowMs, spawnBackground;
 import camunda.version_ : sdkUserAgent;
 import std.json;
 
@@ -276,16 +276,18 @@ final class Transport
             auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
             if (jobCommand)
                 payload = rawWithJobLeaseToken(contentType, rawBody, lease.token, fenced);
-            HttpResponse once()
+            HttpResponse once(long sendBeforeMs)
             {
                 HttpRequest req = baseRequest(method, path, query, server);
                 req.contentType = contentType;
                 req.rawBody = payload.dup;
                 req.freshConnection = needsFreshConnection(method, path, fenced);
+                applySendBefore(req, sendBeforeMs);
                 return send(req);
             }
+            HttpResponse unbounded() { return once(long.max); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
-            else res = withRetry!HttpResponse(_config.retry, _clock, &once, &isRetryable);
+            else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded, &isRetryable);
         }
         catch (Exception e)
         {
@@ -341,7 +343,7 @@ final class Transport
             auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
             if (jobCommand) payload = withJobLeaseToken(payload, lease.token);
             const fenced = jobCommand && hasLeaseToken(payload);
-            HttpResponse once()
+            HttpResponse once(long sendBeforeMs)
             {
                 HttpRequest req = baseRequest(method, path, query, server);
                 if (shouldSendJsonBody(method, payload))
@@ -351,10 +353,12 @@ final class Transport
                 }
                 req.longPoll = req.longPoll || isLongWait(method, path, req.body_);
                 req.freshConnection = needsFreshConnection(method, path, fenced);
+                applySendBefore(req, sendBeforeMs);
                 return send(req);
             }
+            HttpResponse unbounded() { return once(long.max); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
-            else res = withRetry!HttpResponse(_config.retry, _clock, &once, &isRetryable);
+            else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded, &isRetryable);
         }
         catch (Exception e)
         {
@@ -371,8 +375,10 @@ final class Transport
     /// retries run out. A failure is recorded for `isJobCommandFailureFor`
     /// before it is rethrown.
     /// `lease` is the snapshot the caller took the token from.
+    /// `once` sends one attempt no later than its argument, the latest
+    /// send time on `_clock` (see `applySendBefore`).
     private HttpResponse jobCommandWithRetry(string path, JobLease lease, bool fenced,
-        scope HttpResponse delegate() @safe once)
+        scope HttpResponse delegate(long) @safe once)
     {
         const key = jobCommandKey(path);
         const kind = jobCommandKind(path);
@@ -394,7 +400,20 @@ final class Transport
                 throw last;
             }
             attempt++;
-            try return once();
+            // The lease bound again, enforced at the last moment before
+            // the bytes go out: authentication and the wait for a
+            // connection may take longer than the check above allowed for.
+            const sendBefore = attempt > 1
+                ? jobCommandSendBeforeMs(kind, fenced, unknownSeen, commandRetry, deadline)
+                : long.max;
+            try return once(sendBefore);
+            catch (SendDeadlineException e)
+            {
+                // Not sent: the outcome stays what the earlier attempt left.
+                jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt - 1));
+                noteJobCommandFailure(last, key, true);
+                throw last;
+            }
             catch (Exception e)
             {
                 if (isDoneOnRetry(e, attempt, fenced))
@@ -437,9 +456,24 @@ final class Transport
         return requestWith(_auth.headers(), method, path, query, server);
     }
 
+    /// Bound `req` by `sendBeforeMs`, a latest send time on `_clock`
+    /// (`long.max`: none). Call it after the auth headers are in: throws
+    /// `SendDeadlineException` when the time has passed already, and
+    /// otherwise hands the rest of the budget to the engine, which checks
+    /// it again when a connection is free and the transfer would start.
+    private void applySendBefore(ref HttpRequest req, long sendBeforeMs)
+    {
+        if (sendBeforeMs == long.max) return;
+        const now = _clock.nowMs;
+        if (sendBeforeMs == long.min || now >= sendBeforeMs)
+            throw new SendDeadlineException("not sent: the latest send time passed before the request was ready");
+        req.sendBeforeMonoMs = monoNowMs + (sendBeforeMs - now);
+    }
+
     private HttpRequest requestWith(string[string] authHeaders, string method, string path,
         string[string] query, ServerBase server)
     {
+        version (unittest) if (afterAuthHook !is null) afterAuthHook(path);
         HttpRequest req;
         req.method = method;
         req.url = joinUrl(baseAddress(server), path, query);
@@ -486,11 +520,15 @@ final class Transport
     /// fetched, the request waits for it on this transport's preparation
     /// thread, and a failure to get one is delivered to `sink` like any
     /// other failed request.
+    /// `sendBeforeMs` is the latest send time on the transport clock
+    /// (`long.max`: none), enforced after authentication and again when a
+    /// connection is free; a request not sent by then is delivered with
+    /// `HttpResult.notSent` (`checked` throws `SendDeadlineException`).
     void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
-        bool longPoll = false, long timeoutMs = 0)
+        bool longPoll = false, long timeoutMs = 0, long sendBeforeMs = long.max)
     {
         ensureOpen();
-        auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs);
+        auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs);
         string[string] authHeaders;
         if (_auth.tryHeaders(authHeaders))
         {
@@ -571,6 +609,18 @@ final class Transport
         // completion never needs a fresh connection.
         req.freshConnection = needsFreshConnection(p.method, p.path, false)
             && !jsonHasLeaseToken(p.jsonBody);
+        try applySendBefore(req, p.sendBeforeMs);
+        catch (SendDeadlineException e)
+        {
+            // Delivered like an engine-side miss, never thrown to the caller.
+            HttpResult r;
+            r.tag = p.tag;
+            r.notSent = true;
+            r.error = e.msg;
+            try p.sink.get.deliver(r);
+            catch (Exception) {}
+            return;
+        }
         _engine.submit(req, p.sink, p.tag);
     }
 
@@ -652,6 +702,7 @@ private struct Prepared
     long tag;
     bool longPoll;
     long timeoutMs;
+    long sendBeforeMs = long.max; // on the transport clock; see `applySendBefore`
 }
 
 /// `POST /jobs/activation` (with or without a leading slash or query): a
@@ -1907,4 +1958,153 @@ unittest
     assert(!isJobCommandFailureFor(a, "B"));
     clearJobCommandFailures();
     assert(!isJobCommandFailureFor(a, "A"));
+}
+
+version (unittest)
+{
+    /// Called with the path once a request has its auth headers (on the
+    /// thread that built it): a test advances its fake clock here to model
+    /// a slow authentication.
+    package void delegate(string path) @safe afterAuthHook;
+
+    /// Answers every request with `status` (and `Connection: close`) until
+    /// `quit`, then puts how many requests it saw on `count`.
+    private void statusServer(int status, Chan!int port, Chan!int count, Chan!int quit)
+    {
+        import std.conv : to;
+        import std.socket : TcpSocket, InternetAddress, Socket, SocketSet, SocketOption, SocketOptionLevel;
+        import std.string : indexOf;
+        import core.time : msecs;
+        auto listener = new TcpSocket();
+        scope (exit) listener.close();
+        listener.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(16);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        int seen, q;
+        auto set = new SocketSet();
+        while (!quit.tryTake(q))
+        {
+            set.reset();
+            set.add(listener);
+            if (Socket.select(set, null, null, 20.msecs) <= 0) continue;
+            auto c = listener.accept();
+            scope (exit) c.close();
+            string got;
+            ubyte[4096] chunk;
+            while (got.indexOf("\r\n\r\n") < 0)
+            {
+                const n = c.receive(chunk[]);
+                if (n <= 0) break;
+                got ~= cast(const(char)[]) chunk[0 .. n];
+            }
+            if (got.indexOf("\r\n\r\n") < 0) continue;
+            seen++;
+            c.send("HTTP/1.1 " ~ status.to!string ~ " X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        count.put(seen);
+    }
+}
+
+// The lease bound of an unfenced retry is enforced after authentication:
+// a retry that was due in time but whose auth took it past the bound is
+// not sent (blocking path, fake clock).
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.algorithm.searching : canFind, endsWith;
+    import std.conv : to;
+    import std.format : format;
+    jobCommandLogLines = null;
+    captureJobCommandLog = true;
+    scope (exit) captureJobCommandLog = false;
+    auto port = Chan!int.make;
+    auto count = Chan!int.make;
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&statusServer, 504, port, count, quit);
+    bool joined;
+    scope (exit) if (!joined) { quit.put(1); server.join(); }
+    int p;
+    port.take(p);
+    auto clock = new TestClock(10_000);
+    CamundaOptions o;
+    o.config = [
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "5",
+        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "100",
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "100",
+    ];
+    auto t = new Transport(o.withClock(clock));
+    scope (exit) t.close();
+    JobLease lease;
+    lease.deadlineMs = 12_000;
+    lease.hasCommandRetry = true;
+    lease.commandRetry.unfencedFailAndError = UnfencedJobCommandRetry.withinLease;
+    lease.commandRetry.leaseMarginMs = 500;
+    t.registerJobLease("1", lease);
+    int auths;
+    // The retry is due at 10_100 (inside the 11_500 bound); its auth then
+    // takes 2 s of fake time.
+    afterAuthHook = (string path) { if (path.endsWith("/failure") && ++auths >= 2) clock.advance(2_000); };
+    scope (exit) afterAuthHook = null;
+    Exception err;
+    try t.requestJson("POST", "/jobs/1/failure", JSONValue.emptyObject, null);
+    catch (Exception e) err = e;
+    quit.put(1);
+    server.join();
+    joined = true;
+    int sent;
+    count.take(sent);
+    assert(sent == 1, format("the late retry was sent: %s requests", sent));
+    auto api = cast(ApiException) err;
+    assert(api !is null && api.status == 504, err is null ? "no error" : err.msg);
+    assert(isJobCommandFailureFor(err, "1"));
+    assert(jobCommandLogLines.length == 1 && jobCommandLogLines[0].canFind("outcome unknown after 1 attempt(s)"),
+        format("%s", jobCommandLogLines));
+}
+
+// The same bound on the submit path (what a job worker's retry uses): a
+// request whose latest send time passes during authentication is
+// delivered as not sent, never thrown, and never reaches the server.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.conv : to;
+    import std.exception : collectException;
+    auto port = Chan!int.make;
+    auto count = Chan!int.make;
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&statusServer, 204, port, count, quit);
+    bool joined;
+    scope (exit) if (!joined) { quit.put(1); server.join(); }
+    int p;
+    port.take(p);
+    auto clock = new TestClock(10_000);
+    CamundaOptions o;
+    o.config = [
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+    ];
+    auto t = new Transport(o.withClock(clock));
+    scope (exit) t.close();
+    afterAuthHook = (string path) { clock.advance(200); };
+    scope (exit) afterAuthHook = null;
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/1/failure", "{}", ChanSink.of(ch), 5, false, 0, clock.nowMs + 100);
+    HttpResult late;
+    ch.take(late);
+    assert(late.tag == 5 && late.notSent, late.error);
+    assert(collectException!SendDeadlineException(t.checked(late)) !is null);
+    // Within its time it is sent.
+    t.submitJson("POST", "/jobs/1/failure", "{}", ChanSink.of(ch), 6, false, 0, clock.nowMs + 300);
+    HttpResult ok;
+    ch.take(ok);
+    assert(ok.tag == 6 && !ok.notSent && ok.error == "", ok.error);
+    quit.put(1);
+    server.join();
+    joined = true;
+    int sent;
+    count.take(sent);
+    assert(sent == 1, "the late request reached the server");
 }

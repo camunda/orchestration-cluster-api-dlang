@@ -54,6 +54,18 @@ class NetworkException : CamundaException
     }
 }
 
+/// A request was not sent because its latest send time passed first (an
+/// unfenced job-command retry whose lease bound ran out while it waited
+/// for authentication or a connection). No byte went out: it was not
+/// applied by this attempt. Never retried.
+class SendDeadlineException : CamundaException
+{
+    this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)
+    {
+        super(msg, file, line, next);
+    }
+}
+
 class SerializationException : CamundaException
 {
     this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)

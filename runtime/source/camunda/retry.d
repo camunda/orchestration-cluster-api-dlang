@@ -121,6 +121,20 @@ bool jobCommandRetryAllowedAt(JobCommandKind kind, bool fenced, bool unknownSeen
     return atMs < leaseDeadlineMs - cfg.leaseMarginMs;
 }
 
+/// The latest send time (exclusive) of a job-command retry per
+/// `jobCommandRetryAllowedAt`: `long.max` when it is not bounded,
+/// `long.min` when it may not be sent at all. Enforced at the last moment
+/// before the bytes go out (after authentication and any wait for a
+/// connection), so a retry that was due in time is still not sent late.
+long jobCommandSendBeforeMs(JobCommandKind kind, bool fenced, bool unknownSeen,
+    const ref JobCommandRetryConfig cfg, long leaseDeadlineMs)
+{
+    if (!unknownSeen || kind == JobCommandKind.complete || fenced) return long.max;
+    if (cfg.unfencedFailAndError != UnfencedJobCommandRetry.withinLease) return long.min;
+    if (leaseDeadlineMs == long.max) return long.min;
+    return leaseDeadlineMs - cfg.leaseMarginMs;
+}
+
 /// Whether a failure of a job command's retry (attempt 2 or later) means
 /// the command is done: 404 (the first attempt landed, or the job is gone),
 /// or 409 on a fenced command (the job was re-activated: the token is
