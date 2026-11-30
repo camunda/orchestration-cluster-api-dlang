@@ -1,3 +1,10 @@
+# [11.0.0-alpha.26](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.25...v11.0.0-alpha.26) (2026-11-30)
+
+
+### Features
+
+* **worker:** skip the automatic command when the handler settled the job ([#92](https://github.com/camunda/orchestration-cluster-api-dlang/issues/92)) ([f25bb89](https://github.com/camunda/orchestration-cluster-api-dlang/commit/f25bb8955e013cb0f47e98ae4f42197958605889)), closes [#90](https://github.com/camunda/orchestration-cluster-api-dlang/issues/90)
+
 # [11.0.0-alpha.25](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.24...v11.0.0-alpha.25) (2026-11-30)
 
 
