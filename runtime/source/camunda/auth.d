@@ -443,11 +443,24 @@ final class Authentication
 /// `NetworkException` would be retried as if the API call had failed.
 private HttpResponse performTokenRequest(scope HttpResponse delegate() @safe op)
 {
+    import camunda.http : engineClosedError;
     try return op();
     catch (RequestAbandonedException e)
-        throw new AuthException("OAuth token request abandoned at close: " ~ e.msg, __FILE__, __LINE__, e);
+    {
+        auto a = new AuthException("OAuth token request abandoned at close: " ~ e.msg, __FILE__, __LINE__, e);
+        a.closing = true;
+        throw a;
+    }
     catch (NetworkException e)
         throw new AuthException("Failed to reach the OAuth token endpoint: " ~ e.msg, __FILE__, __LINE__, e);
+    catch (CamundaException e)
+    {
+        // A refused or queued token request on a closed engine.
+        if (typeid(e) !is typeid(CamundaException) || e.msg != engineClosedError) throw e;
+        auto a = new AuthException("OAuth token request refused at close: " ~ e.msg, __FILE__, __LINE__, e);
+        a.closing = true;
+        throw a;
+    }
 }
 
 unittest
@@ -462,7 +475,12 @@ unittest
         assert(!isUnknownOutcome(e));
         assert(!isRetryable(e));
         assert(!isJobCommandRetryable(e));
+        assert((cast(AuthException) e).closing == (cast(RequestAbandonedException) cause !is null));
     }
+    import camunda.http : engineClosedError;
+    auto closed = collectException(performTokenRequest(delegate HttpResponse() {
+        throw new CamundaException(engineClosedError); }));
+    assert(cast(AuthException) closed !is null && (cast(AuthException) closed).closing);
 }
 
 /// `@trusted`: `std.base64.encode` takes/returns `ubyte[]`/`char[]`; we copy

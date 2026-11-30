@@ -312,6 +312,9 @@ package(camunda) struct HttpResult
     /// `error` is an authentication failure (the token request failed):
     /// `get` throws `AuthException`, as the blocking transport does.
     bool authError;
+    /// With `authError`: the token request was cut short because the
+    /// client is closing (`AuthException.closing`; #91).
+    bool authClosing;
     /// `error` ends a request that was in flight when the engine closed:
     /// `get` throws `RequestAbandonedException` (the outcome is unknown).
     bool abandoned;
@@ -324,7 +327,11 @@ package(camunda) struct HttpResult
         import std.algorithm.searching : startsWith;
         enum authPrefix = "authentication error: ";
         if (authError)
-            throw new AuthException(error.startsWith(authPrefix) ? error[authPrefix.length .. $] : error);
+        {
+            auto a = new AuthException(error.startsWith(authPrefix) ? error[authPrefix.length .. $] : error);
+            a.closing = authClosing;
+            throw a;
+        }
         if (abandoned) throw new RequestAbandonedException(error);
         if (configError) throw new CamundaException(error);
         if (error.length) throw new NetworkException(error);

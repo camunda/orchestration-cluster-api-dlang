@@ -31,7 +31,7 @@ import camunda.generated;
 import camunda.http : HttpResult, HttpSink;
 import camunda.transport : JobCommandStats;
 import camunda.jsonx;
-import camunda.retry : JobCommandKind;
+import camunda.retry : JobCommandKind, closingReason, unknownOutcomeMessage;
 import camunda.safeio : Chan, Isolated, JoinHandle, ThreadSafe, assumeIsolated, isSendable, spawn;
 import std.json;
 
@@ -855,16 +855,22 @@ final class JobWorker
         {
             p.attempts++;
             inFlight[tag] = p;
-            try transport.submitJson("POST", p.command.path, p.command.body_, sink, tag);
+            try
+            {
+                version (unittest) if (failSubmitFromAttempt > 0 && p.attempts >= failSubmitFromAttempt)
+                    throw new CamundaException("the HTTP engine is closed");
+                transport.submitJson("POST", p.command.path, p.command.body_, sink, tag);
+            }
             catch (Exception e)
             {
                 inFlight.remove(tag);
+                // Not sent (e.g. the client is closing). After an earlier
+                // unknown outcome (504) the command may have landed: keep it
+                // unknown and warn, with the reason the retry was not sent.
                 if (p.unknownSeen)
                 {
-                    // An earlier attempt may have landed: report it as
-                    // unknown, not as a definite failure.
                     jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
-                        commandKind(p.command.kind), p.attempts - 1));
+                        commandKind(p.command.kind), p.attempts - 1, retryNotSentReason(e)));
                     ctl.count!"outcomeUnknown";
                 }
                 else ctl.count!"actionFailures";
@@ -1083,7 +1089,8 @@ final class JobWorker
                     {
                         // An earlier attempt may have landed: same as the
                         // blocking path, whatever the last error was.
-                        jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, pending.attempts));
+                        jobCommandLog(logLevel, LogLevel.warn,
+                            sinkUnknownOutcomeWarning(key, kind, pending.attempts, e));
                         ctl.count!"outcomeUnknown";
                     }
                     else if (reportCommandFailure(pending.command.path, e, warnEnabled(logLevel)))
@@ -1342,6 +1349,11 @@ private struct Command
         this.outcome = outcome;
     }
 }
+
+/// Tests: when > 0, the dispatcher's submit throws (as a closing client
+/// does) from this attempt on. Thread-local: set on the thread that runs
+/// the worker.
+version (unittest) private uint failSubmitFromAttempt;
 
 /// The job command a `JobAction.Kind` sends (`leave` sends none).
 private JobCommandKind commandKind(JobAction.Kind kind)
@@ -1648,6 +1660,48 @@ private string commandFailureMessage(string path, Exception e)
         return "camunda worker: WARN outcome unknown; the job may have completed, otherwise it will time out "
             ~ "and be re-activated: POST " ~ path ~ " (" ~ failureSummary(e) ~ ")";
     return "camunda worker: WARN job command failed: POST " ~ path ~ " (" ~ failureSummary(e) ~ ")";
+}
+
+/// The warning when a sink-delivered failure stops a command after an
+/// earlier unknown outcome. A close delivered through the sink (refused,
+/// queued or abandoned retry) names the shutdown, not "unfenced" (#91).
+private string sinkUnknownOutcomeWarning(string key, JobCommandKind kind, uint attempts, Exception e)
+{
+    const closing = closingReason(e);
+    return closing is null ? unknownOutcomeMessage(key, kind, attempts)
+        : unknownOutcomeMessage(key, kind, attempts, closing);
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    import camunda.http : engineClosedError;
+    import camunda.errors : RequestAbandonedException;
+    foreach (e; [cast(Exception) new CamundaException(engineClosedError), new RequestAbandonedException("x")])
+    {
+        auto w = sinkUnknownOutcomeWarning("1", JobCommandKind.complete, 2, e);
+        assert(w.canFind("the client is closing") && !w.canFind("unfenced"), w);
+    }
+    auto w = sinkUnknownOutcomeWarning("1", JobCommandKind.fail, 2, new ApiException(503, "x"));
+    assert(w.canFind("unfenced"), w);
+}
+
+/// Why a retry was not sent, safe to log: the known shutdown text, else
+/// only `failureSummary` (a raw message may carry secrets or control
+/// characters).
+private string retryNotSentReason(Exception e)
+{
+    import camunda.http : engineClosedError;
+    return "retry not sent: " ~ (e.msg == engineClosedError ? engineClosedError : failureSummary(e));
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    import camunda.http : engineClosedError;
+    assert(retryNotSentReason(new CamundaException(engineClosedError)).canFind(engineClosedError));
+    auto leak = retryNotSentReason(new CamundaException("token=secret\nFAKE LOG"));
+    assert(!leak.canFind("secret") && !leak.canFind("\n") && leak.canFind("CamundaException"), leak);
 }
 
 /// Safe metadata for a failure: the exception type and, for API errors,
@@ -2705,6 +2759,27 @@ unittest
     assert(commands > 1 && commands < 30, summary);
     assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
     assert(logLinesWith("failJob outcome unknown after") == 1, format("%s", jobCommandLogLines));
+    assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
+}
+
+// #91: a client-close exception on the retry after a 504 keeps the
+// outcome unknown and warns once (with the close error); no failure is
+// reported and no failJob follows.
+unittest
+{
+    import camunda.retry : captureJobCommandLog, jobCommandLogLines;
+    import std.format : format;
+    jobCommandLogLines = null;
+    captureJobCommandLog = true;
+    failSubmitFromAttempt = 2;
+    scope (exit) { captureJobCommandLog = false; failSubmitFromAttempt = 0; }
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 1, Act.complete, plainJob, s);
+    assert(summary == "1 0 0", summary);
+    assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0 && s.completed == 0,
+        format("%s", s));
+    assert(logLinesWith("completeJob outcome unknown after 1 attempt(s)") == 1, format("%s", jobCommandLogLines));
+    assert(logLinesWith("the HTTP engine is closed") == 1, format("%s", jobCommandLogLines));
     assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
 }
 
