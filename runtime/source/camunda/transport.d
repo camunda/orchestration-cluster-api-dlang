@@ -417,6 +417,8 @@ final class Transport
                         jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
                     else if (isFirstAttemptNotFound(e, attempt))
                         jobCommandLog(_config.logLevel, LogLevel.warn, jobNotFoundMessage(key, kind));
+                    else if (isDefiniteJobCommandFailure(e))
+                        jobCommandLog(_config.logLevel, LogLevel.warn, definiteFailureMessage(key, kind, e));
                     noteJobCommandFailure(e, key, unknownSeen);
                     throw e;
                 }
@@ -877,6 +879,43 @@ unittest
     assert(!isFirstAttemptNotFound(new ApiException(409, ""), 1));
     assert(!isFirstAttemptNotFound(new Exception("x"), 1));
     assert(jobNotFoundMessage("7", JobCommandKind.fail).canFind("job not found"));
+}
+
+/// Whether `e` is a definite job-command failure: a 4xx the engine
+/// rejected the command with, other than 404 (job gone), 409 (conflict or
+/// stale lease) and 429 (not applied, retried). The command was not
+/// applied, and retrying it cannot help.
+bool isDefiniteJobCommandFailure(Exception e)
+{
+    auto api = cast(ApiException) e;
+    if (api is null) return false;
+    const s = api.status;
+    return s >= 400 && s < 500 && s != 404 && s != 409 && s != 429;
+}
+
+/// The warning for a definite job-command failure: the job key, the
+/// command and the HTTP status (never the response body).
+string definiteFailureMessage(string jobKey, JobCommandKind kind, Exception e)
+{
+    import std.conv : to;
+    static immutable names = ["completeJob", "failJob", "throwError"];
+    auto api = cast(ApiException) e;
+    const status = api is null ? "" : " HTTP " ~ api.status.to!string;
+    return "job " ~ jobKey ~ ": " ~ names[kind] ~ " rejected with" ~ status
+        ~ " (not applied, not retried); the job will time out and be re-activated";
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    foreach (s; [400, 401, 403, 422])
+        assert(isDefiniteJobCommandFailure(new ApiException(s, "")));
+    foreach (s; [404, 409, 429, 500, 503, 504])
+        assert(!isDefiniteJobCommandFailure(new ApiException(s, "")));
+    assert(!isDefiniteJobCommandFailure(new Exception("x")));
+    const m = definiteFailureMessage("7", JobCommandKind.fail, new ApiException(400, "secret body"));
+    assert(m.canFind("job 7: failJob rejected with HTTP 400"), m);
+    assert(!m.canFind("secret"), m);
 }
 
 /// Log a job command treated as done on a retry: 404 at debug, 409

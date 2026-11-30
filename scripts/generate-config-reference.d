@@ -88,7 +88,8 @@ immutable Var[] CONFIG_REFERENCE = [
         "Maximum random startup delay before the first poll, in seconds."),
     Var("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED", "off",
         "`off` or `within-lease`: whether `failJob` / `throwError` without a job lease token are retried "
-        ~ "after an unknown outcome, until the job's deadline minus the margin (see \"Retries for job commands\")."),
+        ~ "after an unknown outcome, until the job's deadline minus the margin. `within-lease` cannot guarantee exclusive "
+        ~ "ownership of the job (see \"Retries for job commands\")."),
     Var("CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS", "2000",
         "With `within-lease`, stop retrying this many milliseconds before the job's deadline."),
     Var("CAMUNDA_MTLS_CERT", "", "Inline PEM client certificate."),

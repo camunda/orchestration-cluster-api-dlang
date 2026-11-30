@@ -49,8 +49,11 @@ enum UnfencedJobCommandRetry
     /// Never: such a command may have been applied, and a late retry could
     /// act on another worker's activation of the job (the default).
     off,
-    /// Only while this worker can still hold the job: until its deadline
-    /// minus `JobCommandRetryConfig.leaseMarginMs`.
+    /// Until the job's deadline minus `JobCommandRetryConfig.leaseMarginMs`.
+    /// This cannot guarantee exclusive ownership: without a lease token
+    /// the engine does not check the activation, and a retry delayed past
+    /// the deadline (network, proxy, early timeout, clock drift) can act
+    /// on another worker's activation. The margin lowers that risk only.
     withinLease,
 }
 
