@@ -1714,7 +1714,8 @@ version (unittest)
     /// moment after the worker settled, and the worker's stats.
     private string scriptedCompletionRun(immutable(int)[] statuses, int settle, out WorkerStats stats,
         long shutdownMs = 0, long fixedRetryMs = -1,
-        JobAction function(Job, int) @safe handler = &completeHandler)
+        JobAction function(Job, int) @safe handler = &completeHandler,
+        scope WorkerStats* lateStats = null, long lateWaitMs = 0)
     {
         import std.conv : to;
         auto port = Chan!int.make;
@@ -1744,6 +1745,12 @@ version (unittest)
         import camunda.safeio : sleepMs;
         sleepMs(300);
         stats = worker.stats;
+        if (lateStats !is null)
+        {
+            // A fresh snapshot after a detached handler had time to finish.
+            sleepMs(lateWaitMs);
+            *lateStats = worker.stats;
+        }
         string summary;
         relay.take(summary);
         quit.put(1);
@@ -1914,13 +1921,13 @@ unittest
 unittest
 {
     import std.format : format;
-    WorkerStats s;
-    auto summary = scriptedCompletionRun([], 1, s, 100, -1, &completeThenHang);
+    WorkerStats s, late;
+    // The late snapshot is taken after the hanging handler has finished.
+    auto summary = scriptedCompletionRun([], 1, s, 100, -1, &completeThenHang, &late, 400);
     assert(summary == "1 0 0", summary);
     assert(s.unaccounted == 1 && s.completed == 0, format("%s", s));
-    import camunda.safeio : sleepMs;
-    sleepMs(400); // the late handler counts nothing after the run ended
-    assert(s.unaccounted == 1 && s.completed == 0, format("%s", s));
+    // The late handler counts nothing after the run ended.
+    assert(late.unaccounted == 1 && late.completed == 0 && late.failed == 0, format("%s", late));
 }
 
 // After the run was abandoned at its shutdown timeout, a handler's own
