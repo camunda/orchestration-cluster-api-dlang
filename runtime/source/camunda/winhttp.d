@@ -1045,6 +1045,10 @@ version (Windows)
         // behaviour as the curl backend.
         DWORD features = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS
             | WINHTTP_DISABLE_AUTHENTICATION;
+        // No silent re-send on a reused connection (see
+        // `WireRequest.freshConnection`): no keep-alive, so the request does
+        // not take a pooled connection. Same as curl's CURLOPT_FRESH_CONNECT.
+        if (req.freshConnection) features |= WINHTTP_DISABLE_KEEP_ALIVE;
         if (!WinHttpSetOption(h, WINHTTP_OPTION_DISABLE_FEATURE, &features, DWORD.sizeof))
             throw lastError("cannot configure the request to", req.url);
 

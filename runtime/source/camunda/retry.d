@@ -141,16 +141,25 @@ string retriesExhaustedMessage(string jobKey, JobCommandKind kind, uint attempts
         ~ " attempts; the job will time out and be re-activated";
 }
 
-/// The warning when the job-command rule stops retrying a command whose
-/// outcome is unknown (an unfenced fail/error past its lease bound, or with
-/// retries off).
-string unknownOutcomeMessage(string jobKey, JobCommandKind kind, uint attempts)
+/// The warning when a command whose outcome is unknown is not retried.
+/// `reason` says why (default: the job-command rule stopped it, i.e. an
+/// unfenced fail/error past its lease bound, or retries off).
+string unknownOutcomeMessage(string jobKey, JobCommandKind kind, uint attempts,
+    string reason = "unfenced, outside the lease bound")
 {
     import std.conv : to;
     static immutable names = ["completeJob", "failJob", "throwError"];
     return "job " ~ jobKey ~ ": " ~ names[kind] ~ " outcome unknown after " ~ attempts.to!string
-        ~ " attempt(s) and not retried (unfenced, outside the lease bound); the job will time out"
+        ~ " attempt(s) and not retried (" ~ reason ~ "); the job will time out"
         ~ " and be re-activated if it did not land";
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    assert(unknownOutcomeMessage("1", JobCommandKind.fail, 1).canFind("unfenced, outside the lease bound"));
+    auto m = unknownOutcomeMessage("1", JobCommandKind.complete, 1, "the client is closing");
+    assert(m.canFind("(the client is closing)") && !m.canFind("unfenced"), m);
 }
 
 /// Whether `configured` lets a message of `level` through.

@@ -759,7 +759,7 @@ final class JobWorker
                 if (p.unknownSeen)
                 {
                     jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
-                        commandKind(p.command.kind), p.attempts - 1) ~ "; retry not sent: " ~ e.msg);
+                        commandKind(p.command.kind), p.attempts - 1, retryNotSentReason(e)));
                     ctl.count!"outcomeUnknown";
                 }
                 else ctl.count!"actionFailures";
@@ -1552,6 +1552,24 @@ private string commandFailureMessage(string path, Exception e)
         return "camunda worker: WARN outcome unknown; the job may have completed, otherwise it will time out "
             ~ "and be re-activated: POST " ~ path ~ " (" ~ failureSummary(e) ~ ")";
     return "camunda worker: WARN job command failed: POST " ~ path ~ " (" ~ failureSummary(e) ~ ")";
+}
+
+/// Why a retry was not sent, safe to log: the known shutdown text, else
+/// only `failureSummary` (a raw message may carry secrets or control
+/// characters).
+private string retryNotSentReason(Exception e)
+{
+    import camunda.http : engineClosedError;
+    return "retry not sent: " ~ (e.msg == engineClosedError ? engineClosedError : failureSummary(e));
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    import camunda.http : engineClosedError;
+    assert(retryNotSentReason(new CamundaException(engineClosedError)).canFind(engineClosedError));
+    auto leak = retryNotSentReason(new CamundaException("token=secret\nFAKE LOG"));
+    assert(!leak.canFind("secret") && !leak.canFind("\n") && leak.canFind("CamundaException"), leak);
 }
 
 /// Safe metadata for a failure: the exception type and, for API errors,
