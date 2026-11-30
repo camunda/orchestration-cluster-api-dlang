@@ -1,3 +1,10 @@
+# [10.6.0](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.5.0...v10.6.0) (2026-11-30)
+
+
+### Features
+
+* fence job command retries by lease token; add unfenced retry switch ([#87](https://github.com/camunda/orchestration-cluster-api-dlang/issues/87)) ([#100](https://github.com/camunda/orchestration-cluster-api-dlang/issues/100)) ([8374b3c](https://github.com/camunda/orchestration-cluster-api-dlang/commit/8374b3cb5904a7e78f933815c4dc61d9f749cd34)), closes [#84](https://github.com/camunda/orchestration-cluster-api-dlang/issues/84)
+
 # [10.5.0](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.4.5...v10.5.0) (2026-11-30)
 
 
