@@ -82,54 +82,10 @@ private final class Transfer
     /// The prereq callback stopped it: connection setup ran past the latest
     /// send time, so no request byte went out.
     bool sendDeadlineHit;
-    /// No prereq hook (libcurl before 7.80): connection setup was capped to
-    /// the time left before the latest send time instead.
-    bool connectCapped;
 }
 
 version (unittest) private shared long prereqDelayMs; // test hook: slow connection setup
 version (unittest) private shared bool forceNoPrereq; // test hook: behave like libcurl < 7.80
-/// Set once libcurl rejected CURLOPT_PREREQFUNCTION (libcurl before 7.80).
-private shared bool prereqUnsupported;
-
-/// How a request is limited when libcurl has no prereq hook.
-struct LegacySendCap
-{
-    bool reject;  /// the latest send time has passed: do not send
-    bool capped;  /// the timeouts must be lowered to `limitMs`
-    long limitMs; /// the overall and connect timeout to use
-}
-
-/// Without the prereq hook the latest send time is enforced before every
-/// send: a request past it is rejected, and otherwise both the overall and
-/// the connect timeout are clamped to the time left, so libcurl cannot run
-/// past it. Pure: `nowMs` is passed in, so it is tested without libcurl.
-LegacySendCap legacySendCap(long sendBeforeMs, long nowMs, long timeoutMs) pure nothrow @nogc
-{
-    LegacySendCap c;
-    c.limitMs = timeoutMs;
-    if (sendBeforeMs == long.max) return c;
-    const left = sendBeforeMs - nowMs;
-    if (left <= 0) { c.reject = true; c.limitMs = 0; return c; }
-    if (left < timeoutMs) { c.capped = true; c.limitMs = left; }
-    return c;
-}
-
-// Deterministic: driven by explicit times, no libcurl and no clock.
-unittest
-{
-    assert(legacySendCap(1_000, 1_000, 5_000).reject);  // exactly at the cutoff
-    assert(legacySendCap(1_000, 1_500, 5_000).reject);  // past it
-    auto c = legacySendCap(1_000, 900, 5_000);           // 100 ms left
-    assert(!c.reject && c.capped && c.limitMs == 100);
-    c = legacySendCap(10_000, 0, 5_000);                 // cutoff after the timeout
-    assert(!c.reject && !c.capped && c.limitMs == 5_000);
-    c = legacySendCap(long.max, 0, 5_000);               // no cutoff
-    assert(!c.reject && !c.capped && c.limitMs == 5_000);
-    // A retry re-evaluates with the later time: once past, it is rejected.
-    assert(!legacySendCap(1_000, 999, 5_000).reject);
-    assert(legacySendCap(1_000, 1_001, 5_000).reject);
-}
 
 /// libcurl's prereq callback: runs once the connection is set up (new or
 /// reused), right before the request is sent. Aborts a request whose latest
@@ -397,8 +353,9 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     if (req.freshConnection) curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
     // The latest send time is checked again once the connection is set up,
     // right before the request goes out. libcurl before 7.80 lacks that
-    // hook: there connection setup (DNS, TCP, TLS) is capped to the time
-    // left, so it cannot run past the latest send time (fail closed).
+    // hook, and no relative timeout is an absolute pre-send guard there, so
+    // a bounded request is not sent at all (fail closed): the job-command
+    // retry ends as `notSent`.
     if (req.sendBeforeMonoMs != long.max)
     {
         bool hooked;
@@ -409,18 +366,11 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
             hooked = curl_easy_setopt(e, cast(CurlOption) curlOptPrereqData, cast(void*) t) == 0;
         if (!hooked)
         {
-            if (!skipHook)
-            {
-                curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
-                import core.atomic : atomicStore;
-                atomicStore(prereqUnsupported, true);
-            }
-            const cap = legacySendCap(req.sendBeforeMonoMs, monoNowMs, req.timeoutMs);
-            if (cap.reject) { failed = sendDeadlineResult(t.sub); spare ~= e; t.easy = null; return false; }
-            if (cap.capped)
-                t.connectCapped =
-                    curl_easy_setopt(e, CurlOption.timeout_ms, cast(c_long) cap.limitMs) == 0
-                    && curl_easy_setopt(e, CurlOption.connecttimeout_ms, cast(c_long) cap.limitMs) == 0;
+            if (!skipHook) curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
+            failed = sendDeadlineResult(t.sub);
+            spare ~= e;
+            t.easy = null;
+            return false;
         }
     }
 
@@ -529,16 +479,6 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     c_long status, opened;
     curl_easy_getinfo(t.easy, CurlInfo.response_code, &status);
     curl_easy_getinfo(t.easy, CurlInfo.num_connects, &opened);
-    // Capped connection setup timed out before any request byte was sent.
-    // Both timeouts are capped to the latest send time, so a timeout before the transfer
-    // started is the cap. Decided from libcurl's own state, not by re-reading
-    // the clock: libcurl's timer and monoNowMs may disagree by a millisecond.
-    if (code == 28 /* CURLE_OPERATION_TIMEDOUT */ && t.connectCapped)
-    {
-        double pretransfer = 0;
-        curl_easy_getinfo(t.easy, CurlInfo.pretransfer_time, &pretransfer);
-        if (pretransfer <= 0) t.sendDeadlineHit = true;
-    }
     connects = opened;
     curl_multi_remove_handle(multi, t.easy);
     curl_slist_free_all(cast(curl_slist*) t.headers);
@@ -625,10 +565,8 @@ unittest
     engine.submit(req, ChanSink.of(results), 7);
     HttpResult r;
     results.take(r);
-    // This path needs libcurl's prereq hook (7.80+); without it the legacy
-    // cap applies, which `legacySendCap`'s unittest covers deterministically.
-    import core.atomic : atomicLoad;
-    if (atomicLoad(prereqUnsupported)) return;
+    // With the prereq hook the callback stops it; without it (libcurl
+    // before 7.80) the bounded request is never started. Both are `notSent`.
     assert(r.tag == 7 && r.notSent, r.error);
     assert(collectException!SendDeadlineException(r.get) !is null);
 
@@ -646,9 +584,9 @@ unittest
     assert(conn.receive(buf[]) <= 0, "a request byte was sent after the latest send time");
 }
 
-// Without the prereq hook (libcurl before 7.80), connection setup is capped
-// to the time left before the latest send time: a TLS handshake that never
-// completes ends as `notSent`, not as a network error after the cutoff.
+// Without the prereq hook (libcurl before 7.80) a request with a latest send
+// time is never started, whatever time is left: no request byte goes out
+// and it ends as `notSent`.
 unittest
 {
     import core.atomic : atomicStore;
@@ -674,13 +612,7 @@ unittest
     req.url = "https://127.0.0.1:" ~ port.to!string ~ "/v2/jobs/1/completion";
     req.body_ = "{}";
     req.timeoutMs = 5_000;
-    // The outcome does not depend on elapsed time: the server never answers,
-    // so no request byte can go out, and the only ways the request ends are
-    // the connect cap (pretransfer never reached) or, if the I/O thread
-    // starts after the cutoff, the check before the transfer starts. Both
-    // are `notSent`; the 5 s overall timeout is never reached first because
-    // the cap is below it. Past and future cutoffs cover both paths.
-    foreach (i, offset; [200L, -1L])
+    foreach (i, offset; [60_000L, 200L, -1L])
     {
         req.sendBeforeMonoMs = monoNowMs + offset;
         engine.submit(req, ChanSink.of(results), cast(long) i);

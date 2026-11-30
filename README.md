@@ -407,7 +407,10 @@ outcome.** `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` (or
   `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS` (default 2000). The deadline
   is the earlier of the engine's `deadline` and activation sent + job
   timeout. Direct client calls retry this way only for a job the client's
-  worker activated (its deadline is known).
+  worker activated (its deadline is known). The latest send time is
+  checked again right before the request goes out, using libcurl's
+  pre-request hook (libcurl 7.80 or later). With an older libcurl these
+  retries are not sent at all: the command ends as not sent.
 
 **`within-lease` cannot guarantee exclusive ownership of the job.** Without
 a lease token the engine does not check which activation a command belongs
