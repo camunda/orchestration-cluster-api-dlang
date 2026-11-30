@@ -8,7 +8,7 @@ module camunda.retry;
 @safe:
 
 import camunda.clock : Clock;
-import camunda.config : RetryConfig;
+import camunda.config : JobCommandRetryConfig, LogLevel, RetryConfig, UnfencedJobCommandRetry;
 import camunda.errors;
 import camunda.safeio : unitRandom;
 
@@ -77,6 +77,128 @@ bool isUnknownOutcome(Exception err)
     if (cast(NetworkException) err) return true;
     if (auto api = cast(ApiException) err) return api.status >= 500 || api.status == 408;
     return false;
+}
+
+/// A job command: what `completeJob` / `failJob` / `throwJobError` send.
+enum JobCommandKind { complete, fail, throwError }
+
+/// The retry rule for a failed job command attempt
+/// (camunda/orchestration-cluster-api-dlang#84):
+///
+/// - not applied (429, 503, never sent): always retried;
+/// - unknown outcome (504, timeout, reset after sending): retried for
+///   `completeJob` and for any command fenced by a job lease token. An
+///   unfenced `failJob` / `throwError` is retried only with
+///   `UnfencedJobCommandRetry.withinLease`, and only when the retry is
+///   sent before `leaseDeadlineMs - cfg.leaseMarginMs` (`long.max`: the
+///   deadline is not known, so no retry);
+/// - anything else (4xx, a closed client): not retried.
+///
+/// `retryAtMs` and `leaseDeadlineMs` are on the same (monotonic) clock.
+bool shouldRetryJobCommand(Exception err, JobCommandKind kind, bool fenced,
+    const ref JobCommandRetryConfig cfg, long retryAtMs, long leaseDeadlineMs, bool unknownSeen = false)
+{
+    if (cast(RequestAbandonedException) err) return false;
+    const notApplied = isJobCommandRetryable(err);
+    if (!notApplied && !isUnknownOutcome(err)) return false;
+    // A not-applied answer proves only that this attempt was not applied:
+    // after an unknown outcome the command stays under the lease bound.
+    return jobCommandRetryAllowedAt(kind, fenced, unknownSeen || !notApplied, cfg,
+        retryAtMs, leaseDeadlineMs);
+}
+
+/// Whether a retry of a job command that failed with a retryable error may
+/// be sent at `atMs`. `unknownSeen`: some attempt's outcome was unknown.
+/// Only an unfenced `failJob` / `throwError` after an unknown outcome is
+/// bounded (see `shouldRetryJobCommand`); callers re-check this when the
+/// retry is due, so a late dispatch is dropped.
+bool jobCommandRetryAllowedAt(JobCommandKind kind, bool fenced, bool unknownSeen,
+    const ref JobCommandRetryConfig cfg, long atMs, long leaseDeadlineMs)
+{
+    if (!unknownSeen || kind == JobCommandKind.complete || fenced) return true;
+    if (cfg.unfencedFailAndError != UnfencedJobCommandRetry.withinLease) return false;
+    if (leaseDeadlineMs == long.max) return false;
+    return atMs < leaseDeadlineMs - cfg.leaseMarginMs;
+}
+
+/// Whether a failure of a job command's retry (attempt 2 or later) means
+/// the command is done: 404 (the first attempt landed, or the job is gone),
+/// or 409 on a fenced command (the job was re-activated: the token is
+/// stale). Neither is an error, and no `failJob` follows.
+bool isDoneOnRetry(Exception err, uint attempt, bool fenced)
+{
+    if (attempt < 2) return false;
+    if (auto api = cast(ApiException) err) return api.status == 404 || (fenced && api.status == 409);
+    return false;
+}
+
+/// The warning when a job command's retries are exhausted.
+string retriesExhaustedMessage(string jobKey, JobCommandKind kind, uint attempts)
+{
+    import std.conv : to;
+    static immutable names = ["completeJob", "failJob", "throwError"];
+    return "job " ~ jobKey ~ ": " ~ names[kind] ~ " outcome unknown after " ~ attempts.to!string
+        ~ " attempts; the job will time out and be re-activated";
+}
+
+/// The warning when the job-command rule stops retrying a command whose
+/// outcome is unknown (an unfenced fail/error past its lease bound, or with
+/// retries off).
+string unknownOutcomeMessage(string jobKey, JobCommandKind kind, uint attempts)
+{
+    import std.conv : to;
+    static immutable names = ["completeJob", "failJob", "throwError"];
+    return "job " ~ jobKey ~ ": " ~ names[kind] ~ " outcome unknown after " ~ attempts.to!string
+        ~ " attempt(s) and not retried (unfenced, outside the lease bound); the job will time out"
+        ~ " and be re-activated if it did not land";
+}
+
+/// Whether `configured` lets a message of `level` through.
+bool logEnabled(LogLevel configured, LogLevel level) pure nothrow @nogc
+{
+    static int rank(LogLevel l) pure nothrow @nogc
+    {
+        final switch (l)
+        {
+        case LogLevel.off: return 0;
+        case LogLevel.error: return 1;
+        case LogLevel.warn: return 2;
+        case LogLevel.info: return 3;
+        case LogLevel.debug_: return 4;
+        case LogLevel.trace: return 5;
+        }
+    }
+    return level != LogLevel.off && rank(level) <= rank(configured);
+}
+
+/// Tests: when set, job-command log lines written on this thread are also
+/// appended to `jobCommandLogLines` (both thread-local).
+bool captureJobCommandLog;
+/// ditto
+string[] jobCommandLogLines;
+
+/// Log a job-command outcome to stderr as `camunda: <LEVEL> <msg>`, when
+/// `configured` lets `level` through. Never throws.
+void jobCommandLog(LogLevel configured, LogLevel level, string msg) nothrow
+{
+    import std.uni : toUpper;
+    if (!logEnabled(configured, level)) return;
+    string line;
+    try line = "camunda: " ~ (cast(string) level).toUpper ~ " " ~ msg;
+    catch (Exception) return;
+    if (captureJobCommandLog) jobCommandLogLines ~= line;
+    import camunda.safeio : stdErr;
+    try stdErr.writeln(line);
+    catch (Exception) {}
+}
+
+unittest
+{
+    assert(!logEnabled(LogLevel.error, LogLevel.warn));
+    assert(logEnabled(LogLevel.warn, LogLevel.warn));
+    assert(!logEnabled(LogLevel.info, LogLevel.debug_));
+    assert(logEnabled(LogLevel.trace, LogLevel.debug_));
+    assert(!logEnabled(LogLevel.off, LogLevel.error));
 }
 
 /// `delay = random(0, min(maxDelay, base * 2^attempt))`.
@@ -246,4 +368,54 @@ unittest
     }
     catch (ApiException) threw = true;
     assert(threw && calls == 1);
+}
+
+// #84: the job-command retry table.
+unittest
+{
+    JobCommandRetryConfig off;
+    JobCommandRetryConfig within;
+    within.unfencedFailAndError = UnfencedJobCommandRetry.withinLease;
+    auto unknown = new ApiException(504, "");
+    auto timeout = new NetworkException("Timeout was reached");
+    auto notApplied = new ApiException(503, "");
+    with (JobCommandKind)
+    {
+        // complete: unknown retried with and without a token.
+        foreach (fenced; [false, true])
+        {
+            assert(shouldRetryJobCommand(unknown, complete, fenced, off, 0, long.max));
+            assert(shouldRetryJobCommand(timeout, complete, fenced, off, 0, long.max));
+        }
+        foreach (k; [fail, throwError])
+        {
+            // Not applied: always.
+            assert(shouldRetryJobCommand(notApplied, k, false, off, 0, long.max));
+            // Fenced: unknown retried.
+            assert(shouldRetryJobCommand(unknown, k, true, off, 0, long.max));
+            // Unfenced, off: not retried.
+            assert(!shouldRetryJobCommand(unknown, k, false, off, 0, 60_000));
+            // within-lease: retried until deadline - margin.
+            assert(shouldRetryJobCommand(unknown, k, false, within, 57_999, 60_000));
+            assert(!shouldRetryJobCommand(unknown, k, false, within, 58_000, 60_000));
+            assert(!shouldRetryJobCommand(unknown, k, false, within, 0, long.max));
+            // Not applied after an earlier unknown outcome: still bounded.
+            assert(shouldRetryJobCommand(notApplied, k, false, within, 57_999, 60_000, true));
+            assert(!shouldRetryJobCommand(notApplied, k, false, within, 58_000, 60_000, true));
+            assert(!shouldRetryJobCommand(notApplied, k, false, off, 0, 60_000, true));
+            assert(shouldRetryJobCommand(notApplied, k, true, off, 0, 60_000, true));
+            // Re-checked at dispatch.
+            assert(!jobCommandRetryAllowedAt(k, false, true, within, 58_000, 60_000));
+            assert(jobCommandRetryAllowedAt(k, false, false, within, 99_000, 60_000));
+        }
+        assert(shouldRetryJobCommand(notApplied, complete, false, off, 0, 60_000, true));
+        assert(!shouldRetryJobCommand(new ApiException(400, ""), complete, true, within, 0, 60_000));
+        assert(!shouldRetryJobCommand(new RequestAbandonedException("closed"), complete, true, off, 0, long.max));
+    }
+    assert(isDoneOnRetry(new ApiException(404, ""), 2, false));
+    assert(!isDoneOnRetry(new ApiException(404, ""), 1, false));
+    assert(isDoneOnRetry(new ApiException(409, ""), 2, true));
+    assert(!isDoneOnRetry(new ApiException(409, ""), 2, false));
+    assert(retriesExhaustedMessage("7", JobCommandKind.fail, 3)
+        == "job 7: failJob outcome unknown after 3 attempts; the job will time out and be re-activated");
 }
