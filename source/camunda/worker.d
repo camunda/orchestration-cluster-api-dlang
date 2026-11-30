@@ -391,20 +391,28 @@ struct Job
 /// The commands a handler sent for one activated job.
 private final class CommandLedger
 {
-    JobAction.Kind kind;   /// the first terminal command sent
+    JobAction.Kind kind;   /// the terminal command that counts
     bool terminal;         /// a terminal command was sent (outcome may be unknown)
-    HandlerOutcome outcome; /// how the first terminal command ended
+    HandlerOutcome outcome; /// how that terminal command ended
     long gen;              /// the run that activated the job
 
     this(long gen) { this.gen = gen; }
 
+    /// A command is about to be sent. The first one counts, unless the
+    /// engine rejected it (`failed`): then the handler's next command
+    /// replaces it, so the stats match what the engine applied. An applied
+    /// or unknown command keeps counting.
     void record(JobAction.Kind k)
     {
-        if (!terminal) kind = k;
+        if (!terminal || outcome == HandlerOutcome.failed)
+        {
+            kind = k;
+            outcome = HandlerOutcome.pending;
+        }
         terminal = true;
     }
 
-    /// The outcome of a command; only the first terminal one counts.
+    /// The outcome of the command that counts.
     void settle(HandlerOutcome o)
     {
         if (outcome == HandlerOutcome.pending) outcome = o;
@@ -1813,6 +1821,21 @@ version (unittest)
         return JobAction.complete();
     }
 
+    private JobAction rejectedCompleteThenFail(Job job, int unused)
+    {
+        try job.complete();
+        catch (Exception e) job.fail("complete rejected", 0);
+        return JobAction.complete();
+    }
+
+    private JobAction completeThenFail(Job job, int unused)
+    {
+        job.complete();
+        try job.fail("late", 0);
+        catch (Exception e) {}
+        return JobAction.complete();
+    }
+
     private JobAction failThenThrow(Job job, int unused)
     {
         job.fail("boom", 0);
@@ -1841,6 +1864,21 @@ unittest
     summary = scriptedCompletionRun([], 1, s, 0, -1, &failThenThrow);
     assert(summary == "0 1 0", summary);
     assert(s.failed == 1 && s.handlerExceptions == 1, format("%s", s));
+}
+
+// A rejected handler command (4xx) is replaced by the handler's next one:
+// complete rejected, then fail accepted, counts as failed, not as an
+// action failure. An applied command keeps counting over a later one.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCompletionRun([409], 2, s, 0, -1, &rejectedCompleteThenFail);
+    assert(summary == "1 1 0", summary);
+    assert(s.failed == 1 && s.actionFailures == 0 && s.completed == 0, format("%s", s));
+
+    summary = scriptedCompletionRun([], 1, s, 0, -1, &completeThenFail);
+    assert(s.completed == 1 && s.failed == 0, format("%s", s));
 }
 
 version (unittest)
