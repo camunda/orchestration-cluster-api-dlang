@@ -915,16 +915,28 @@ unittest
     assert(jobNotFoundMessage("7", JobCommandKind.fail).canFind("job not found"));
 }
 
+// A 408 is an unknown outcome, never a definite failure.
+unittest
+{
+    import camunda.retry : isUnknownOutcome;
+    auto e = new ApiException(408, "");
+    assert(isUnknownOutcome(e));
+    assert(!isDefiniteJobCommandFailure(e));
+    foreach (st; [404, 409, 429, 500, 504]) assert(!isDefiniteJobCommandFailure(new ApiException(st, "")));
+    foreach (st; [400, 403]) assert(isDefiniteJobCommandFailure(new ApiException(st, "")));
+}
+
 /// Whether `e` is a definite job-command failure: a 4xx the engine
-/// rejected the command with, other than 404 (job gone), 409 (conflict or
-/// stale lease) and 429 (not applied, retried). The command was not
+/// rejected the command with, other than 404 (job gone), 408 (timeout:
+/// outcome unknown), 409 (conflict or stale lease) and 429 (not applied,
+/// retried). The command was not
 /// applied, and retrying it cannot help.
 bool isDefiniteJobCommandFailure(Exception e)
 {
     auto api = cast(ApiException) e;
     if (api is null) return false;
     const s = api.status;
-    return s >= 400 && s < 500 && s != 404 && s != 409 && s != 429;
+    return s >= 400 && s < 500 && s != 404 && s != 408 && s != 409 && s != 429;
 }
 
 /// The warning for a definite job-command failure: the job key, the

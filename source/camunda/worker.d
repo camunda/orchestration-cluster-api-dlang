@@ -2661,10 +2661,12 @@ unittest
 // #95: the engine's deadline cuts the retries off when it is earlier than
 // the local bound. A fake clock whose wall time is far ahead of its
 // monotonic time checks the wall-to-monotonic conversion: the job's
-// engine deadline is 300 ms (wall) away, its timeout 60 s, the margin
-// 100 ms, one retry every 20 ms of fake time. Bounded by the engine's
-// deadline at most 200 / 20 + 1 attempts are sent; bounded by the
-// timeout alone, all 100 would be.
+// engine deadline is 1000 ms (wall) away, its timeout 60 s, the margin
+// 100 ms, one retry every 20 ms of fake time. Every attempt strictly
+// before the 900 ms cutoff fits in at most 900 / 20 = 45 dispatches (a
+// 46th would land at or after it); bounded by the timeout alone, all 100
+// would be. The wide window keeps slow thread scheduling (which advances
+// the fake clock in `takeUntil`) from consuming it before a retry.
 unittest
 {
     import std.format : format, formattedRead;
@@ -2673,7 +2675,7 @@ unittest
     immutable(int)[] all504;
     foreach (_; 0 .. 100) all504 ~= 504;
     const job = format(`{"jobKey":"1","type":"t","retries":3,"variables":{},"deadline":%d}`,
-        clock.nowWallMs + 300);
+        clock.nowWallMs + 1000);
     WorkerStats s;
     auto summary = scriptedCommandRun(all504, 100, Act.fail, job, s, [
         "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
@@ -2682,7 +2684,7 @@ unittest
     int commands;
     auto rest = summary;
     rest.formattedRead!"%d"(commands);
-    assert(commands > 1 && commands <= 11, summary);
+    assert(commands > 1 && commands <= 45, summary);
     assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
 }
 
@@ -2746,7 +2748,7 @@ unittest
     assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
 }
 
-// #95: a definite failure (4xx other than 404/409/429) of a worker's job
+// #95: a definite failure (4xx other than 404/408/409/429) of a worker's job
 // command is logged once at warn with the job key and command type, and
 // not retried.
 unittest
