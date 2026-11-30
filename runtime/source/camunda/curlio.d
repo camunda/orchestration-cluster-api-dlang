@@ -85,14 +85,7 @@ private final class Transfer
 }
 
 version (unittest) private shared long prereqDelayMs; // test hook: slow connection setup
-version (unittest) private shared bool forceNoPrereq; // test hook: behave like libcurl < 7.80
 
-/// Whether a test forced the libcurl < 7.80 behaviour (always false outside tests).
-package bool prereqForcedOff()
-{
-    version (unittest) { import core.atomic : atomicLoad; return atomicLoad(forceNoPrereq); }
-    else return false;
-}
 
 /// libcurl's prereq callback: runs once the connection is set up (new or
 /// reused), right before the request is sent. Aborts a request whose latest
@@ -366,12 +359,18 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     if (req.sendBeforeMonoMs != long.max)
     {
         bool hooked;
-        version (unittest) { import core.atomic : atomicLoad; const skipHook = atomicLoad(forceNoPrereq); }
-        else enum skipHook = false;
+        import camunda.http : currentSendHookMode, SendHookMode;
+        const mode = currentSendHookMode();
+        const skipHook = mode == SendHookMode.missing;
         if (!skipHook
             && curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, &onPrereq) == 0)
             hooked = curl_easy_setopt(e, cast(CurlOption) curlOptPrereqData, cast(void*) t) == 0;
-        if (!hooked)
+        if (!hooked && mode == SendHookMode.emulated)
+        {
+            // Test-only emulation: the start-time check above already ran.
+            if (!skipHook) curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
+        }
+        else if (!hooked)
         {
             if (!skipHook) curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
             failed = sendHookMissingResult(t.sub);
@@ -602,7 +601,7 @@ unittest
     import std.socket : InternetAddress, TcpSocket;
     import camunda.errors : SendDeadlineException;
     import camunda.http : ChanSink, HttpEngine, HttpRequest, HttpResult, sendDeadlineEnforceable,
-        sendHookMissingError;
+        sendHookMissingError, sendHookMode, SendHookMode;
     import camunda.safeio : Chan;
 
     auto listener = new TcpSocket; // accepts TCP, never answers the TLS handshake
@@ -611,8 +610,8 @@ unittest
     listener.listen(1);
     const port = (cast(InternetAddress) listener.localAddress).port;
 
-    atomicStore(forceNoPrereq, true);
-    scope (exit) atomicStore(forceNoPrereq, false);
+    atomicStore(sendHookMode, cast(int) SendHookMode.missing);
+    scope (exit) atomicStore(sendHookMode, cast(int) SendHookMode.detect);
     auto engine = new HttpEngine(1);
     auto results = Chan!HttpResult.make;
     HttpRequest req;

@@ -2647,23 +2647,31 @@ unittest
 // reached).
 unittest
 {
-    import std.conv : to;
-    import std.format : format;
-    import std.algorithm.searching : canFind;
-    WorkerStats s;
-    immutable(int)[] all504;
-    foreach (_; 0 .. 100) all504 ~= 504;
-    auto summary = scriptedCommandRun(all504, 100, Act.fail, plainJob, s, [
-        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
-        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
-        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
-    ], (JobWorkerConfig c) => c.timeoutMs(400).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 200));
-    int commands;
-    import std.format : formattedRead;
-    auto rest = summary;
-    rest.formattedRead!"%d"(commands);
-    assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands < 30, summary);
-    assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
+    import core.atomic : atomicStore;
+    import camunda.http : sendHookMode, sendHookTestModes;
+    // Both libcurl behaviours, whatever libcurl the host has.
+    foreach (hookMode; sendHookTestModes)
+    {
+        atomicStore(sendHookMode, cast(int) hookMode);
+        scope (exit) atomicStore(sendHookMode, 0);
+        import std.conv : to;
+        import std.format : format;
+        import std.algorithm.searching : canFind;
+        WorkerStats s;
+        immutable(int)[] all504;
+        foreach (_; 0 .. 100) all504 ~= 504;
+        auto summary = scriptedCommandRun(all504, 100, Act.fail, plainJob, s, [
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
+        ], (JobWorkerConfig c) => c.timeoutMs(400).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 200));
+        int commands;
+        import std.format : formattedRead;
+        auto rest = summary;
+        rest.formattedRead!"%d"(commands);
+        assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands < 30, summary);
+        assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
+    }
 }
 
 // #95: the engine's deadline cuts the retries off when it is earlier than
@@ -2677,23 +2685,31 @@ unittest
 // the fake clock in `takeUntil`) from consuming it before a retry.
 unittest
 {
-    import std.format : format, formattedRead;
-    enum offset = 1_700_000_000_000L;
-    auto clock = new SleepDrivenClock(offset);
-    immutable(int)[] all504;
-    foreach (_; 0 .. 100) all504 ~= 504;
-    const job = format(`{"jobKey":"1","type":"t","retries":3,"variables":{},"deadline":%d}`,
-        clock.nowWallMs + 1000);
-    WorkerStats s;
-    auto summary = scriptedCommandRun(all504, 100, Act.fail, job, s, [
-        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
-    ], (JobWorkerConfig c) => c.timeoutMs(60_000).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 100),
-        0, 20, clock);
-    int commands;
-    auto rest = summary;
-    rest.formattedRead!"%d"(commands);
-    assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands <= 45, summary);
-    assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
+    import core.atomic : atomicStore;
+    import camunda.http : sendHookMode, sendHookTestModes;
+    // Both libcurl behaviours, whatever libcurl the host has.
+    foreach (hookMode; sendHookTestModes)
+    {
+        atomicStore(sendHookMode, cast(int) hookMode);
+        scope (exit) atomicStore(sendHookMode, 0);
+        import std.format : format, formattedRead;
+        enum offset = 1_700_000_000_000L;
+        auto clock = new SleepDrivenClock(offset);
+        immutable(int)[] all504;
+        foreach (_; 0 .. 100) all504 ~= 504;
+        const job = format(`{"jobKey":"1","type":"t","retries":3,"variables":{},"deadline":%d}`,
+            clock.nowWallMs + 1000);
+        WorkerStats s;
+        auto summary = scriptedCommandRun(all504, 100, Act.fail, job, s, [
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
+        ], (JobWorkerConfig c) => c.timeoutMs(60_000).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 100),
+            0, 20, clock);
+        int commands;
+        auto rest = summary;
+        rest.formattedRead!"%d"(commands);
+        assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands <= 45, summary);
+        assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
+    }
 }
 
 // #95: the engine-deadline cutoff on the blocking path, on a TestClock. The
@@ -2701,59 +2717,67 @@ unittest
 // bound; no attempt is sent at or after `deadline - margin`.
 unittest
 {
-    import camunda.clock : TestClock;
-    import camunda.generated : JobKey;
-    import camunda.transport : CamundaOptions, JobLease;
-    import std.conv : to;
-    import std.format : format, formattedRead;
-    immutable(int)[] all504;
-    foreach (_; 0 .. 200) all504 ~= 504;
-    auto port = Chan!int.make;
-    auto done = Chan!string.make;
-    auto quit = Chan!int.make;
-    auto server = spawn(&scriptedCommandServer, all504, 1_000, "failure", plainJob, port, done, quit);
-    bool joined;
-    scope (exit) if (!joined) { quit.put(1); server.join(); }
-    int p;
-    port.take(p);
-    auto clock = new TestClock(10_000);
-    CamundaOptions o;
-    o.config = [
-        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
-        "CAMUNDA_AUTH_STRATEGY": "NONE",
-        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "200",
-        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "100",
-        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "100",
-    ];
-    auto client = CamundaClient.create(o.withClock(clock));
-    enum margin = 500;
-    // Activation sent at 10_000 with a 60 s timeout; the engine says 2 s.
-    const deadline = jobLeaseDeadlineMs(10_000, 60_000, clock.nowWallMs + 2_000, clock.nowMs, clock.nowWallMs);
-    assert(deadline == 12_000);
-    const bound = deadline - margin;
-    JobLease lease;
-    lease.deadlineMs = deadline;
-    lease.hasCommandRetry = true;
-    lease.commandRetry.unfencedFailAndError = UnfencedJobCommandRetry.withinLease;
-    lease.commandRetry.leaseMarginMs = margin;
-    client.transport.registerJobLease("1", lease);
-    Exception err;
-    try client.failJob(JobKey.assumeExists("1"));
-    catch (Exception e) err = e;
-    assert(err !is null, "504s must not end as success");
-    quit.put(1);
-    server.join();
-    joined = true;
-    string summary;
-    done.take(summary);
-    int commands;
-    auto rest = summary;
-    rest.formattedRead!"%d"(commands);
-    const sleeps = clock.sleeps;
-    assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands == sleeps.length + 1, format("%s %s", summary, sleeps));
-    long at = 10_000;
-    foreach (d; sleeps) at += d;
-    assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
+    import core.atomic : atomicStore;
+    import camunda.http : sendHookMode, sendHookTestModes;
+    // Both libcurl behaviours, whatever libcurl the host has.
+    foreach (hookMode; sendHookTestModes)
+    {
+        atomicStore(sendHookMode, cast(int) hookMode);
+        scope (exit) atomicStore(sendHookMode, 0);
+        import camunda.clock : TestClock;
+        import camunda.generated : JobKey;
+        import camunda.transport : CamundaOptions, JobLease;
+        import std.conv : to;
+        import std.format : format, formattedRead;
+        immutable(int)[] all504;
+        foreach (_; 0 .. 200) all504 ~= 504;
+        auto port = Chan!int.make;
+        auto done = Chan!string.make;
+        auto quit = Chan!int.make;
+        auto server = spawn(&scriptedCommandServer, all504, 1_000, "failure", plainJob, port, done, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        auto clock = new TestClock(10_000);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "200",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "100",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "100",
+        ];
+        auto client = CamundaClient.create(o.withClock(clock));
+        enum margin = 500;
+        // Activation sent at 10_000 with a 60 s timeout; the engine says 2 s.
+        const deadline = jobLeaseDeadlineMs(10_000, 60_000, clock.nowWallMs + 2_000, clock.nowMs, clock.nowWallMs);
+        assert(deadline == 12_000);
+        const bound = deadline - margin;
+        JobLease lease;
+        lease.deadlineMs = deadline;
+        lease.hasCommandRetry = true;
+        lease.commandRetry.unfencedFailAndError = UnfencedJobCommandRetry.withinLease;
+        lease.commandRetry.leaseMarginMs = margin;
+        client.transport.registerJobLease("1", lease);
+        Exception err;
+        try client.failJob(JobKey.assumeExists("1"));
+        catch (Exception e) err = e;
+        assert(err !is null, "504s must not end as success");
+        quit.put(1);
+        server.join();
+        joined = true;
+        string summary;
+        done.take(summary);
+        int commands;
+        auto rest = summary;
+        rest.formattedRead!"%d"(commands);
+        const sleeps = clock.sleeps;
+        assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands == sleeps.length + 1, format("%s %s", summary, sleeps));
+        long at = 10_000;
+        foreach (d; sleeps) at += d;
+        assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
+    }
 }
 
 // #95: a definite failure (4xx other than 404/408/409/429) of a worker's job
@@ -2816,27 +2840,35 @@ unittest
 // past the lease bound) still counts as outcome unknown and warns once.
 unittest
 {
-    import camunda.retry : captureJobCommandLog, jobCommandLogLines;
-    import std.format : format;
-    jobCommandLogLines = null;
-    captureJobCommandLog = true;
-    scope (exit) captureJobCommandLog = false;
-    WorkerStats s;
-    immutable(int)[] script = [504];
-    foreach (_; 0 .. 99) script ~= 503;
-    auto summary = scriptedCommandRun(script, 100, Act.fail, plainJob, s, [
-        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
-        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
-        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
-    ], (JobWorkerConfig c) => c.timeoutMs(400).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 200));
-    int commands;
-    import std.format : formattedRead;
-    auto rest = summary;
-    rest.formattedRead!"%d"(commands);
-    assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands < 30, summary);
-    assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
-    assert(logLinesWith("failJob outcome unknown after") == 1, format("%s", jobCommandLogLines));
-    assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
+    import core.atomic : atomicStore;
+    import camunda.http : sendHookMode, sendHookTestModes;
+    // Both libcurl behaviours, whatever libcurl the host has.
+    foreach (hookMode; sendHookTestModes)
+    {
+        atomicStore(sendHookMode, cast(int) hookMode);
+        scope (exit) atomicStore(sendHookMode, 0);
+        import camunda.retry : captureJobCommandLog, jobCommandLogLines;
+        import std.format : format;
+        jobCommandLogLines = null;
+        captureJobCommandLog = true;
+        scope (exit) captureJobCommandLog = false;
+        WorkerStats s;
+        immutable(int)[] script = [504];
+        foreach (_; 0 .. 99) script ~= 503;
+        auto summary = scriptedCommandRun(script, 100, Act.fail, plainJob, s, [
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
+        ], (JobWorkerConfig c) => c.timeoutMs(400).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 200));
+        int commands;
+        import std.format : formattedRead;
+        auto rest = summary;
+        rest.formattedRead!"%d"(commands);
+        assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands < 30, summary);
+        assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
+        assert(logLinesWith("failJob outcome unknown after") == 1, format("%s", jobCommandLogLines));
+        assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
+    }
 }
 
 // #91: a client-close exception on the retry after a 504 keeps the
@@ -3928,74 +3960,82 @@ unittest
 // command ends as outcome unknown (no failJob follow-up).
 unittest
 {
-    import camunda.clock : TestClock;
-    import camunda.config : JobCommandRetryConfig;
-    import camunda.generated : JobKey;
-    import camunda.transport : CamundaOptions, JobLease, isUnknownJobCommandFailureFor, clearJobCommandFailures;
-    import std.conv : to;
-    import std.format : format, formattedRead;
-    immutable(int)[] all504;
-    foreach (_; 0 .. 200) all504 ~= 504;
-    foreach (fenced; [false, true])
+    import core.atomic : atomicStore;
+    import camunda.http : sendHookMode, sendHookTestModes;
+    // Both libcurl behaviours, whatever libcurl the host has.
+    foreach (hookMode; sendHookTestModes)
     {
-        auto port = Chan!int.make;
-        auto done = Chan!string.make;
-        auto quit = Chan!int.make;
-        auto server = spawn(&scriptedCommandServer, all504, 1_000, "failure", plainJob, port, done, quit);
-        bool joined;
-        scope (exit) if (!joined) { quit.put(1); server.join(); }
-        int p;
-        port.take(p);
-        auto clock = new TestClock(10_000);
-        CamundaOptions o;
-        o.config = [
-            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
-            "CAMUNDA_AUTH_STRATEGY": "NONE",
-            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "200",
-            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "100",
-            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "100",
-        ];
-        auto client = CamundaClient.create(o.withClock(clock));
-        enum deadline = 12_000, margin = 500, bound = deadline - margin;
-        JobLease lease;
-        if (fenced) lease.token = "tok-1";
-        lease.deadlineMs = deadline;
-        lease.hasCommandRetry = true;
-        lease.commandRetry.unfencedFailAndError = UnfencedJobCommandRetry.withinLease;
-        lease.commandRetry.leaseMarginMs = margin;
-        client.transport.registerJobLease("1", lease);
-        clearJobCommandFailures();
-        Exception err;
-        try client.failJob(JobKey.assumeExists("1"));
-        catch (Exception e) err = e;
-        assert(err !is null, "504s must not end as success");
-        quit.put(1);
-        server.join();
-        joined = true;
-        string summary;
-        done.take(summary);
-        int commands, others, tokens;
-        auto rest = summary;
-        rest.formattedRead!"%d %d %d"(commands, others, tokens);
-        assert(others == 0, "a follow-up command was sent: " ~ summary);
-        const sleeps = clock.sleeps;
-        // One sleep before each retry: attempt i is sent at 10_000 + sum(sleeps[0 .. i]).
-        assert(commands == sleeps.length + 1, format("%s %s", summary, sleeps));
-        long at = 10_000;
-        foreach (d; sleeps) at += d;
-        if (fenced)
+        atomicStore(sendHookMode, cast(int) hookMode);
+        scope (exit) atomicStore(sendHookMode, 0);
+        import camunda.clock : TestClock;
+        import camunda.config : JobCommandRetryConfig;
+        import camunda.generated : JobKey;
+        import camunda.transport : CamundaOptions, JobLease, isUnknownJobCommandFailureFor, clearJobCommandFailures;
+        import std.conv : to;
+        import std.format : format, formattedRead;
+        immutable(int)[] all504;
+        foreach (_; 0 .. 200) all504 ~= 504;
+        foreach (fenced; [false, true])
         {
-            // A token makes the retry idempotent: it is not bounded by the
-            // lease (#84 table) and runs until the attempts run out.
-            assert(commands == 200 && tokens == 200, summary);
-        }
-        else
-        {
-            assert(sendDeadlineEnforceable ? commands > 1 : commands == 1, summary);
-            assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
-            assert(clock.nowMs < bound, format("%s", clock.nowMs));
-            assert(tokens == 0, summary);
-            assert(isUnknownJobCommandFailureFor(err, "1"), err.msg);
+            auto port = Chan!int.make;
+            auto done = Chan!string.make;
+            auto quit = Chan!int.make;
+            auto server = spawn(&scriptedCommandServer, all504, 1_000, "failure", plainJob, port, done, quit);
+            bool joined;
+            scope (exit) if (!joined) { quit.put(1); server.join(); }
+            int p;
+            port.take(p);
+            auto clock = new TestClock(10_000);
+            CamundaOptions o;
+            o.config = [
+                "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+                "CAMUNDA_AUTH_STRATEGY": "NONE",
+                "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "200",
+                "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "100",
+                "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "100",
+            ];
+            auto client = CamundaClient.create(o.withClock(clock));
+            enum deadline = 12_000, margin = 500, bound = deadline - margin;
+            JobLease lease;
+            if (fenced) lease.token = "tok-1";
+            lease.deadlineMs = deadline;
+            lease.hasCommandRetry = true;
+            lease.commandRetry.unfencedFailAndError = UnfencedJobCommandRetry.withinLease;
+            lease.commandRetry.leaseMarginMs = margin;
+            client.transport.registerJobLease("1", lease);
+            clearJobCommandFailures();
+            Exception err;
+            try client.failJob(JobKey.assumeExists("1"));
+            catch (Exception e) err = e;
+            assert(err !is null, "504s must not end as success");
+            quit.put(1);
+            server.join();
+            joined = true;
+            string summary;
+            done.take(summary);
+            int commands, others, tokens;
+            auto rest = summary;
+            rest.formattedRead!"%d %d %d"(commands, others, tokens);
+            assert(others == 0, "a follow-up command was sent: " ~ summary);
+            const sleeps = clock.sleeps;
+            // One sleep before each retry: attempt i is sent at 10_000 + sum(sleeps[0 .. i]).
+            assert(commands == sleeps.length + 1, format("%s %s", summary, sleeps));
+            long at = 10_000;
+            foreach (d; sleeps) at += d;
+            if (fenced)
+            {
+                // A token makes the retry idempotent: it is not bounded by the
+                // lease (#84 table) and runs until the attempts run out.
+                assert(commands == 200 && tokens == 200, summary);
+            }
+            else
+            {
+                assert(sendDeadlineEnforceable ? commands > 1 : commands == 1, summary);
+                assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
+                assert(clock.nowMs < bound, format("%s", clock.nowMs));
+                assert(tokens == 0, summary);
+                assert(isUnknownJobCommandFailureFor(err, "1"), err.msg);
+            }
         }
     }
 }

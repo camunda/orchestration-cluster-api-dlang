@@ -442,6 +442,19 @@ final class Transport
                     noteJobCommandFailure(e, key, unknownSeen);
                     throw e;
                 }
+                // A bounded retry cannot be sent without the pre-send hook
+                // (libcurl before 7.80): stop now instead of sleeping first.
+                import camunda.http : sendDeadlineEnforceable;
+                if (jobCommandSendBeforeMs(kind, fenced, unknownSeen, commandRetry, deadline) != long.max
+                    && !sendDeadlineEnforceable)
+                {
+                    import camunda.retry : sendHookMissingReason;
+                    import camunda.http : sendHookMissingError;
+                    jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt,
+                        sendHookMissingReason(new SendDeadlineException(sendHookMissingError))));
+                    noteJobCommandFailure(e, key, true);
+                    throw e;
+                }
                 last = e;
                 _clock.sleep(delay);
             }
@@ -2083,45 +2096,53 @@ unittest
 // delivered as not sent, never thrown, and never reaches the server.
 unittest
 {
-    import camunda.clock : TestClock;
-    import std.conv : to;
-    import std.exception : collectException;
-    auto port = Chan!int.make;
-    auto count = Chan!int.make;
-    auto quit = Chan!int.make;
-    auto server = spawnBackground(&statusServer, 204, port, count, quit);
-    bool joined;
-    scope (exit) if (!joined) { quit.put(1); server.join(); }
-    int p;
-    port.take(p);
-    auto clock = new TestClock(10_000);
-    CamundaOptions o;
-    o.config = [
-        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
-        "CAMUNDA_AUTH_STRATEGY": "NONE",
-    ];
-    auto t = new Transport(o.withClock(clock));
-    scope (exit) t.close();
-    afterAuthHook = (string path) { clock.advance(200); };
-    scope (exit) afterAuthHook = null;
-    auto ch = Chan!HttpResult.make;
-    t.submitJson("POST", "/jobs/1/failure", "{}", ChanSink.of(ch), 5, false, 0, clock.nowMs + 100);
-    HttpResult late;
-    ch.take(late);
-    assert(late.tag == 5 && late.notSent, late.error);
-    assert(collectException!SendDeadlineException(t.checked(late)) !is null);
-    // Within its time it is sent (where the backend can bound the send
-    // time; libcurl before 7.80 never sends a bounded request).
-    t.submitJson("POST", "/jobs/1/failure", "{}", ChanSink.of(ch), 6, false, 0, clock.nowMs + 300);
-    HttpResult ok;
-    ch.take(ok);
-    import camunda.http : sendDeadlineEnforceable, sendHookMissingError;
-    if (sendDeadlineEnforceable) assert(ok.tag == 6 && !ok.notSent && ok.error == "", ok.error);
-    else assert(ok.tag == 6 && ok.notSent && ok.error == sendHookMissingError, ok.error);
-    quit.put(1);
-    server.join();
-    joined = true;
-    int sent;
-    count.take(sent);
-    assert(sent == (sendDeadlineEnforceable ? 1 : 0), "the late request reached the server");
+    import core.atomic : atomicStore;
+    import camunda.http : sendHookMode, sendHookTestModes;
+    // Both libcurl behaviours, whatever libcurl the host has.
+    foreach (hookMode; sendHookTestModes)
+    {
+        atomicStore(sendHookMode, cast(int) hookMode);
+        scope (exit) atomicStore(sendHookMode, 0);
+        import camunda.clock : TestClock;
+        import std.conv : to;
+        import std.exception : collectException;
+        auto port = Chan!int.make;
+        auto count = Chan!int.make;
+        auto quit = Chan!int.make;
+        auto server = spawnBackground(&statusServer, 204, port, count, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        auto clock = new TestClock(10_000);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+        ];
+        auto t = new Transport(o.withClock(clock));
+        scope (exit) t.close();
+        afterAuthHook = (string path) { clock.advance(200); };
+        scope (exit) afterAuthHook = null;
+        auto ch = Chan!HttpResult.make;
+        t.submitJson("POST", "/jobs/1/failure", "{}", ChanSink.of(ch), 5, false, 0, clock.nowMs + 100);
+        HttpResult late;
+        ch.take(late);
+        assert(late.tag == 5 && late.notSent, late.error);
+        assert(collectException!SendDeadlineException(t.checked(late)) !is null);
+        // Within its time it is sent (where the backend can bound the send
+        // time; libcurl before 7.80 never sends a bounded request).
+        t.submitJson("POST", "/jobs/1/failure", "{}", ChanSink.of(ch), 6, false, 0, clock.nowMs + 300);
+        HttpResult ok;
+        ch.take(ok);
+        import camunda.http : sendDeadlineEnforceable, sendHookMissingError;
+        if (sendDeadlineEnforceable) assert(ok.tag == 6 && !ok.notSent && ok.error == "", ok.error);
+        else assert(ok.tag == 6 && ok.notSent && ok.error == sendHookMissingError, ok.error);
+        quit.put(1);
+        server.join();
+        joined = true;
+        int sent;
+        count.take(sent);
+        assert(sent == (sendDeadlineEnforceable ? 1 : 0), "the late request reached the server");
+    }
 }

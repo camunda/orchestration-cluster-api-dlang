@@ -199,6 +199,33 @@ private auto curlVersionProbe()
     }();
 }
 
+/// Test seam for the libcurl pre-send hook, so tests of both behaviours run
+/// the same on every libcurl. Never set outside tests.
+package enum SendHookMode : int
+{
+    detect = 0,    /// use the hook when the running libcurl has it (production)
+    missing = 1,   /// behave like libcurl < 7.80: never send a bounded request
+    emulated = 2,  /// behave like libcurl >= 7.80; where the hook is absent, the
+                   /// latest send time is only checked when the transfer starts
+}
+package shared int sendHookMode = SendHookMode.detect;
+
+/// The current `sendHookMode`.
+package SendHookMode currentSendHookMode()
+{
+    import core.atomic : atomicLoad;
+    return cast(SendHookMode) atomicLoad(sendHookMode);
+}
+
+/// The modes a test of a bounded job-command retry runs under, so both
+/// behaviours are covered whatever libcurl the host has. WinHTTP always
+/// bounds the send time, so Windows has one behaviour.
+package SendHookMode[] sendHookTestModes()
+{
+    version (Windows) return [SendHookMode.detect];
+    else return [SendHookMode.missing, SendHookMode.emulated];
+}
+
 /// Whether this HTTP backend can enforce a request's latest send time right
 /// before it goes out. libcurl before 7.80 has no pre-send hook: there a
 /// request with a latest send time (a bounded job-command retry) is never
@@ -208,9 +235,15 @@ bool sendDeadlineEnforceable()
     version (Windows) return true;
     else
     {
-        import camunda.curlio : curlGlobalInitOnce, prereqForcedOff;
-        curlGlobalInitOnce();
-        return !prereqForcedOff && curlVersionProbe().num >= 0x07_50_00;
+        import camunda.curlio : curlGlobalInitOnce;
+        final switch (currentSendHookMode())
+        {
+            case SendHookMode.missing: return false;
+            case SendHookMode.emulated: return true;
+            case SendHookMode.detect:
+                curlGlobalInitOnce();
+                return curlVersionProbe().num >= 0x07_50_00;
+        }
     }
 }
 
