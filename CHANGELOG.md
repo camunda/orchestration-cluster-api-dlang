@@ -1,3 +1,10 @@
+# [10.7.0](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.6.1...v10.7.0) (2026-11-30)
+
+
+### Features
+
+* **worker:** adopt the SPARK-proved JobWorker contract and replay its golden traces ([#73](https://github.com/camunda/orchestration-cluster-api-dlang/issues/73)) ([#108](https://github.com/camunda/orchestration-cluster-api-dlang/issues/108)) ([756e9aa](https://github.com/camunda/orchestration-cluster-api-dlang/commit/756e9aaebfef8e1c80cbd90f4d88a21cf6293c08)), closes [#68](https://github.com/camunda/orchestration-cluster-api-dlang/issues/68)
+
 ## [10.6.1](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.6.0...v10.6.1) (2026-11-30)
 
 
