@@ -1714,8 +1714,17 @@ version (unittest)
     /// moment after the worker settled, and the worker's stats.
     private string scriptedCompletionRun(immutable(int)[] statuses, int settle, out WorkerStats stats,
         long shutdownMs = 0, long fixedRetryMs = -1,
-        JobAction function(Job, int) @safe handler = &completeHandler,
-        scope WorkerStats* lateStats = null, long lateWaitMs = 0)
+        JobAction function(Job, int) @safe handler = &completeHandler)
+    {
+        return scriptedCompletionRunCtx(statuses, settle, stats, shutdownMs, fixedRetryMs, handler, 0);
+    }
+
+    /// ditto, passing `context` to the handler. If `afterRun` is given, it
+    /// runs after the first stats snapshot, and `lateStats` is then filled
+    /// with a fresh one.
+    private string scriptedCompletionRunCtx(Ctx)(immutable(int)[] statuses, int settle, out WorkerStats stats,
+        long shutdownMs, long fixedRetryMs, JobAction function(Job, Ctx) @safe handler, Ctx context,
+        scope void delegate() @safe afterRun = null, scope WorkerStats* lateStats = null)
     {
         import std.conv : to;
         auto port = Chan!int.make;
@@ -1739,17 +1748,16 @@ version (unittest)
         worker.config.pollIntervalMs = 10;
         worker.fixedRetryDelayMs = fixedRetryMs;
         auto stopper = spawn(&stopWhenDone, done, relay, worker.control);
-        worker.run(handler, 0);
+        worker.run(handler, context);
         stopper.join();
         // Give a (wrong) retry or follow-up failJob time to arrive.
         import camunda.safeio : sleepMs;
         sleepMs(300);
         stats = worker.stats;
-        if (lateStats !is null)
+        if (afterRun !is null)
         {
-            // A fresh snapshot after a detached handler had time to finish.
-            sleepMs(lateWaitMs);
-            *lateStats = worker.stats;
+            afterRun();
+            if (lateStats !is null) *lateStats = worker.stats;
         }
         string summary;
         relay.take(summary);
@@ -1896,11 +1904,19 @@ version (unittest)
         throw new Error("handler thread dies after completing");
     }
 
-    private JobAction completeThenHang(Job job, int unused)
+    /// Channels the test uses to hold `completeThenHang` past the run.
+    struct HangGate
     {
-        import camunda.safeio : sleepMs;
+        Chan!int release;  /// the test puts once the run has returned
+        Chan!int finished; /// the handler puts once it is about to return
+    }
+
+    private JobAction completeThenHang(Job job, HangGate gate)
+    {
         job.complete();
-        sleepMs(500);
+        int unused;
+        gate.release.take(unused);
+        gate.finished.put(1);
         return JobAction.complete();
     }
 }
@@ -1921,9 +1937,21 @@ unittest
 unittest
 {
     import std.format : format;
+    import camunda.safeio : sleepMs;
     WorkerStats s, late;
-    // The late snapshot is taken after the hanging handler has finished.
-    auto summary = scriptedCompletionRun([], 1, s, 100, -1, &completeThenHang, &late, 400);
+    auto gate = HangGate(Chan!int.make, Chan!int.make);
+    // The handler stays blocked until the run has returned (abandoned at its
+    // shutdown timeout); only then is it released, and the late snapshot is
+    // taken after it has returned.
+    void releaseAndWait() @safe
+    {
+        gate.release.put(1);
+        int unused;
+        gate.finished.take(unused);
+        sleepMs(100); // let the handler thread finish processing its return
+    }
+    auto summary = scriptedCompletionRunCtx([], 1, s, 100, -1, &completeThenHang, gate,
+        &releaseAndWait, &late);
     assert(summary == "1 0 0", summary);
     assert(s.unaccounted == 1 && s.completed == 0, format("%s", s));
     // The late handler counts nothing after the run ended.
