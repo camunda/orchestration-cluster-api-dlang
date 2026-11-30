@@ -972,6 +972,13 @@
       "region": "GetVariable"
     }
   ],
+  "getVariableHistoryItem": [
+    {
+      "file": "variable.d",
+      "label": "Get variable history item",
+      "region": "GetVariableHistoryItem"
+    }
+  ],
   "listHistoryBackups": [
     {
       "file": "backup.d",

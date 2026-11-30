@@ -34516,6 +34516,185 @@ struct VariableHistoryItemOperationTypeFilterProperty
         return fromJson(value.toJson());
     }
 }
+/// Variable history item response.
+struct VariableHistoryItemResult
+{
+    JSONValue raw;
+
+    static VariableHistoryItemResult fromJson(JSONValue value)
+    {
+        VariableHistoryItemResult m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static VariableHistoryItemResult initEmpty()
+    {
+        VariableHistoryItemResult m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// The unique key of this variable history item.
+    bool has_variableHistoryItemKey() const { return jsonHas(raw, "variableHistoryItemKey"); }
+    VariableHistoryItemKey variableHistoryItemKey() const { return VariableHistoryItemKey.fromJson(jsonGet(raw, "variableHistoryItemKey")); }
+    ref VariableHistoryItemResult variableHistoryItemKey(VariableHistoryItemKey value) return
+    {
+        jsonSet(raw, "variableHistoryItemKey", value.toJson());
+        return this;
+    }
+
+    /// The key of the variable this history item belongs to.
+    bool has_variableKey() const { return jsonHas(raw, "variableKey"); }
+    VariableKey variableKey() const { return VariableKey.fromJson(jsonGet(raw, "variableKey")); }
+    ref VariableHistoryItemResult variableKey(VariableKey value) return
+    {
+        jsonSet(raw, "variableKey", value.toJson());
+        return this;
+    }
+
+    /// Name of the variable.
+    bool has_name() const { return jsonHas(raw, "name"); }
+    string name() const { return jsonGetString(raw, "name"); }
+    ref VariableHistoryItemResult name(string value) return
+    {
+        jsonSet(raw, "name", JSONValue(value));
+        return this;
+    }
+
+    /// The key of the scope where this variable is directly defined. For process-level variables, this is the process instance key. For local variables, this is the key of the specific element instance where the variable is directly defined.
+    bool has_scopeKey() const { return jsonHas(raw, "scopeKey"); }
+    ScopeKey scopeKey() const { return ScopeKey.fromJson(jsonGet(raw, "scopeKey")); }
+    ref VariableHistoryItemResult scopeKey(ScopeKey value) return
+    {
+        jsonSet(raw, "scopeKey", value.toJson());
+        return this;
+    }
+
+    /// The key of the element instance that caused this change, if any.
+    bool has_elementInstanceKey() const { return jsonHas(raw, "elementInstanceKey"); }
+    ElementInstanceKey elementInstanceKey() const { return ElementInstanceKey.fromJson(jsonGet(raw, "elementInstanceKey")); }
+    ref VariableHistoryItemResult elementInstanceKey(ElementInstanceKey value) return
+    {
+        jsonSet(raw, "elementInstanceKey", value.toJson());
+        return this;
+    }
+
+    /// The model-defined id of the element that caused this change, if any.
+    bool has_elementId() const { return jsonHas(raw, "elementId"); }
+    ElementId elementId() const { return ElementId.fromJson(jsonGet(raw, "elementId")); }
+    ref VariableHistoryItemResult elementId(ElementId value) return
+    {
+        jsonSet(raw, "elementId", value.toJson());
+        return this;
+    }
+
+    /// The key of the process instance of this variable.
+    bool has_processInstanceKey() const { return jsonHas(raw, "processInstanceKey"); }
+    ProcessInstanceKey processInstanceKey() const { return ProcessInstanceKey.fromJson(jsonGet(raw, "processInstanceKey")); }
+    ref VariableHistoryItemResult processInstanceKey(ProcessInstanceKey value) return
+    {
+        jsonSet(raw, "processInstanceKey", value.toJson());
+        return this;
+    }
+
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
+    bool has_rootProcessInstanceKey() const { return jsonHas(raw, "rootProcessInstanceKey"); }
+    ProcessInstanceKey rootProcessInstanceKey() const { return ProcessInstanceKey.fromJson(jsonGet(raw, "rootProcessInstanceKey")); }
+    ref VariableHistoryItemResult rootProcessInstanceKey(ProcessInstanceKey value) return
+    {
+        jsonSet(raw, "rootProcessInstanceKey", value.toJson());
+        return this;
+    }
+
+    /// The key of the process definition.
+    bool has_processDefinitionKey() const { return jsonHas(raw, "processDefinitionKey"); }
+    ProcessDefinitionKey processDefinitionKey() const { return ProcessDefinitionKey.fromJson(jsonGet(raw, "processDefinitionKey")); }
+    ref VariableHistoryItemResult processDefinitionKey(ProcessDefinitionKey value) return
+    {
+        jsonSet(raw, "processDefinitionKey", value.toJson());
+        return this;
+    }
+
+    /// The id of the process definition.
+    bool has_processDefinitionId() const { return jsonHas(raw, "processDefinitionId"); }
+    ProcessDefinitionId processDefinitionId() const { return ProcessDefinitionId.fromJson(jsonGet(raw, "processDefinitionId")); }
+    ref VariableHistoryItemResult processDefinitionId(ProcessDefinitionId value) return
+    {
+        jsonSet(raw, "processDefinitionId", value.toJson());
+        return this;
+    }
+
+    /// The tenant id of this variable.
+    bool has_tenantId() const { return jsonHas(raw, "tenantId"); }
+    TenantId tenantId() const { return TenantId.fromJson(jsonGet(raw, "tenantId")); }
+    ref VariableHistoryItemResult tenantId(TenantId value) return
+    {
+        jsonSet(raw, "tenantId", value.toJson());
+        return this;
+    }
+
+    /// The timestamp when this change occurred.
+    bool has_timestamp() const { return jsonHas(raw, "timestamp"); }
+    string timestamp() const { return jsonGetString(raw, "timestamp"); }
+    ref VariableHistoryItemResult timestamp(string value) return
+    {
+        jsonSet(raw, "timestamp", JSONValue(value));
+        return this;
+    }
+
+    bool has_operationType() const { return jsonHas(raw, "operationType"); }
+    VariableHistoryItemOperationTypeEnum operationType() const { return parseVariableHistoryItemOperationTypeEnum(jsonGetString(raw, "operationType")); }
+    ref VariableHistoryItemResult operationType(VariableHistoryItemOperationTypeEnum value) return
+    {
+        jsonSet(raw, "operationType", JSONValue(cast(string) value));
+        return this;
+    }
+
+    bool has_variableOperationType() const { return jsonHas(raw, "variableOperationType"); }
+    VariableHistoryItemVariableOperationTypeEnum variableOperationType() const { return parseVariableHistoryItemVariableOperationTypeEnum(jsonGetString(raw, "variableOperationType")); }
+    ref VariableHistoryItemResult variableOperationType(VariableHistoryItemVariableOperationTypeEnum value) return
+    {
+        jsonSet(raw, "variableOperationType", JSONValue(cast(string) value));
+        return this;
+    }
+
+    bool has_actorType() const { return jsonHas(raw, "actorType"); }
+    VariableHistoryItemActorTypeEnum actorType() const { return parseVariableHistoryItemActorTypeEnum(jsonGetString(raw, "actorType")); }
+    ref VariableHistoryItemResult actorType(VariableHistoryItemActorTypeEnum value) return
+    {
+        jsonSet(raw, "actorType", JSONValue(cast(string) value));
+        return this;
+    }
+
+    /// The id of the user or client that caused this change, if known.
+    bool has_actorId() const { return jsonHas(raw, "actorId"); }
+    string actorId() const { return jsonGetString(raw, "actorId"); }
+    ref VariableHistoryItemResult actorId(string value) return
+    {
+        jsonSet(raw, "actorId", JSONValue(value));
+        return this;
+    }
+
+    /// The element id of the agent that caused this change, for example the element id of an ad-hoc sub-process, if any.
+    bool has_agentElementId() const { return jsonHas(raw, "agentElementId"); }
+    ElementId agentElementId() const { return ElementId.fromJson(jsonGet(raw, "agentElementId")); }
+    ref VariableHistoryItemResult agentElementId(ElementId value) return
+    {
+        jsonSet(raw, "agentElementId", value.toJson());
+        return this;
+    }
+
+    /// Full value of this variable after the change.
+    bool has_value() const { return jsonHas(raw, "value"); }
+    string value() const { return jsonGetString(raw, "value"); }
+    ref VariableHistoryItemResult value(string value) return
+    {
+        jsonSet(raw, "value", JSONValue(value));
+        return this;
+    }
+
+}
 /// Variable history item response base.
 struct VariableHistoryItemResultBase
 {

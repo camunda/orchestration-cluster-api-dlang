@@ -18,6 +18,15 @@ void search_variable_history(CamundaClient client, VariableHistoryItemSearchQuer
 }
 // endregion SearchVariableHistory
 
+// region GetVariableHistoryItem
+/// Get variable history item (`GET /variables/history/{variableHistoryItemKey}`).
+void get_variable_history_item(CamundaClient client, VariableHistoryItemKey variableHistoryItemKey)
+{
+    auto result = client.getVariableHistoryItem(variableHistoryItemKey);
+    cast(void) result;
+}
+// endregion GetVariableHistoryItem
+
 // region SearchVariables
 /// Search variables (`POST /variables/search`).
 void search_variables(CamundaClient client, VariableSearchQuery body_, string truncateValues = null)

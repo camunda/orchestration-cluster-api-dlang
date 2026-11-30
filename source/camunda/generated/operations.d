@@ -2182,6 +2182,15 @@ mixin template GeneratedOperations()
         return VariableHistoryItemSearchQueryResult.fromJson(payload);
     }
 
+    /// Get variable history item (`GET /variables/history/{variableHistoryItemKey}`).
+    VariableHistoryItemResult getVariableHistoryItem(VariableHistoryItemKey variableHistoryItemKey)
+    {
+    const variableHistoryItemKeyPath = variableHistoryItemKey.value;
+        const path_ = "/variables/history/" ~ encodeComponent(variableHistoryItemKeyPath);
+        auto payload = this.requestJson("GET", path_, JSONValue.init, null);
+        return VariableHistoryItemResult.fromJson(payload);
+    }
+
     /// Search variables (`POST /variables/search`).
     VariableSearchQueryResult searchVariables(VariableSearchQuery body_ = VariableSearchQuery.init, string truncateValues = null)
     {
