@@ -410,7 +410,11 @@ final class Transport
             catch (SendDeadlineException e)
             {
                 // Not sent: the outcome stays what the earlier attempt left.
-                jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt - 1));
+                import camunda.retry : sendHookMissingReason;
+                const hookReason = sendHookMissingReason(e);
+                jobCommandLog(_config.logLevel, LogLevel.warn, hookReason is null
+                    ? unknownOutcomeMessage(key, kind, attempt - 1)
+                    : unknownOutcomeMessage(key, kind, attempt - 1, hookReason));
                 noteJobCommandFailure(last, key, true);
                 throw last;
             }
@@ -2106,15 +2110,18 @@ unittest
     ch.take(late);
     assert(late.tag == 5 && late.notSent, late.error);
     assert(collectException!SendDeadlineException(t.checked(late)) !is null);
-    // Within its time it is sent.
+    // Within its time it is sent (where the backend can bound the send
+    // time; libcurl before 7.80 never sends a bounded request).
     t.submitJson("POST", "/jobs/1/failure", "{}", ChanSink.of(ch), 6, false, 0, clock.nowMs + 300);
     HttpResult ok;
     ch.take(ok);
-    assert(ok.tag == 6 && !ok.notSent && ok.error == "", ok.error);
+    import camunda.http : sendDeadlineEnforceable, sendHookMissingError;
+    if (sendDeadlineEnforceable) assert(ok.tag == 6 && !ok.notSent && ok.error == "", ok.error);
+    else assert(ok.tag == 6 && ok.notSent && ok.error == sendHookMissingError, ok.error);
     quit.put(1);
     server.join();
     joined = true;
     int sent;
     count.take(sent);
-    assert(sent == 1, "the late request reached the server");
+    assert(sent == (sendDeadlineEnforceable ? 1 : 0), "the late request reached the server");
 }

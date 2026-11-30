@@ -181,6 +181,39 @@ private string[] missingInlinePemSupport(string sslVersion, uint versionNum,
     return missing;
 }
 
+/// The running libcurl's TLS backend and version number. Must run after
+/// `curlGlobalInitOnce`.
+version (Windows) {} else
+private auto curlVersionProbe()
+{
+    import etc.c.curl : CURLVERSION_NOW, curl_version_info;
+    import std.string : fromStringz;
+    static struct Probe { string ssl; uint num; }
+    // `@trusted`: `curl_version_info` returns a pointer to libcurl's own
+    // static, never-freed info struct; `ssl_version` is a static
+    // NUL-terminated string and `version_num` a plain integer. All read-only.
+    return () @trusted {
+        auto i = curl_version_info(CURLVERSION_NOW);
+        return i is null ? Probe("", 0)
+            : Probe(i.ssl_version is null ? "" : fromStringz(i.ssl_version).idup, i.version_num);
+    }();
+}
+
+/// Whether this HTTP backend can enforce a request's latest send time right
+/// before it goes out. libcurl before 7.80 has no pre-send hook: there a
+/// request with a latest send time (a bounded job-command retry) is never
+/// sent and ends as `notSent` with `sendHookMissingError`.
+bool sendDeadlineEnforceable()
+{
+    version (Windows) return true;
+    else
+    {
+        import camunda.curlio : curlGlobalInitOnce, prereqForcedOff;
+        curlGlobalInitOnce();
+        return !prereqForcedOff && curlVersionProbe().num >= 0x07_50_00;
+    }
+}
+
 /// Thin probe: read the running libcurl's backend + version and decide.
 /// Must run after libcurl is initialized (`curlGlobalInitOnce`, which `toWire`
 /// calls first); `curl_version_info` is not documented as
@@ -191,15 +224,7 @@ private string[] curlTlsBackendMissingBlobs(const ref HttpRequest req, out strin
     import etc.c.curl : CURLVERSION_NOW, curl_version_info;
     import std.string : fromStringz;
 
-    // `@trusted`: `curl_version_info` returns a pointer to libcurl's own
-    // static, never-freed info struct; `ssl_version` is a static
-    // NUL-terminated string and `version_num` a plain integer. All read-only.
-    const probe = () @trusted {
-        auto i = curl_version_info(CURLVERSION_NOW);
-        static struct Probe { string ssl; uint num; }
-        return i is null ? Probe("", 0)
-            : Probe(i.ssl_version is null ? "" : fromStringz(i.ssl_version).idup, i.version_num);
-    }();
+    const probe = curlVersionProbe();
     sslVersion = probe.ssl;
     return missingInlinePemSupport(probe.ssl, probe.num,
         req.caPem.length != 0, req.certPem.length != 0, req.keyPem.length != 0);
@@ -480,6 +505,21 @@ HttpResult sendDeadlineResult(ref const Submission s)
     r.tag = s.tag;
     r.notSent = true;
     r.error = "not sent: the latest send time passed before a connection was free";
+    return r;
+}
+
+/// The error of a bounded request that this libcurl cannot send safely.
+enum sendHookMissingError = "not sent: this libcurl has no pre-send hook (7.80 or later is needed),"
+    ~ " so a request with a latest send time is never sent; upgrade libcurl to retry job commands";
+
+/// The result for a bounded submission not sent because libcurl lacks the
+/// pre-send hook (see `sendDeadlineEnforceable`).
+HttpResult sendHookMissingResult(ref const Submission s)
+{
+    HttpResult r;
+    r.tag = s.tag;
+    r.notSent = true;
+    r.error = sendHookMissingError;
     return r;
 }
 

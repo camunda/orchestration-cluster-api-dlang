@@ -176,6 +176,27 @@ unittest
     assert(m.canFind("(the client is closing)") && !m.canFind("unfenced"), m);
 }
 
+/// The reason an unknown-outcome warning gives when `e` is a retry that was
+/// not sent because this libcurl cannot enforce a latest send time (before
+/// 7.80), else null. The fix is a libcurl upgrade, not a larger lease window.
+string sendHookMissingReason(Exception e)
+{
+    import camunda.http : sendHookMissingError;
+    if (auto s = cast(SendDeadlineException) e)
+        if (s.msg == sendHookMissingError)
+            return "libcurl older than 7.80 cannot bound a retry's send time; upgrade libcurl";
+    return null;
+}
+
+unittest
+{
+    import camunda.http : sendHookMissingError;
+    import std.algorithm.searching : canFind;
+    assert(sendHookMissingReason(new SendDeadlineException(sendHookMissingError)).canFind("upgrade libcurl"));
+    assert(sendHookMissingReason(new SendDeadlineException("not sent: the latest send time passed")) is null);
+    assert(sendHookMissingReason(null) is null);
+}
+
 /// The reason an unknown-outcome warning gives when `e` stopped a retry
 /// because the client is closing (a `RequestAbandonedException`, or the
 /// engine-closed `CamundaException` of a refused or queued request; #91),

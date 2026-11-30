@@ -87,6 +87,13 @@ private final class Transfer
 version (unittest) private shared long prereqDelayMs; // test hook: slow connection setup
 version (unittest) private shared bool forceNoPrereq; // test hook: behave like libcurl < 7.80
 
+/// Whether a test forced the libcurl < 7.80 behaviour (always false outside tests).
+package bool prereqForcedOff()
+{
+    version (unittest) { import core.atomic : atomicLoad; return atomicLoad(forceNoPrereq); }
+    else return false;
+}
+
 /// libcurl's prereq callback: runs once the connection is set up (new or
 /// reused), right before the request is sent. Aborts a request whose latest
 /// send time passed during connection setup (DNS, TCP, TLS).
@@ -367,7 +374,7 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
         if (!hooked)
         {
             if (!skipHook) curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
-            failed = sendDeadlineResult(t.sub);
+            failed = sendHookMissingResult(t.sub);
             spare ~= e;
             t.easy = null;
             return false;
@@ -594,7 +601,8 @@ unittest
     import std.exception : collectException;
     import std.socket : InternetAddress, TcpSocket;
     import camunda.errors : SendDeadlineException;
-    import camunda.http : ChanSink, HttpEngine, HttpRequest, HttpResult;
+    import camunda.http : ChanSink, HttpEngine, HttpRequest, HttpResult, sendDeadlineEnforceable,
+        sendHookMissingError;
     import camunda.safeio : Chan;
 
     auto listener = new TcpSocket; // accepts TCP, never answers the TLS handshake
@@ -619,6 +627,10 @@ unittest
         HttpResult r;
         results.take(r);
         assert(r.tag == i && r.notSent, r.error);
+        // The reason names the missing hook, not a passed send time.
+        // (Already past when the I/O thread starts it: that reason wins.)
+        assert(offset < 0 || r.error == sendHookMissingError, r.error);
         assert(collectException!SendDeadlineException(r.get) !is null);
     }
+    assert(!sendDeadlineEnforceable());
 }

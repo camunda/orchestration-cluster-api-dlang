@@ -28,7 +28,7 @@ import camunda.clock : Clock;
 import camunda.config : JobCommandRetryConfig, LogLevel, UnfencedJobCommandRetry, WorkerDefaults;
 import camunda.errors;
 import camunda.generated;
-import camunda.http : HttpResult, HttpSink;
+import camunda.http : HttpResult, HttpSink, sendDeadlineEnforceable;
 import camunda.transport : JobCommandStats;
 import camunda.jsonx;
 import camunda.retry : JobCommandKind, closingReason, unknownOutcomeMessage;
@@ -1593,9 +1593,11 @@ private string commandFailureMessage(string path, Exception e)
 /// queued or abandoned retry) names the shutdown, not "unfenced" (#91).
 private string sinkUnknownOutcomeWarning(string key, JobCommandKind kind, uint attempts, Exception e)
 {
-    const closing = closingReason(e);
-    return closing is null ? unknownOutcomeMessage(key, kind, attempts)
-        : unknownOutcomeMessage(key, kind, attempts, closing);
+    import camunda.retry : sendHookMissingReason;
+    auto reason = closingReason(e);
+    if (reason is null) reason = sendHookMissingReason(e);
+    return reason is null ? unknownOutcomeMessage(key, kind, attempts)
+        : unknownOutcomeMessage(key, kind, attempts, reason);
 }
 
 unittest
@@ -2660,7 +2662,7 @@ unittest
     import std.format : formattedRead;
     auto rest = summary;
     rest.formattedRead!"%d"(commands);
-    assert(commands > 1 && commands < 30, summary);
+    assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands < 30, summary);
     assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
 }
 
@@ -2690,7 +2692,7 @@ unittest
     int commands;
     auto rest = summary;
     rest.formattedRead!"%d"(commands);
-    assert(commands > 1 && commands <= 45, summary);
+    assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands <= 45, summary);
     assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
 }
 
@@ -2748,7 +2750,7 @@ unittest
     auto rest = summary;
     rest.formattedRead!"%d"(commands);
     const sleeps = clock.sleeps;
-    assert(commands > 1 && commands == sleeps.length + 1, format("%s %s", summary, sleeps));
+    assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands == sleeps.length + 1, format("%s %s", summary, sleeps));
     long at = 10_000;
     foreach (d; sleeps) at += d;
     assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
@@ -2831,7 +2833,7 @@ unittest
     import std.format : formattedRead;
     auto rest = summary;
     rest.formattedRead!"%d"(commands);
-    assert(commands > 1 && commands < 30, summary);
+    assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands < 30, summary);
     assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
     assert(logLinesWith("failJob outcome unknown after") == 1, format("%s", jobCommandLogLines));
     assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
@@ -3989,7 +3991,7 @@ unittest
         }
         else
         {
-            assert(commands > 1, summary);
+            assert(sendDeadlineEnforceable ? commands > 1 : commands == 1, summary);
             assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
             assert(clock.nowMs < bound, format("%s", clock.nowMs));
             assert(tokens == 0, summary);
