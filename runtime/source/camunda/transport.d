@@ -271,9 +271,11 @@ final class Transport
             const(ubyte)[] payload = rawBody;
             bool fenced;
             const jobCommand = isJobCommand(method, path);
+            // One lease snapshot for the token and the retry bound, so a
+            // reactivation in between cannot mix two activations.
+            auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
             if (jobCommand)
-                payload = rawWithJobLeaseToken(contentType, rawBody,
-                    jobLease(jobCommandKey(path)).token, fenced);
+                payload = rawWithJobLeaseToken(contentType, rawBody, lease.token, fenced);
             HttpResponse once()
             {
                 HttpRequest req = baseRequest(method, path, query, server);
@@ -282,7 +284,7 @@ final class Transport
                 req.freshConnection = needsFreshConnection(method, path, fenced);
                 return send(req);
             }
-            if (jobCommand) res = jobCommandWithRetry(path, fenced, &once);
+            if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
             else res = withRetry!HttpResponse(_config.retry, _clock, &once, &isRetryable);
         }
         catch (Exception e)
@@ -334,7 +336,11 @@ final class Transport
         {
             const jobCommand = isJobCommand(method, path);
             JSONValue payload = body_;
-            if (jobCommand) payload = withJobLeaseToken(payload, jobLease(jobCommandKey(path)).token);
+            // One lease snapshot for the token and the retry bound, so a
+            // reactivation in between cannot mix two activations.
+            auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
+            if (jobCommand) payload = withJobLeaseToken(payload, lease.token);
+            const fenced = jobCommand && hasLeaseToken(payload);
             HttpResponse once()
             {
                 HttpRequest req = baseRequest(method, path, query, server);
@@ -344,10 +350,10 @@ final class Transport
                     req.contentType = "application/json";
                 }
                 req.longPoll = req.longPoll || isLongWait(method, path, req.body_);
-                req.freshConnection = needsFreshConnection(method, path, hasLeaseToken(payload));
+                req.freshConnection = needsFreshConnection(method, path, fenced);
                 return send(req);
             }
-            if (jobCommand) res = jobCommandWithRetry(path, hasLeaseToken(payload), &once);
+            if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
             else res = withRetry!HttpResponse(_config.retry, _clock, &once, &isRetryable);
         }
         catch (Exception e)
@@ -364,12 +370,12 @@ final class Transport
     /// (and 409 when fenced) on a retry as done, and warn once when the
     /// retries run out. A failure is recorded for `isJobCommandFailureFor`
     /// before it is rethrown.
-    private HttpResponse jobCommandWithRetry(string path, bool fenced,
+    /// `lease` is the snapshot the caller took the token from.
+    private HttpResponse jobCommandWithRetry(string path, JobLease lease, bool fenced,
         scope HttpResponse delegate() @safe once)
     {
         const key = jobCommandKey(path);
         const kind = jobCommandKind(path);
-        auto lease = jobLease(key);
         const deadline = lease.deadlineMs;
         const commandRetry = lease.hasCommandRetry ? lease.commandRetry : _config.jobCommandRetry;
         const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
@@ -562,7 +568,10 @@ final class Transport
         }
         req.longPoll = req.longPoll || p.longPoll || isLongWait(p.method, p.path, req.body_);
         if (p.timeoutMs > 0) req.timeoutMs = p.timeoutMs;
-        req.freshConnection = needsFreshConnection(p.method, p.path, jsonHasLeaseToken(p.jsonBody));
+                // Parse the body for a token only for a fail/error command: a
+        // completion never needs a fresh connection.
+        req.freshConnection = needsFreshConnection(p.method, p.path, false)
+            && !jsonHasLeaseToken(p.jsonBody);
         _engine.submit(req, p.sink, p.tag);
     }
 

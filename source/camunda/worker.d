@@ -897,10 +897,21 @@ final class JobWorker
                 // retry was not applied, and the rest (handlers still
                 // running, jobs still queued) is unaccounted. No dispatcher
                 // is left to read a late response, so none is counted twice.
-                const drained = drainAccounting(slots.inFlight, inFlight.length, retrying.length);
+                // A queued retry whose earlier attempt had an unknown
+                // outcome may have landed: it counts as unknown, not as
+                // not applied.
+                size_t retryUnknown;
+                foreach (ref p; retrying) if (p.unknownSeen) retryUnknown++;
+                const drained = drainAccounting(slots.inFlight, inFlight.length + retryUnknown,
+                    retrying.length - retryUnknown);
                 const warn = warnEnabled(transport.config.logLevel);
                 foreach (p; inFlight) reportAbandonedCommand(p.command.path, true, warn);
-                foreach (p; retrying) reportAbandonedCommand(p.command.path, false, warn);
+                foreach (p; retrying) reportAbandonedCommand(p.command.path, p.unknownSeen, warn);
+                // Commands the dispatcher still owns are settled by nobody
+                // now: their jobs' leases are dropped (no handler holds
+                // them). Mark them before the maps are cleared.
+                foreach (ref p; inFlight) unheld[p.command.leaseId] = true;
+                foreach (ref p; retrying) unheld[p.command.leaseId] = true;
                 inFlight = null;
                 retrying = null;
                 if (drained.unknown > 0) ctl.count!"outcomeUnknown"(drained.unknown);
@@ -914,10 +925,6 @@ final class JobWorker
                 // ticket from now on sees the flag and skips it.
                 ctl.abandon();
                 abandoned = true;
-                // Commands the dispatcher still owns are settled by nobody
-                // now: their jobs' leases are dropped (no handler holds them).
-                foreach (ref p; inFlight) unheld[p.command.leaseId] = true;
-                foreach (ref p; retrying) unheld[p.command.leaseId] = true;
                 break;
             }
             // Activate when enough capacity is free, unless queued jobs wait
@@ -1896,6 +1903,18 @@ unittest
     auto summary = scriptedCommandRun([503], 1, Act.complete, plainJob, s, null, null, 200, 60_000);
     assert(summary == "1 0 0", summary);
     assert(s.actionFailures == 1 && s.outcomeUnknown == 0 && s.unaccounted == 0
+        && s.completed == 0 && s.failed == 0, format("%s", s));
+}
+
+// Same, after an unknown outcome (504): the queued retry may have landed,
+// so the shutdown records it as outcome unknown, not as not applied.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 1, Act.complete, plainJob, s, null, null, 200, 60_000);
+    assert(summary == "1 0 0", summary);
+    assert(s.actionFailures == 0 && s.outcomeUnknown == 1 && s.unaccounted == 0
         && s.completed == 0 && s.failed == 0, format("%s", s));
 }
 
