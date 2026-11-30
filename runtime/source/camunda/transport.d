@@ -407,17 +407,15 @@ final class Transport
                 const delay = backoffDelayMs(_config.retry, attempt - 1);
                 const retry = shouldRetryJobCommand(e, kind, fenced, commandRetry,
                     _clock.nowMs + delay, deadline, unknownSeen);
+                const unknownBefore = unknownSeen; // an earlier attempt's outcome was unknown
                 if (isUnknownOutcome(e)) unknownSeen = true;
                 if (!retry || attempt >= maxAttempts)
                 {
                     // Warn once when the command may have landed: after
                     // exhausted retries, or when the rule stops retrying.
-                    if (retry)
-                        jobCommandLog(_config.logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, attempt));
-                    else if (unknownSeen)
-                        jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
-                    else if (isFirstAttemptNotFound(e, attempt))
-                        jobCommandLog(_config.logLevel, LogLevel.warn, jobNotFoundMessage(key, kind));
+                    const warning = jobCommandStopWarning(key, kind, attempt, e, retry,
+                        unknownBefore, unknownSeen);
+                    if (warning.length) jobCommandLog(_config.logLevel, LogLevel.warn, warning);
                     noteJobCommandFailure(e, key, unknownSeen);
                     throw e;
                 }
@@ -609,6 +607,7 @@ final class Transport
                 r.tag = p.tag;
                 r.error = e.msg;
                 r.authError = (cast(AuthException) e) !is null;
+                r.authClosing = r.authError && (cast(AuthException) e).closing;
                 r.abandoned = (cast(RequestAbandonedException) e) !is null;
                 r.configError = !r.authError && !r.abandoned && !isRetryable(e);
                 try p.sink.get.deliver(r);
@@ -852,6 +851,41 @@ unittest
     assert(jobCommandKind("/jobs/1/failure") == JobCommandKind.fail);
     assert(jobCommandKind("/jobs/1/error") == JobCommandKind.throwError);
     assert(jobCommandKind("/jobs/1/completion") == JobCommandKind.complete);
+}
+
+/// The one warning (or "") when a blocking job command stops: after
+/// exhausted retries, when the rule stops retrying an unknown outcome, when
+/// the client closes during a retry after an unknown outcome
+/// (`RequestAbandonedException`; #91), or for a first-attempt 404.
+/// `unknownBefore`: an earlier attempt's outcome was unknown;
+/// `unknownSeen`: including this attempt.
+string jobCommandStopWarning(string key, JobCommandKind kind, uint attempt, Exception e,
+    bool retry, bool unknownBefore, bool unknownSeen)
+{
+    const closing = closingReason(e);
+    if (retry) return retriesExhaustedMessage(key, kind, attempt);
+    if (closing !is null)
+        return unknownBefore ? unknownOutcomeMessage(key, kind, attempt, closing) : null;
+    if (unknownSeen) return unknownOutcomeMessage(key, kind, attempt);
+    if (isFirstAttemptNotFound(e, attempt)) return jobNotFoundMessage(key, kind);
+    return null;
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    import camunda.errors : RequestAbandonedException;
+    auto closed = new RequestAbandonedException("closed");
+    // #91: the client closes during the retry after a 504: warn.
+    auto w = jobCommandStopWarning("1", JobCommandKind.complete, 2, closed, false, true, true);
+    assert(w.canFind("outcome unknown") && w.canFind("the client is closing"), w);
+    // A retry refused while queued when the engine closes (#91).
+    import camunda.http : engineClosedError;
+    w = jobCommandStopWarning("1", JobCommandKind.complete, 2, new CamundaException(engineClosedError),
+        false, true, true);
+    assert(w.canFind("the client is closing") && !w.canFind("unfenced"), w);
+    // A first attempt abandoned by close: no command warning here.
+    assert(jobCommandStopWarning("1", JobCommandKind.complete, 1, closed, false, false, true) is null);
 }
 
 /// Whether `e` is a 404 on the first attempt: the job was gone before the

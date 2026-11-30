@@ -24,6 +24,11 @@ class ConfigException : CamundaException
 
 class AuthException : CamundaException
 {
+    /// The token request was cut short because the client is closing
+    /// (#91). A safe marker: callers can name the shutdown without
+    /// reading (or logging) the OAuth error text.
+    bool closing;
+
     this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)
     {
         super("authentication error: " ~ msg, file, line, next);
