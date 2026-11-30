@@ -1,3 +1,10 @@
+# [10.8.0](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.7.0...v10.8.0) (2026-11-30)
+
+
+### Features
+
+* replay the contract kernel and call it from the SDK ([#102](https://github.com/camunda/orchestration-cluster-api-dlang/issues/102)) ([#105](https://github.com/camunda/orchestration-cluster-api-dlang/issues/105)) ([b26f06f](https://github.com/camunda/orchestration-cluster-api-dlang/commit/b26f06f5646788488b9313d2f1fe83a40d77d52c))
+
 # [10.7.0](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.6.1...v10.7.0) (2026-11-30)
 
 
