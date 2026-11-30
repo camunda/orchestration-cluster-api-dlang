@@ -268,7 +268,12 @@ whatever its outcome (applied, rejected or unknown), the worker sends **no**
 automatic command for that job: no complete when the handler returns, and no
 `failJob` when it then throws. The skip is logged at debug level. Previously
 the worker also sent the handler's returned action. Calls made directly
-through `job.client` are not recorded.
+through `job.client` are not recorded. The worker counts the handler's
+command in `worker.stats` when the handler finishes (also when its thread dies
+with an `Error`); if the shutdown timeout runs out first, the job counts once,
+as `unaccounted`, and a command the handler tries to send after that throws a
+`CamundaException` without being sent. A command already in flight then is not
+stopped: the transport may still retry it within its retry policy.
 
 <!-- snippet-source: examples/readme.d | regions: JobWorker -->
 

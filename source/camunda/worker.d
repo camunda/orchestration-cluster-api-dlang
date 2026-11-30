@@ -360,28 +360,24 @@ struct Job
     {
         if (action.kind == JobAction.Kind.leave) return;
         const c = command(this, action);
-        if (_ledger !is null) _ledger.record(action.kind);
+        if (_ledger !is null)
+        {
+            // After a shutdown timeout the job is already counted as
+            // unaccounted and no dispatcher is left: send nothing more.
+            if (_control.get !is null && _control.get.abandonedRun(_ledger.gen))
+                throw new CamundaException("camunda worker: the run was abandoned at its shutdown timeout; "
+                    ~ "not sending " ~ c.path);
+            _ledger.record(action.kind);
+        }
         try _client.get.requestVoid("POST", c.path, parseJSON(c.body_), null);
         catch (Exception e)
         {
             import camunda.retry : isUnknownOutcome;
-            if (_ledger !is null && _control.get !is null)
-            {
-                if (isUnknownOutcome(e)) _control.get.count!"outcomeUnknown";
-                else _control.get.count!"actionFailures";
-            }
+            if (_ledger !is null)
+                _ledger.settle(isUnknownOutcome(e) ? HandlerOutcome.unknown : HandlerOutcome.failed);
             throw e;
         }
-        if (_ledger !is null && _control.get !is null)
-        {
-            final switch (action.kind)
-            {
-            case JobAction.Kind.complete: _control.get.count!"completed"; break;
-            case JobAction.Kind.fail: _control.get.count!"failed"; break;
-            case JobAction.Kind.error: _control.get.count!"errored"; break;
-            case JobAction.Kind.leave: break;
-            }
-        }
+        if (_ledger !is null) _ledger.settle(HandlerOutcome.applied);
     }
 
     /// Whether the handler already sent a terminal command (complete, fail
@@ -397,12 +393,33 @@ private final class CommandLedger
 {
     JobAction.Kind kind;   /// the first terminal command sent
     bool terminal;         /// a terminal command was sent (outcome may be unknown)
+    HandlerOutcome outcome; /// how the first terminal command ended
+    long gen;              /// the run that activated the job
+
+    this(long gen) { this.gen = gen; }
 
     void record(JobAction.Kind k)
     {
         if (!terminal) kind = k;
         terminal = true;
     }
+
+    /// The outcome of a command; only the first terminal one counts.
+    void settle(HandlerOutcome o)
+    {
+        if (outcome == HandlerOutcome.pending) outcome = o;
+    }
+}
+
+/// How a handler-issued terminal command ended. The dispatcher counts it
+/// when the handler is done (`handled` or `aborted`), so a run abandoned at
+/// its shutdown timeout counts the job once, as unaccounted.
+private enum HandlerOutcome
+{
+    pending,  /// still being sent (or the thread died while sending it)
+    applied,  /// the engine accepted it
+    unknown,  /// no answer: it may have been applied
+    failed,   /// rejected: not applied
 }
 
 /// The action a handler asks the worker to take after processing a job.
@@ -708,6 +725,25 @@ final class JobWorker
             if (!jobs.length && config.pollIntervalMs > 0)
                 nextActivationMs = clock.nowMs + config.pollIntervalMs;
         }
+        void countHandlerOutcome(in Command cmd)
+        {
+            final switch (cmd.outcome)
+            {
+            case HandlerOutcome.applied:
+                final switch (cmd.kind)
+                {
+                case JobAction.Kind.complete: ctl.count!"completed"; break;
+                case JobAction.Kind.fail: ctl.count!"failed"; break;
+                case JobAction.Kind.error: ctl.count!"errored"; break;
+                case JobAction.Kind.leave: break;
+                }
+                break;
+            // Sent, and the thread died before it ended: may be applied.
+            case HandlerOutcome.pending:
+            case HandlerOutcome.unknown: ctl.count!"outcomeUnknown"; break;
+            case HandlerOutcome.failed: ctl.count!"actionFailures"; break;
+            }
+        }
         void handle(ref Event ev)
         {
             final switch (ev.kind)
@@ -719,17 +755,25 @@ final class JobWorker
             case Event.Kind.aborted:
                 // The thread died holding a job: free its slot and count
                 // the job as left (the engine hands it out again after its
-                // timeout). The pool replaces the thread when needed.
+                // timeout), unless the handler had already sent a terminal
+                // command for it: then that command's outcome is counted.
+                // The pool replaces the thread when needed.
                 busy--;
                 live--;
                 ctl.count!"handlerAborts";
-                settled(JobAction.Kind.leave);
+                if (ev.command.byHandler)
+                {
+                    countHandlerOutcome(ev.command);
+                    slots.releaseSlots(1);
+                }
+                else settled(JobAction.Kind.leave);
                 ctl.poolShrank(live + retiring, 0);
                 return;
             case Event.Kind.handled:
                 busy--;
                 if (ev.command.byHandler)
                 {
+                    countHandlerOutcome(ev.command);
                     slots.releaseSlots(1);
                     return;
                 }
@@ -989,8 +1033,10 @@ private struct Command
     string path;
     string body_;
     /// The handler already settled the job itself: send nothing, count
-    /// nothing more (`Job.settle` counted it), just free the slot.
+    /// nothing more, count `outcome`, and free the slot.
     bool byHandler;
+    /// For `byHandler`: how the handler's command ended.
+    HandlerOutcome outcome;
 }
 
 /// What the dispatcher reacts to.
@@ -1050,18 +1096,20 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
         // If anything escapes (an `Error`: the thread dies), tell the
         // dispatcher, so the job's slot is freed and accounted for.
         bool reported;
+        Job job;
         scope (exit) if (!reported)
         {
             Event aborted;
             aborted.kind = Event.Kind.aborted;
+            if (job._ledger !is null && job._ledger.terminal)
+                aborted.command = Command(job._ledger.kind, null, null, true, job._ledger.outcome);
             events.put(aborted);
         }
-        Job job;
         job.raw = ActivatedJobResult.fromJson(t.job.take);
         job._clock = c.clock;
         job._client = client;
         job._control = control;
-        job._ledger = new CommandLedger;
+        job._ledger = new CommandLedger(gen);
         JobAction action;
         bool threw;
         try action = handler(job, context);
@@ -1078,7 +1126,7 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             // The handler settled the job itself: no automatic command.
             if (debugEnabled(c.transport.config.logLevel))
                 reportSkippedCommand(job.key, job._ledger.kind, threw);
-            done.command = Command(job._ledger.kind, null, null, true);
+            done.command = Command(job._ledger.kind, null, null, true, job._ledger.outcome);
         }
         else try done.command = command(job, action);
         catch (Exception e)
@@ -1793,6 +1841,65 @@ unittest
     summary = scriptedCompletionRun([], 1, s, 0, -1, &failThenThrow);
     assert(summary == "0 1 0", summary);
     assert(s.failed == 1 && s.handlerExceptions == 1, format("%s", s));
+}
+
+version (unittest)
+{
+    private JobAction completeThenDie(Job job, int unused)
+    {
+        job.complete();
+        throw new Error("handler thread dies after completing");
+    }
+
+    private JobAction completeThenHang(Job job, int unused)
+    {
+        import camunda.safeio : sleepMs;
+        job.complete();
+        sleepMs(500);
+        return JobAction.complete();
+    }
+}
+
+// A handler thread that dies (an `Error`) after its own complete counts the
+// job as completed, not also as left; the abort is still recorded.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCompletionRun([], 1, s, 0, -1, &completeThenDie);
+    assert(summary == "1 0 0", summary);
+    assert(s.completed == 1 && s.handlerAborts == 1 && s.left == 0, format("%s", s));
+}
+
+// A handler that completes the job and then outlasts the shutdown timeout:
+// the job is reported once, as unaccounted, not also as completed.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCompletionRun([], 1, s, 100, -1, &completeThenHang);
+    assert(summary == "1 0 0", summary);
+    assert(s.unaccounted == 1 && s.completed == 0, format("%s", s));
+    import camunda.safeio : sleepMs;
+    sleepMs(400); // the late handler counts nothing after the run ended
+    assert(s.unaccounted == 1 && s.completed == 0, format("%s", s));
+}
+
+// After the run was abandoned at its shutdown timeout, a handler's own
+// command is not sent (no dispatcher is left, the job is unaccounted).
+unittest
+{
+    import std.exception : assertThrown;
+    auto ctl = new WorkerControl;
+    ctl.restart();
+    const gen = ctl.generation;
+    ctl.abandon();
+    Job job;
+    job.raw = ActivatedJobResult.fromJson(parseJSON(`{"jobKey":"1","retries":3}`));
+    job._control = ThreadSafe!WorkerControl.assumeThreadSafe(ctl);
+    job._ledger = new CommandLedger(gen);
+    assertThrown!CamundaException(job.complete());
+    assert(!job.terminalCommandSent);
 }
 
 // A handler's own command with an unknown outcome (504) also suppresses the
