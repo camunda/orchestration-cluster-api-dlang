@@ -368,7 +368,7 @@ limit. Their outcome:
   re-activated") and counts `worker.stats.outcomeUnknown`. A 404 on a first
   attempt is logged as "job not found" and counted in
   `worker.stats.actionFailures`.
-- **A definite failure** (a 4xx other than 404, 409 and 429, such as 400 or
+- **A definite failure** (a 4xx other than 404, 408, 409 and 429, such as 400 or
   403): the engine rejected the command, so it is not retried and no
   `failJob` follows. One warning is logged with the job key, the command
   and the status ("job <key>: <command> rejected with HTTP <status> (not
