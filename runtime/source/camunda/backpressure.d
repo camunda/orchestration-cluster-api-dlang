@@ -139,7 +139,6 @@ final class BackpressureManager
     /// (once) and sets `delay` to how long to sleep before the next attempt.
     private bool tryAcquire(ref bool waiting, ref long delay, ref PermitToken token)
     {
-        gate.onHttpHealthy(gateNow());
         auto got = gate.acquirePermit();
         if (got.acquired)
         {
@@ -356,4 +355,25 @@ unittest
     assert(bp.state.permitsCurrent == 1);
     bp.release(b);
     assert(bp.state.permitsCurrent == 0);
+}
+
+unittest // waiting on a full gate is not a healthy event: it never loosens the cap
+{
+    import camunda.clock : TestClock;
+    import camunda.errors : CamundaException;
+    auto clock = new TestClock;
+    auto bp = new BackpressureManager(BackpressureProfile.balanced, clock);
+    bp.recordBackpressure();
+    const cap = bp.state.permitsMax;
+    foreach (_; 0 .. cap) bp.acquire();
+    int polls;
+    bool threw;
+    try bp.acquire(() => ++polls > 1_000_000 || clock.nowMs() >= 120_000);
+    catch (CamundaException) threw = true;
+    assert(threw, "a full gate with no releases must not admit another request");
+    assert(clock.nowMs() >= 60_000, "the wait must span the recovery and decay windows");
+    assert(bp.state.permitsMax == cap);
+    assert(!bp.state.unlimited);
+    assert(bp.state.severity == BackpressureSeverity.soft);
+    assert(bp.state.permitsCurrent == cap);
 }
