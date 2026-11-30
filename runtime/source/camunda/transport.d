@@ -401,6 +401,7 @@ final class Transport
                 {
                     logDoneOnRetry(_config.logLevel, key, kind, e);
                     if (lease.stats !is null) lease.stats.countDoneOnRetry();
+                    lastDoneOnRetryJobKey = key;
                     return HttpResponse(204);
                 }
                 const delay = backoffDelayMs(_config.retry, attempt - 1);
@@ -936,11 +937,25 @@ bool isUnknownJobCommandFailureFor(const Exception e, string jobKey)
     return f !is null && f.unknown;
 }
 
+// The job key of this thread's last job command that ended done on retry
+// (a 404, or fenced 409, after an earlier attempt): superseded, not applied.
+private string lastDoneOnRetryJobKey;
+
+/// Whether this thread's last job command for `jobKey` ended done on
+/// retry (it was superseded, not applied by this call). Clears the record.
+bool takeJobCommandDoneOnRetry(string jobKey)
+{
+    const hit = lastDoneOnRetryJobKey !is null && lastDoneOnRetryJobKey == jobKey;
+    lastDoneOnRetryJobKey = null;
+    return hit;
+}
+
 /// Forget this thread's recorded job command failures (a job worker calls
 /// it before each job, so the record never outlives a handler).
 void clearJobCommandFailures()
 {
     recentJobCommandFailures = null;
+    lastDoneOnRetryJobKey = null;
 }
 
 /// A job command (`POST /jobs/{key}/completion|failure|error`). Job

@@ -414,15 +414,22 @@ struct Job
                     ~ "not sending " ~ c.path);
             _ledger.record(action.kind);
         }
+        import camunda.transport : takeJobCommandDoneOnRetry, isUnknownJobCommandFailureFor;
+        takeJobCommandDoneOnRetry(c.jobKey);
         try _client.get.requestVoid("POST", c.path, parseJSON(c.body_), null);
         catch (Exception e)
         {
             import camunda.retry : isUnknownOutcome;
+            // An earlier attempt's unknown outcome counts, even when the
+            // last response was a definite failure.
             if (_ledger !is null)
-                _ledger.settle(isUnknownOutcome(e) ? HandlerOutcome.unknown : HandlerOutcome.failed);
+                _ledger.settle(isUnknownOutcome(e) || isUnknownJobCommandFailureFor(e, c.jobKey)
+                    ? HandlerOutcome.unknown : HandlerOutcome.failed);
             throw e;
         }
-        if (_ledger !is null) _ledger.settle(HandlerOutcome.applied);
+        // Done on retry: superseded, not applied (counted as doneOnRetry).
+        if (_ledger !is null)
+            _ledger.settle(takeJobCommandDoneOnRetry(c.jobKey) ? HandlerOutcome.doneOnRetry : HandlerOutcome.applied);
     }
 
     /// Whether the handler already sent a terminal command (complete, fail
@@ -473,6 +480,7 @@ private enum HandlerOutcome
     applied,  /// the engine accepted it
     unknown,  /// no answer: it may have been applied
     failed,   /// rejected: not applied
+    doneOnRetry, /// superseded on a retry (404 / fenced 409): counted as doneOnRetry
 }
 
 /// The action a handler asks the worker to take after processing a job.
@@ -864,6 +872,7 @@ final class JobWorker
             case HandlerOutcome.pending:
             case HandlerOutcome.unknown: ctl.count!"outcomeUnknown"; break;
             case HandlerOutcome.failed: ctl.count!"actionFailures"; break;
+            case HandlerOutcome.doneOnRetry: break; // counted by the client
             }
         }
         void handle(ref Event ev)
@@ -1986,7 +1995,7 @@ version (unittest)
     }
 
     /// What `commandHandler` does with its job.
-    private enum Act { complete, fail, error, raise, clientComplete, clientFail }
+    private enum Act { complete, fail, error, raise, clientComplete, clientFail, jobFail }
 
     private JobAction commandHandler(Job job, Act act)
     {
@@ -2005,6 +2014,12 @@ version (unittest)
         case Act.clientFail:
             job.client.failJob(JobKey.assumeExists(job.key));
             return JobAction.leave();
+        case Act.jobFail:
+            // The handler settles the job through `Job` and swallows a
+            // failure: its ledger alone decides what is counted.
+            try job.fail("nope");
+            catch (Exception) {}
+            return JobAction.leave();
         }
     }
 
@@ -2022,7 +2037,7 @@ version (unittest)
         long fixedRetryMs = -1)
     {
         import std.conv : to;
-        static immutable commands = ["completion", "failure", "error", "failure", "completion", "failure"];
+        static immutable commands = ["completion", "failure", "error", "failure", "completion", "failure", "failure"];
         auto port = Chan!int.make;
         auto done = Chan!string.make;
         auto relay = Chan!string.make;
@@ -2625,6 +2640,25 @@ unittest
     summary = scriptedCommandRun([400], 1, Act.clientComplete, leasedJob, s);
     assert(summary == "1 0 1", summary);
     assert(s.failed == 0 && s.handlerExceptions == 0 && s.actionFailures == 1, format("%s", s));
+}
+
+// #84: a command sent through `Job` that ends done on a retry was
+// superseded, not applied: it counts in doneOnRetry only, not in failed.
+// One that saw an unknown outcome and then a definite failure counts as
+// outcomeUnknown, not actionFailures.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504, 409], 2, Act.jobFail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.doneOnRetry == 1 && s.failed == 0 && s.actionFailures == 0, format("%s", s));
+    summary = scriptedCommandRun([504, 404], 2, Act.jobFail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.doneOnRetry == 1 && s.failed == 0 && s.actionFailures == 0, format("%s", s));
+    summary = scriptedCommandRun([504, 400], 2, Act.jobFail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
 }
 
 // #84: a handler-issued command treated as done on a retry (404; 409 when
