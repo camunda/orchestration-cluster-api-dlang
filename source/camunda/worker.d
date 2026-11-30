@@ -72,8 +72,11 @@ struct JobWorkerConfig
     /// fully busy for this long. 0 means 30 s.
     long threadIdleTimeoutMs;
     /// How long `run` waits, once stopping, for the jobs it holds to be
-    /// settled. Jobs still held then are counted in `WorkerStats.unaccounted`
-    /// and `run` returns without waiting for their handler threads. An
+    /// settled. Each job still held then is reported once: a command sent
+    /// without an answer yet in `WorkerStats.outcomeUnknown`, a command
+    /// waiting for a retry in `WorkerStats.actionFailures`, and a job still
+    /// with (or queued for) a handler in `WorkerStats.unaccounted`. `run`
+    /// returns without waiting for their handler threads. An
     /// activation request still in flight then is not waited for either and
     /// is counted in `WorkerStats.abandonedActivations`: jobs it activates
     /// stay locked on the engine until `jobTimeoutMs`. 0 means 30 s.
@@ -175,7 +178,7 @@ struct WorkerStats
     long outcomeUnknown;
     long activationFailures; /// activation requests that failed (then backed off)
     long handlerAborts;      /// a handler thread died (an `Error`) holding a job; the job is counted as left
-    long unaccounted;        /// jobs still held when the shutdown timeout ran out
+    long unaccounted;        /// jobs still with (or queued for) a handler when the shutdown timeout ran out
     /// Activation requests still in flight when the shutdown timeout ran
     /// out. Jobs such a request activates are never seen by the worker and
     /// stay locked on the engine until their job timeout.
@@ -391,6 +394,9 @@ final class JobWorker
     private enum long backoffMaxMs = 5_000;
     /// The tag of the activation request; commands get 1, 2, ...
     private enum long activationTag = 0;
+    /// Tests only: a fixed command retry delay instead of the jittered
+    /// backoff, so a retry's due time is deterministic.
+    version (unittest) private long fixedRetryDelayMs = -1;
 
     this(CamundaClient client, JobWorkerConfig config)
     {
@@ -778,7 +784,9 @@ final class JobWorker
                     {
                         // Like the blocking path, only a command given up
                         // on counts as backpressure.
-                        pending.dueMs = clock.nowMs + backoffDelayMs(retry, pending.attempts - 1);
+                        long delay = backoffDelayMs(retry, pending.attempts - 1);
+                        version (unittest) if (fixedRetryDelayMs >= 0) delay = fixedRetryDelayMs;
+                        pending.dueMs = clock.nowMs + delay;
                         retrying[ev.http.tag] = pending;
                     }
                     else
@@ -801,8 +809,12 @@ final class JobWorker
             Event ev;
             while (events.tryTake(ev)) handle(ev);
             const now = clock.nowMs;
+            // No retry is sent once the shutdown deadline is reached: the
+            // timeout below reports it as not applied, never as sent.
+            const pastDeadline = (ctl.stopping || fatal !is null) && stopDeadlineMs != long.max
+                && now >= stopDeadlineMs;
             foreach (tag; retrying.keys)
-                if (retrying[tag].dueMs <= now)
+                if (!pastDeadline && retrying[tag].dueMs <= now)
                 {
                     auto p = retrying[tag];
                     retrying.remove(tag);
@@ -832,7 +844,21 @@ final class JobWorker
             if (stopping && now >= stopDeadlineMs)
             {
                 // Bounded drain: report what is still held, do not hang.
-                if (held > 0) ctl.count!"unaccounted"(held);
+                // Each held job is reported exactly once: a command already
+                // sent has an unknown outcome, a command waiting for its
+                // retry was not applied, and the rest (handlers still
+                // running, jobs still queued) is unaccounted. No dispatcher
+                // is left to read a late response, so none is counted twice.
+                const drained = drainAccounting(held, inFlight.length, retrying.length);
+                const warn = warnEnabled(transport.config.logLevel);
+                foreach (p; inFlight) reportAbandonedCommand(p.command.path, true, warn);
+                foreach (p; retrying) reportAbandonedCommand(p.command.path, false, warn);
+                inFlight = null;
+                retrying = null;
+                if (drained.unknown > 0) ctl.count!"outcomeUnknown"(drained.unknown);
+                if (drained.notApplied > 0) ctl.count!"actionFailures"(drained.notApplied);
+                held -= cast(int) (drained.unknown + drained.notApplied);
+                if (drained.unaccounted > 0) ctl.count!"unaccounted"(drained.unaccounted);
                 // An activation long poll may outlast the timeout; the jobs
                 // it returns are not seen here, so record the request.
                 if (activating) ctl.count!"abandonedActivations";
@@ -1091,6 +1117,51 @@ private bool isJobNotFound(Exception e)
 {
     if (auto api = cast(ApiException) e) return api.status == 404;
     return false;
+}
+
+/// How the jobs still held at a shutdown timeout are reported: each in
+/// exactly one bucket. `held` counts every held slot, which includes the
+/// jobs whose command was sent (`sent`) or waits for a retry (`waiting`).
+private struct Drained
+{
+    long unknown;     /// sent, no answer: the outcome is unknown
+    long notApplied;  /// waiting for a retry: the last attempt was not applied
+    long unaccounted; /// still with a handler or queued for one
+}
+
+/// ditto
+private Drained drainAccounting(long held, size_t sent, size_t waiting) pure nothrow @nogc
+{
+    Drained d;
+    d.unknown = cast(long) sent;
+    d.notApplied = cast(long) waiting;
+    const commands = d.unknown + d.notApplied;
+    d.unaccounted = held > commands ? held - commands : 0;
+    return d;
+}
+
+unittest // every held job lands in exactly one bucket
+{
+    auto d = drainAccounting(5, 2, 1);
+    assert(d.unknown == 2 && d.notApplied == 1 && d.unaccounted == 2);
+    d = drainAccounting(0, 0, 0);
+    assert(d.unknown == 0 && d.notApplied == 0 && d.unaccounted == 0);
+    d = drainAccounting(3, 0, 0);
+    assert(d.unknown == 0 && d.notApplied == 0 && d.unaccounted == 3);
+    d = drainAccounting(1, 1, 0);
+    assert(d.unknown == 1 && d.unaccounted == 0);
+}
+
+/// Warn about a job command given up on at a shutdown timeout.
+private void reportAbandonedCommand(string path, bool sent, bool warn)
+{
+    import camunda.safeio : stdErr;
+    if (!warn) return;
+    const msg = sent
+        ? "camunda worker: WARN shutdown timeout with the command in flight; outcome unknown, the job may have completed, otherwise it will time out and be re-activated: POST " ~ path
+        : "camunda worker: WARN shutdown timeout before the command's retry; not applied, the job will time out and be re-activated: POST " ~ path;
+    try stdErr.writeln(msg);
+    catch (Exception) {}
 }
 
 /// Whether `level` lets warnings through (`off` and `error` suppress them).
@@ -1533,8 +1604,10 @@ version (unittest)
                     }
                     else if (head.canFind("/failure "))
                         failures++;
-                    c.send(format("HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-                        status, reply.length, reply));
+                    // Status 0: never answer (the outcome stays unknown).
+                    if (status != 0)
+                        c.send(format("HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+                            status, reply.length, reply));
                     if (!reported && head.canFind("/completion ") && (status == 200 || completions >= settle))
                     {
                         reported = true;
@@ -1555,7 +1628,8 @@ version (unittest)
     /// Run one job through a worker against `scriptedCompletionServer`.
     /// Returns the server's completion and failure request counts, read a
     /// moment after the worker settled, and the worker's stats.
-    private string scriptedCompletionRun(immutable(int)[] statuses, int settle, out WorkerStats stats)
+    private string scriptedCompletionRun(immutable(int)[] statuses, int settle, out WorkerStats stats,
+        long shutdownMs = 0, long fixedRetryMs = -1)
     {
         import std.conv : to;
         auto port = Chan!int.make;
@@ -1574,8 +1648,10 @@ version (unittest)
             "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "1",
             "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "5",
         ]);
-        auto worker = client.createJobWorker(JobWorkerConfig.create("t").maxJobs(1).threads(1));
+        auto worker = client.createJobWorker(JobWorkerConfig.create("t").maxJobs(1).threads(1)
+            .shutdownTimeout(shutdownMs));
         worker.config.pollIntervalMs = 10;
+        worker.fixedRetryDelayMs = fixedRetryMs;
         auto stopper = spawn(&stopWhenDone, done, relay, worker.control);
         worker.run(&completeHandler, 0);
         stopper.join();
@@ -1612,6 +1688,32 @@ unittest
     auto summary = scriptedCompletionRun([503, 429], 3, s);
     assert(summary == "3 0", summary);
     assert(s.completed == 1 && s.outcomeUnknown == 0 && s.actionFailures == 0, format("%s", s));
+}
+
+// Shutdown with a sent command that never gets an answer: when the shutdown
+// timeout runs out, the command is recorded once as an unknown outcome (not
+// as unaccounted too), and no failJob follows.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCompletionRun([0], 1, s, 200);
+    assert(summary == "1 0", summary);
+    assert(s.outcomeUnknown == 1 && s.unaccounted == 0 && s.actionFailures == 0
+        && s.completed == 0 && s.failed == 0, format("%s", s));
+}
+
+// Shutdown while a not-applied command waits for its retry: the retry is not
+// sent after the timeout, and the command is recorded once as not applied.
+// The retry delay is fixed far past the timeout, so it cannot fire first.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCompletionRun([503], 1, s, 200, 60_000);
+    assert(summary == "1 0", summary);
+    assert(s.actionFailures == 1 && s.outcomeUnknown == 0 && s.unaccounted == 0
+        && s.completed == 0 && s.failed == 0, format("%s", s));
 }
 
 // A 404 on a job command is an action failure, not retried, no failJob.
