@@ -1,3 +1,10 @@
+# [10.9.0](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.8.0...v10.9.0) (2026-11-30)
+
+
+### Features
+
+* **worker:** test engine-deadline retry cutoff, warn on definite job-command failures (backport [#96](https://github.com/camunda/orchestration-cluster-api-dlang/issues/96) to stable/10) ([#109](https://github.com/camunda/orchestration-cluster-api-dlang/issues/109)) ([3167480](https://github.com/camunda/orchestration-cluster-api-dlang/commit/3167480c1011c43fa451b7ef72d47bae123394fe))
+
 # [10.8.0](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.7.0...v10.8.0) (2026-11-30)
 
 
