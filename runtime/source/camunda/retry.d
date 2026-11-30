@@ -9,15 +9,17 @@ module camunda.retry;
 
 import camunda.clock : Clock;
 import camunda.config : JobCommandRetryConfig, LogLevel, RetryConfig, UnfencedJobCommandRetry;
+import camunda.contract : CallClass, RetryAction, RetryCommand, isRetryableStatus, maxDelayMsLimit,
+    contractMaxAttempts = maxAttempts, retryDelayMs, step;
 import camunda.errors;
 import camunda.safeio : unitRandom;
 
-/// Whether an error should trigger a retry.
+/// Whether an error should trigger a retry. The status set is the kernel's;
+/// a network error is status 0 (never a definite answer).
 bool isRetryable(Exception err)
 {
-    if (cast(NetworkException) err) return true;
-    if (auto api = cast(ApiException) err)
-        return api.status == 429 || api.status == 502 || api.status == 503 || api.status == 504;
+    if (cast(NetworkException) err) return isRetryableStatus(0);
+    if (auto api = cast(ApiException) err) return isRetryableStatus(api.status);
     return false;
 }
 
@@ -83,10 +85,12 @@ bool isUnknownOutcome(Exception err)
 enum JobCommandKind { complete, fail, throwError }
 
 /// The retry rule for a failed job command attempt
-/// (camunda/orchestration-cluster-api-dlang#84):
+/// (camunda/orchestration-cluster-api-dlang#84). The decision is `step`;
+/// this maps the exception onto the status and sent-bit the kernel takes,
+/// and turns the lease clock into `withinCutoff`.
 ///
 /// - not applied (429, 503, never sent): always retried;
-/// - unknown outcome (504, timeout, reset after sending): retried for
+/// - unknown outcome (504, timeout, reset after sending, 408): retried for
 ///   `completeJob` and for any command fenced by a job lease token. An
 ///   unfenced `failJob` / `throwError` is retried only with
 ///   `UnfencedJobCommandRetry.withinLease`, and only when the retry is
@@ -95,41 +99,93 @@ enum JobCommandKind { complete, fail, throwError }
 /// - anything else (4xx, a closed client): not retried.
 ///
 /// `retryAtMs` and `leaseDeadlineMs` are on the same (monotonic) clock.
+/// The attempt bound is the caller's: this asks `step` as attempt 1 of 2.
 bool shouldRetryJobCommand(Exception err, JobCommandKind kind, bool fenced,
     const ref JobCommandRetryConfig cfg, long retryAtMs, long leaseDeadlineMs, bool unknownSeen = false)
 {
-    if (cast(RequestAbandonedException) err) return false;
-    const notApplied = isJobCommandRetryable(err);
-    if (!notApplied && !isUnknownOutcome(err)) return false;
-    // A not-applied answer proves only that this attempt was not applied:
-    // after an unknown outcome the command stays under the lease bound.
-    return jobCommandRetryAllowedAt(kind, fenced, unknownSeen || !notApplied, cfg,
-        retryAtMs, leaseDeadlineMs);
+    long status;
+    bool requestSent;
+    commandFacts(err, status, requestSent);
+    auto d = step(CallClass.job, 1, status, requestSent, 2, 1, 1,
+        retryCommand(kind), fenced, unknownSeen, withinLeaseCutoff(cfg, retryAtMs, leaseDeadlineMs));
+    return d.action == RetryAction.retry;
 }
 
 /// Whether a retry of a job command that failed with a retryable error may
 /// be sent at `atMs`. `unknownSeen`: some attempt's outcome was unknown.
 /// Only an unfenced `failJob` / `throwError` after an unknown outcome is
 /// bounded (see `shouldRetryJobCommand`); callers re-check this when the
-/// retry is due, so a late dispatch is dropped.
+/// retry is due, so a late dispatch is dropped. The rule is `step`'s.
 bool jobCommandRetryAllowedAt(JobCommandKind kind, bool fenced, bool unknownSeen,
     const ref JobCommandRetryConfig cfg, long atMs, long leaseDeadlineMs)
 {
-    if (!unknownSeen || kind == JobCommandKind.complete || fenced) return true;
-    if (cfg.unfencedFailAndError != UnfencedJobCommandRetry.withinLease) return false;
-    if (leaseDeadlineMs == long.max) return false;
-    return atMs < leaseDeadlineMs - cfg.leaseMarginMs;
+    // A not-applied status when nothing is unknown, else an unknown one, so
+    // `step` applies the lease bound only where the kernel does.
+    const status = unknownSeen ? 504 : 429;
+    auto d = step(CallClass.job, 1, status, true, 2, 1, 1,
+        retryCommand(kind), fenced, false, withinLeaseCutoff(cfg, atMs, leaseDeadlineMs));
+    return d.action == RetryAction.retry;
 }
 
 /// Whether a failure of a job command's retry (attempt 2 or later) means
 /// the command is done: 404 (the first attempt landed, or the job is gone),
 /// or 409 on a fenced command (the job was re-activated: the token is
-/// stale). Neither is an error, and no `failJob` follows.
+/// stale). Neither is an error, and no `failJob` follows. `step` says done.
 bool isDoneOnRetry(Exception err, uint attempt, bool fenced)
 {
     if (attempt < 2) return false;
-    if (auto api = cast(ApiException) err) return api.status == 404 || (fenced && api.status == 409);
-    return false;
+    auto api = cast(ApiException) err;
+    if (api is null) return false;
+    auto d = step(CallClass.job, attempt, api.status, true, attempt + 1, 1, 1,
+        RetryCommand.fail, fenced);
+    return d.action == RetryAction.done;
+}
+
+private RetryCommand retryCommand(JobCommandKind kind) pure nothrow @nogc
+{
+    final switch (kind)
+    {
+    case JobCommandKind.complete: return RetryCommand.complete;
+    case JobCommandKind.fail: return RetryCommand.fail;
+    case JobCommandKind.throwError: return RetryCommand.throwError;
+    }
+}
+
+/// The lease-clock bit `step` takes as `withinCutoff`: the next send is
+/// still before `deadline - margin`. False when the policy is off or the
+/// deadline is unknown.
+private bool withinLeaseCutoff(const ref JobCommandRetryConfig cfg, long atMs, long deadline) pure nothrow @nogc
+{
+    if (cfg.unfencedFailAndError != UnfencedJobCommandRetry.withinLease) return false;
+    if (deadline == long.max) return false;
+    return atMs < deadline - cfg.leaseMarginMs;
+}
+
+/// Map an exception onto the status and sent-bit `step` classifies.
+/// 408 has no kernel status of its own; it is an unknown outcome, so it is
+/// presented as 504. A closed client is a definite rejection (400).
+private void commandFacts(Exception err, out long status, out bool requestSent)
+{
+    if (cast(RequestAbandonedException) err)
+    {
+        status = 400;
+        requestSent = true;
+        return;
+    }
+    if (auto net = cast(NetworkException) err)
+    {
+        status = 0;
+        requestSent = !isNotSentNetworkError(net.msg);
+        return;
+    }
+    if (auto api = cast(ApiException) err)
+    {
+        status = api.status == 408 ? 504 : api.status;
+        requestSent = true;
+        return;
+    }
+    status = 400;
+    requestSent = true;
 }
 
 /// The warning when a job command's retries are exhausted.
@@ -272,9 +328,24 @@ unittest
     assert(!logEnabled(LogLevel.off, LogLevel.error));
 }
 
-/// `delay = random(0, min(maxDelay, base * 2^attempt))`.
+/// `delay = random(0, min(maxDelay, base * 2^attempt))`. Inside the
+/// kernel's domain (base `1 .. maxDelay`, maxDelay at most
+/// `maxDelayMsLimit`, attempt below its bound) the cap is the kernel's
+/// `retryDelayMs`. Outside it (a zero base, delays above the kernel limit)
+/// the accepted `RetryConfig` keeps its own arithmetic, so no configured
+/// value changes meaning. The jitter is the adapter's.
 long backoffDelayMs(const ref RetryConfig cfg, uint attempt)
 {
+    return cast(long)(backoffCapMs(cfg, attempt) * unitRandom());
+}
+
+/// The cap `backoffDelayMs` draws below.
+long backoffCapMs(const ref RetryConfig cfg, uint attempt)
+{
+    // `attempt` is the 0-based exponent. The kernel's attempt is 1-based.
+    if (cfg.baseDelayMs >= 1 && cfg.baseDelayMs <= cfg.maxDelayMs
+        && cfg.maxDelayMs <= maxDelayMsLimit && attempt < contractMaxAttempts)
+        return retryDelayMs(attempt + 1, cfg.baseDelayMs, cfg.maxDelayMs);
     auto shift = attempt > 32 ? 32 : attempt;
     long exp = cfg.baseDelayMs;
     if (shift > 0)
@@ -283,8 +354,30 @@ long backoffDelayMs(const ref RetryConfig cfg, uint attempt)
         else exp = exp * (1L << shift);
     }
     auto capped = exp < cfg.maxDelayMs ? exp : cfg.maxDelayMs;
-    if (capped < 0) capped = 0;
-    return cast(long)(capped * unitRandom());
+    return capped < 0 ? 0 : capped;
+}
+
+unittest
+{
+    RetryConfig cfg;
+    // A zero base never grows (as before the kernel).
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs = 5000;
+    foreach (a; 0u .. 10u) assert(backoffCapMs(cfg, a) == 0);
+    // Delays above the kernel limit are honoured, not capped at 600000.
+    cfg.baseDelayMs = 900_000;
+    cfg.maxDelayMs = 900_000;
+    assert(backoffCapMs(cfg, 0) == 900_000);
+    assert(backoffCapMs(cfg, 5) == 900_000);
+    cfg.baseDelayMs = 500_000;
+    cfg.maxDelayMs = 2_000_000;
+    assert(backoffCapMs(cfg, 1) == 1_000_000);
+    // Inside the kernel domain the kernel decides.
+    cfg.baseDelayMs = 50;
+    cfg.maxDelayMs = 5000;
+    assert(backoffCapMs(cfg, 0) == 50);
+    assert(backoffCapMs(cfg, 2) == 200);
+    assert(backoffCapMs(cfg, 999) == 5000);
 }
 
 /// Run `op`, retrying on transient failures per `cfg`.
