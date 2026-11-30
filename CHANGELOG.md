@@ -1,3 +1,10 @@
+## [10.4.4](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.4.3...v10.4.4) (2026-11-30)
+
+
+### Bug Fixes
+
+* **auth:** bound OAuth disk cache I/O so a hung filesystem cannot block token preparation or close ([#83](https://github.com/camunda/orchestration-cluster-api-dlang/issues/83)) ([#85](https://github.com/camunda/orchestration-cluster-api-dlang/issues/85)) ([ee4b362](https://github.com/camunda/orchestration-cluster-api-dlang/commit/ee4b36287487dad7ad6eb5f368e4149ec5924cad)), closes [#82](https://github.com/camunda/orchestration-cluster-api-dlang/issues/82)
+
 ## [10.4.3](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v10.4.2...v10.4.3) (2026-11-29)
 
 
