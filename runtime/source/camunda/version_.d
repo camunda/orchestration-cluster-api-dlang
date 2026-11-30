@@ -4,7 +4,7 @@ module camunda.version_;
 @safe:
 
 /// SemVer of this SDK (git tag `v` + this string).
-enum sdkVersion = "10.4.5";
+enum sdkVersion = "10.5.0";
 
 /// `User-Agent` product token.
 enum sdkUserAgent = "camunda-orchestration-sdk-d/" ~ sdkVersion;
