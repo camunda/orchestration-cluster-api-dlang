@@ -372,8 +372,8 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
             const left = req.sendBeforeMonoMs - monoNowMs;
             if (left <= 0) { failed = sendDeadlineResult(t.sub); spare ~= e; t.easy = null; return false; }
             if (left < req.timeoutMs)
-                curl_easy_setopt(e, CurlOption.connecttimeout_ms, cast(c_long) left);
-            t.connectCapped = true;
+                t.connectCapped = curl_easy_setopt(e, CurlOption.connecttimeout_ms,
+                    cast(c_long) left) == 0;
         }
     }
 
@@ -483,8 +483,10 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     curl_easy_getinfo(t.easy, CurlInfo.response_code, &status);
     curl_easy_getinfo(t.easy, CurlInfo.num_connects, &opened);
     // Capped connection setup timed out before any request byte was sent.
-    if (code == 28 /* CURLE_OPERATION_TIMEDOUT */ && t.connectCapped
-        && t.sub.sendDeadlinePassed(monoNowMs))
+    // The cap is below the overall timeout, so a timeout before the transfer
+    // started is the cap. Decided from libcurl's own state, not by re-reading
+    // the clock: libcurl's timer and monoNowMs may disagree by a millisecond.
+    if (code == 28 /* CURLE_OPERATION_TIMEDOUT */ && t.connectCapped)
     {
         double pretransfer = 0;
         curl_easy_getinfo(t.easy, CurlInfo.pretransfer_time, &pretransfer);
@@ -621,10 +623,19 @@ unittest
     req.url = "https://127.0.0.1:" ~ port.to!string ~ "/v2/jobs/1/completion";
     req.body_ = "{}";
     req.timeoutMs = 5_000;
-    req.sendBeforeMonoMs = monoNowMs + 200;
-    engine.submit(req, ChanSink.of(results), 8);
-    HttpResult r;
-    results.take(r);
-    assert(r.tag == 8 && r.notSent, r.error);
-    assert(collectException!SendDeadlineException(r.get) !is null);
+    // The outcome does not depend on elapsed time: the server never answers,
+    // so no request byte can go out, and the only ways the request ends are
+    // the connect cap (pretransfer never reached) or, if the I/O thread
+    // starts after the cutoff, the check before the transfer starts. Both
+    // are `notSent`; the 5 s overall timeout is never reached first because
+    // the cap is below it. Past and future cutoffs cover both paths.
+    foreach (i, offset; [200L, -1L])
+    {
+        req.sendBeforeMonoMs = monoNowMs + offset;
+        engine.submit(req, ChanSink.of(results), cast(long) i);
+        HttpResult r;
+        results.take(r);
+        assert(r.tag == i && r.notSent, r.error);
+        assert(collectException!SendDeadlineException(r.get) !is null);
+    }
 }
