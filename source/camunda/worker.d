@@ -611,7 +611,7 @@ final class JobWorker
         if (isSendable!Ctx)
     {
         import camunda.contract : BackpressureState, RpcKind, WorkerSlotState,
-            isBackpressureStatus, retryDelayMs, usesBackpressureGate;
+            admitsRpc, isBackpressureStatus, retryDelayMs, usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
             jobCommandLog, jobCommandRetryAllowedAt, retriesExhaustedMessage, shouldRetryJobCommand,
             unknownOutcomeMessage;
@@ -728,10 +728,16 @@ final class JobWorker
             live++;
             ctl.poolGrew(live + retiring);
         }
+        void freeSlots(long count)
+        {
+            // The kernel's wake bit: a worker going from full to not-full
+            // means the poller should not sit out pollInterval.
+            if (count > 0 && slots.releaseSlots(count)) nextActivationMs = clock.nowMs;
+        }
         void settled(JobAction.Kind kind, ulong leaseId = 0)
         {
             forget(leaseId);
-            slots.releaseSlots(1);
+            freeSlots(1);
             final switch (kind)
             {
             case JobAction.Kind.complete: ctl.count!"completed"; break;
@@ -764,7 +770,7 @@ final class JobWorker
                 }
                 else ctl.count!"actionFailures";
                 forget(p.command.leaseId);
-                slots.releaseSlots(1);
+                freeSlots(1);
             }
         }
         void activationFailed(Exception e = null)
@@ -902,7 +908,7 @@ final class JobWorker
                 {
                     forget(ev.command.leaseId);
                     countHandlerOutcome(ev.command);
-                    slots.releaseSlots(1);
+                    freeSlots(1);
                 }
                 else settled(JobAction.Kind.leave, ev.command.leaseId);
                 ctl.poolShrank(live + retiring, 0);
@@ -913,7 +919,7 @@ final class JobWorker
                 {
                     forget(ev.command.leaseId);
                     countHandlerOutcome(ev.command);
-                    slots.releaseSlots(1);
+                    freeSlots(1);
                     return;
                 }
                 if (ev.command.kind == JobAction.Kind.leave || !ev.command.path.length)
@@ -923,7 +929,7 @@ final class JobWorker
                     {
                         // The command could not even be built (counted by the handler).
                         forget(ev.command.leaseId);
-                        slots.releaseSlots(1);
+                        freeSlots(1);
                     }
                     return;
                 }
@@ -960,7 +966,7 @@ final class JobWorker
                         logDoneOnRetry(logLevel, key, kind, e);
                         ctl.count!"doneOnRetry";
                         forget(pending.command.leaseId);
-                        slots.releaseSlots(1);
+                        freeSlots(1);
                         return;
                     }
                     long delay = backoffDelayMs(retry, pending.attempts - 1);
@@ -997,7 +1003,7 @@ final class JobWorker
                         ctl.count!"outcomeUnknown";
                     else ctl.count!"actionFailures";
                     forget(pending.command.leaseId);
-                    slots.releaseSlots(1);
+                    freeSlots(1);
                 }
                 return;
             }
@@ -1029,7 +1035,7 @@ final class JobWorker
                             commandKind(p.command.kind), p.attempts));
                         ctl.count!"outcomeUnknown";
                         forget(p.command.leaseId);
-                        slots.releaseSlots(1);
+                        freeSlots(1);
                         continue;
                     }
                     send(tag, p);
@@ -1082,7 +1088,7 @@ final class JobWorker
                 retrying = null;
                 if (drained.unknown > 0) ctl.count!"outcomeUnknown"(drained.unknown);
                 if (drained.notApplied > 0) ctl.count!"actionFailures"(drained.notApplied);
-                slots.releaseSlots(drained.unknown + drained.notApplied);
+                freeSlots(drained.unknown + drained.notApplied);
                 if (drained.unaccounted > 0) ctl.count!"unaccounted"(drained.unaccounted);
                 // An activation long poll may outlast the timeout; the jobs
                 // it returns are not seen here, so record the request.
@@ -1096,6 +1102,7 @@ final class JobWorker
             // Activate when enough capacity is free, unless queued jobs wait
             // for slots that retiring threads still hold.
             const wanted = !stopping && !activating && slots.freeSlots >= threshold
+                && admitsRpc(aimd, RpcKind.activate, slots.inFlight)
                 && !(busy > live && retiring > 0);
             if (wanted && now >= nextActivationMs) activate();
 

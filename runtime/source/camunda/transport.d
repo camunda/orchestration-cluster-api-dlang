@@ -11,6 +11,7 @@ import camunda.auth;
 import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
+import camunda.contract : PermitToken;
 import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
@@ -263,8 +264,8 @@ final class Transport
     HttpResponse requestRaw(string method, string path, string contentType, const(ubyte)[] rawBody,
         ServerBase server = ServerBase.api, string[string] query = null)
     {
-        const gated = admitRequest(method, path);
-        scope (exit) if (gated) _bp.release();
+        auto token = admitRequest(method, path);
+        scope (exit) if (token.counted) _bp.release(token);
         HttpResponse res;
         try
         {
@@ -298,7 +299,7 @@ final class Transport
 
     /// Run `admit`, recording a refusal of a job command (closed client) for
     /// `isJobCommandFailureFor`, so a worker never turns it into `failJob`.
-    private bool admitRequest(string method, string path)
+    private PermitToken admitRequest(string method, string path)
     {
         try return admit(method, path);
         catch (Exception e)
@@ -309,14 +310,13 @@ final class Transport
     }
 
     /// Take a backpressure permit for `method path` unless it is exempt
-    /// (see `isBackpressureExempt`). Returns whether a permit was taken, so
-    /// the caller releases only what it acquired.
-    private bool admit(string method, string path)
+    /// (see `isBackpressureExempt`). The returned token is empty when no
+    /// permit was taken, so the caller releases only what it acquired.
+    private PermitToken admit(string method, string path)
     {
         ensureOpen();
-        if (isBackpressureExempt(method, path)) return false;
-        _bp.acquire(() => isClosed, engineClosedError);
-        return true;
+        if (isBackpressureExempt(method, path)) return PermitToken.init;
+        return _bp.acquireToken(() => isClosed, engineClosedError);
     }
 
     /// Throw the engine-closed `CamundaException` once `close` was called:
@@ -329,8 +329,8 @@ final class Transport
     private HttpResponse guardedRequest(string method, string path, JSONValue body_, string[string] query,
         ServerBase server)
     {
-        const gated = admitRequest(method, path);
-        scope (exit) if (gated) _bp.release();
+        auto token = admitRequest(method, path);
+        scope (exit) if (token.counted) _bp.release(token);
         HttpResponse res;
         try
         {
@@ -1325,8 +1325,8 @@ unittest
     foreach (_; 0 .. cap) t._bp.acquire();
     const before = clock.nowMs;
     foreach (path; ["/jobs/1/completion", "/jobs/1/failure", "/jobs/1/error", "/jobs/activation"])
-        assert(!t.admit("POST", path));
-    assert(!t.admit("PATCH", "/jobs/1"));
+        assert(!t.admit("POST", path).counted);
+    assert(!t.admit("PATCH", "/jobs/1").counted);
     assert(clock.nowMs == before, "exempt job command waited on the gate");
     assert(t.backpressureState.permitsCurrent == cap);
     assert(t.backpressureState.waiters == 0);

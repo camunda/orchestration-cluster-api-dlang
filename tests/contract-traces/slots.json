@@ -12,9 +12,9 @@
         { "event": { "type": "reserve", "count": 3 }, "output": { "taken": 3 }, "state": { "capacity": 4, "inFlight": 3, "stopped": false } },
         { "event": { "type": "observe" }, "output": { "freeSlots": 1, "isDrained": false }, "state": { "capacity": 4, "inFlight": 3, "stopped": false } },
         { "event": { "type": "requestedBatchSize", "permitted": 10 }, "output": { "requestedBatchSize": 1 }, "state": { "capacity": 4, "inFlight": 3, "stopped": false } },
-        { "event": { "type": "release", "count": 2 }, "output": {}, "state": { "capacity": 4, "inFlight": 1, "stopped": false } },
+        { "event": { "type": "release", "count": 2 }, "output": { "wakePoller": false }, "state": { "capacity": 4, "inFlight": 1, "stopped": false } },
         { "event": { "type": "observe" }, "output": { "freeSlots": 3, "isDrained": false }, "state": { "capacity": 4, "inFlight": 1, "stopped": false } },
-        { "event": { "type": "release", "count": 1 }, "output": {}, "state": { "capacity": 4, "inFlight": 0, "stopped": false } },
+        { "event": { "type": "release", "count": 1 }, "output": { "wakePoller": false }, "state": { "capacity": 4, "inFlight": 0, "stopped": false } },
         { "event": { "type": "observe" }, "output": { "freeSlots": 4, "isDrained": false }, "state": { "capacity": 4, "inFlight": 0, "stopped": false } }
       ]
     },
@@ -36,9 +36,9 @@
       "steps": [
         { "event": { "type": "observe" }, "output": { "freeSlots": 8, "isDrained": false }, "state": { "capacity": 8, "inFlight": 0, "stopped": false } },
         { "event": { "type": "reserve", "count": 2 }, "output": { "taken": 2 }, "state": { "capacity": 8, "inFlight": 2, "stopped": false } },
-        { "event": { "type": "release", "count": 5 }, "output": {}, "state": { "capacity": 8, "inFlight": 0, "stopped": false } },
+        { "event": { "type": "release", "count": 5 }, "output": { "wakePoller": false }, "state": { "capacity": 8, "inFlight": 0, "stopped": false } },
         { "event": { "type": "observe" }, "output": { "freeSlots": 8, "isDrained": false }, "state": { "capacity": 8, "inFlight": 0, "stopped": false } },
-        { "event": { "type": "release", "count": 1 }, "output": {}, "state": { "capacity": 8, "inFlight": 0, "stopped": false } },
+        { "event": { "type": "release", "count": 1 }, "output": { "wakePoller": false }, "state": { "capacity": 8, "inFlight": 0, "stopped": false } },
         { "event": { "type": "observe" }, "output": { "freeSlots": 8, "isDrained": false }, "state": { "capacity": 8, "inFlight": 0, "stopped": false } }
       ]
     },
@@ -52,9 +52,9 @@
         { "event": { "type": "observe" }, "output": { "freeSlots": 3, "isDrained": false }, "state": { "capacity": 5, "inFlight": 2, "stopped": true } },
         { "event": { "type": "requestedBatchSize", "permitted": 5 }, "output": { "requestedBatchSize": 0 }, "state": { "capacity": 5, "inFlight": 2, "stopped": true } },
         { "event": { "type": "reserve", "count": 3 }, "output": { "taken": 0 }, "state": { "capacity": 5, "inFlight": 2, "stopped": true } },
-        { "event": { "type": "release", "count": 1 }, "output": {}, "state": { "capacity": 5, "inFlight": 1, "stopped": true } },
+        { "event": { "type": "release", "count": 1 }, "output": { "wakePoller": false }, "state": { "capacity": 5, "inFlight": 1, "stopped": true } },
         { "event": { "type": "observe" }, "output": { "freeSlots": 4, "isDrained": false }, "state": { "capacity": 5, "inFlight": 1, "stopped": true } },
-        { "event": { "type": "release", "count": 1 }, "output": {}, "state": { "capacity": 5, "inFlight": 0, "stopped": true } },
+        { "event": { "type": "release", "count": 1 }, "output": { "wakePoller": false }, "state": { "capacity": 5, "inFlight": 0, "stopped": true } },
         { "event": { "type": "observe" }, "output": { "freeSlots": 5, "isDrained": true }, "state": { "capacity": 5, "inFlight": 0, "stopped": true } },
         { "event": { "type": "markStopped" }, "output": {}, "state": { "capacity": 5, "inFlight": 0, "stopped": true } },
         { "event": { "type": "observe" }, "output": { "freeSlots": 5, "isDrained": true }, "state": { "capacity": 5, "inFlight": 0, "stopped": true } }
@@ -77,8 +77,35 @@
         { "event": { "type": "requestedBatchSize", "permitted": 10000 }, "output": { "requestedBatchSize": 10000 }, "state": { "capacity": 10000, "inFlight": 0, "stopped": false } },
         { "event": { "type": "reserve", "count": 10000 }, "output": { "taken": 10000 }, "state": { "capacity": 10000, "inFlight": 10000, "stopped": false } },
         { "event": { "type": "reserve", "count": 10000 }, "output": { "taken": 0 }, "state": { "capacity": 10000, "inFlight": 10000, "stopped": false } },
-        { "event": { "type": "release", "count": 10000 }, "output": {}, "state": { "capacity": 10000, "inFlight": 0, "stopped": false } },
+        { "event": { "type": "release", "count": 10000 }, "output": { "wakePoller": true }, "state": { "capacity": 10000, "inFlight": 0, "stopped": false } },
         { "event": { "type": "observe" }, "output": { "freeSlots": 10000, "isDrained": false }, "state": { "capacity": 10000, "inFlight": 0, "stopped": false } }
+      ]
+    },
+    {
+      "name": "release-when-full-wakes-poller",
+      "initial": { "capacity": 3 },
+      "steps": [
+        { "event": { "type": "observe" }, "output": { "freeSlots": 3, "isDrained": false }, "state": { "capacity": 3, "inFlight": 0, "stopped": false } },
+        { "event": { "type": "reserve", "count": 3 }, "output": { "taken": 3 }, "state": { "capacity": 3, "inFlight": 3, "stopped": false } },
+        { "event": { "type": "requestedBatchSize", "permitted": 10 }, "output": { "requestedBatchSize": 0 }, "state": { "capacity": 3, "inFlight": 3, "stopped": false } },
+        { "event": { "type": "release", "count": 1 }, "output": { "wakePoller": true }, "state": { "capacity": 3, "inFlight": 2, "stopped": false } },
+        { "event": { "type": "requestedBatchSize", "permitted": 10 }, "output": { "requestedBatchSize": 1 }, "state": { "capacity": 3, "inFlight": 2, "stopped": false } },
+        { "event": { "type": "release", "count": 1 }, "output": { "wakePoller": false }, "state": { "capacity": 3, "inFlight": 1, "stopped": false } },
+        { "event": { "type": "reserve", "count": 2 }, "output": { "taken": 2 }, "state": { "capacity": 3, "inFlight": 3, "stopped": false } },
+        { "event": { "type": "release", "count": 0 }, "output": { "wakePoller": false }, "state": { "capacity": 3, "inFlight": 3, "stopped": false } },
+        { "event": { "type": "release", "count": 3 }, "output": { "wakePoller": true }, "state": { "capacity": 3, "inFlight": 0, "stopped": false } }
+      ]
+    },
+    {
+      "name": "release-when-full-but-stopped-does-not-wake",
+      "initial": { "capacity": 2 },
+      "steps": [
+        { "event": { "type": "observe" }, "output": { "freeSlots": 2, "isDrained": false }, "state": { "capacity": 2, "inFlight": 0, "stopped": false } },
+        { "event": { "type": "reserve", "count": 2 }, "output": { "taken": 2 }, "state": { "capacity": 2, "inFlight": 2, "stopped": false } },
+        { "event": { "type": "markStopped" }, "output": {}, "state": { "capacity": 2, "inFlight": 2, "stopped": true } },
+        { "event": { "type": "release", "count": 1 }, "output": { "wakePoller": false }, "state": { "capacity": 2, "inFlight": 1, "stopped": true } },
+        { "event": { "type": "release", "count": 1 }, "output": { "wakePoller": false }, "state": { "capacity": 2, "inFlight": 0, "stopped": true } },
+        { "event": { "type": "observe" }, "output": { "freeSlots": 2, "isDrained": true }, "state": { "capacity": 2, "inFlight": 0, "stopped": true } }
       ]
     }
   ]
