@@ -171,6 +171,9 @@ string closingReason(Exception e)
 {
     import camunda.http : engineClosedError;
     if (cast(RequestAbandonedException) e !is null) return "the client is closing";
+    // The retry's OAuth token request was cut short by the close. Never
+    // quote the OAuth error text: name the shutdown only.
+    if (auto a = cast(AuthException) e) return a.closing ? "the client is closing" : null;
     if (e !is null && typeid(e) is typeid(CamundaException) && e.msg == engineClosedError)
         return "the client is closing: " ~ engineClosedError;
     return null;
@@ -182,6 +185,20 @@ unittest
     assert(closingReason(new RequestAbandonedException("x")) == "the client is closing");
     assert(closingReason(new CamundaException(engineClosedError)) == "the client is closing: " ~ engineClosedError);
     assert(closingReason(new CamundaException("other")) is null);
+    auto a = new AuthException("token endpoint returned HTTP 500: secret");
+    assert(closingReason(a) is null);
+    a.closing = true;
+    assert(closingReason(a) == "the client is closing");
+    // Sink delivery keeps the marker through `HttpResult`.
+    import std.exception : collectException;
+    import camunda.http : HttpResult;
+    HttpResult r;
+    r.error = "authentication error: OAuth token request abandoned at close: closed";
+    r.authError = true;
+    r.authClosing = true;
+    assert(closingReason(collectException(r.get)) == "the client is closing");
+    r.authClosing = false;
+    assert(closingReason(collectException(r.get)) is null);
     assert(closingReason(null) is null);
 }
 

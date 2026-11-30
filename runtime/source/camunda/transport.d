@@ -607,6 +607,7 @@ final class Transport
                 r.tag = p.tag;
                 r.error = e.msg;
                 r.authError = (cast(AuthException) e) !is null;
+                r.authClosing = r.authError && (cast(AuthException) e).closing;
                 r.abandoned = (cast(RequestAbandonedException) e) !is null;
                 r.configError = !r.authError && !r.abandoned && !isRetryable(e);
                 try p.sink.get.deliver(r);
