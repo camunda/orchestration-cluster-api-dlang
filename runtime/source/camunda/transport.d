@@ -264,7 +264,7 @@ final class Transport
     HttpResponse requestRaw(string method, string path, string contentType, const(ubyte)[] rawBody,
         ServerBase server = ServerBase.api, string[string] query = null)
     {
-        const token = admitRequest(method, path);
+        auto token = admitRequest(method, path);
         scope (exit) if (token.counted) _bp.release(token);
         HttpResponse res;
         try
@@ -329,7 +329,7 @@ final class Transport
     private HttpResponse guardedRequest(string method, string path, JSONValue body_, string[string] query,
         ServerBase server)
     {
-        const token = admitRequest(method, path);
+        auto token = admitRequest(method, path);
         scope (exit) if (token.counted) _bp.release(token);
         HttpResponse res;
         try

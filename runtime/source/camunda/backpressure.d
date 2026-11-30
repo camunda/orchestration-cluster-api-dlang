@@ -176,8 +176,9 @@ final class BackpressureManager
         });
     }
 
-    /// ditto, naming the generation `acquireToken` returned.
-    void release(PermitToken token)
+    /// ditto, naming the generation `acquireToken` returned. Consumes the
+    /// caller's token: a second release of the same token is a no-op.
+    void release(ref PermitToken token)
     {
         lock.run({ gate.releasePermit(token); });
     }
@@ -338,5 +339,21 @@ unittest
     assert(bp.gate.carried == 0);
     assert(bp.state.permitsCurrent == 0);
     bp.release(); // drained: still a no-op
+    assert(bp.state.permitsCurrent == 0);
+}
+
+unittest
+{
+    // Releasing the same token twice must not free another holder's permit.
+    import camunda.clock : TestClock;
+    auto bp = new BackpressureManager(BackpressureProfile.balanced, new TestClock);
+    auto a = bp.acquireToken();
+    auto b = bp.acquireToken();
+    assert(bp.state.permitsCurrent == 2);
+    bp.release(a);
+    assert(!a.counted);
+    bp.release(a);
+    assert(bp.state.permitsCurrent == 1);
+    bp.release(b);
     assert(bp.state.permitsCurrent == 0);
 }

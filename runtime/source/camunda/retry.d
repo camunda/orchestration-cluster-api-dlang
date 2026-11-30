@@ -9,7 +9,8 @@ module camunda.retry;
 
 import camunda.clock : Clock;
 import camunda.config : JobCommandRetryConfig, LogLevel, RetryConfig, UnfencedJobCommandRetry;
-import camunda.contract : CallClass, RetryAction, RetryCommand, isRetryableStatus, retryDelayMs, step;
+import camunda.contract : CallClass, RetryAction, RetryCommand, isRetryableStatus, maxDelayMsLimit,
+    contractMaxAttempts = maxAttempts, retryDelayMs, step;
 import camunda.errors;
 import camunda.safeio : unitRandom;
 
@@ -327,13 +328,56 @@ unittest
     assert(!logEnabled(LogLevel.off, LogLevel.error));
 }
 
-/// `delay = random(0, min(maxDelay, base * 2^attempt))`. The cap is the
-/// kernel's `retryDelayMs`; the jitter is the adapter's.
+/// `delay = random(0, min(maxDelay, base * 2^attempt))`. Inside the
+/// kernel's domain (base `1 .. maxDelay`, maxDelay at most
+/// `maxDelayMsLimit`, attempt below its bound) the cap is the kernel's
+/// `retryDelayMs`. Outside it (a zero base, delays above the kernel limit)
+/// the accepted `RetryConfig` keeps its own arithmetic, so no configured
+/// value changes meaning. The jitter is the adapter's.
 long backoffDelayMs(const ref RetryConfig cfg, uint attempt)
 {
+    return cast(long)(backoffCapMs(cfg, attempt) * unitRandom());
+}
+
+/// The cap `backoffDelayMs` draws below.
+long backoffCapMs(const ref RetryConfig cfg, uint attempt)
+{
     // `attempt` is the 0-based exponent. The kernel's attempt is 1-based.
-    const cap = retryDelayMs(attempt + 1, cfg.baseDelayMs, cfg.maxDelayMs);
-    return cast(long)(cap * unitRandom());
+    if (cfg.baseDelayMs >= 1 && cfg.baseDelayMs <= cfg.maxDelayMs
+        && cfg.maxDelayMs <= maxDelayMsLimit && attempt < contractMaxAttempts)
+        return retryDelayMs(attempt + 1, cfg.baseDelayMs, cfg.maxDelayMs);
+    auto shift = attempt > 32 ? 32 : attempt;
+    long exp = cfg.baseDelayMs;
+    if (shift > 0)
+    {
+        if (exp > long.max / (1L << shift)) exp = cfg.maxDelayMs;
+        else exp = exp * (1L << shift);
+    }
+    auto capped = exp < cfg.maxDelayMs ? exp : cfg.maxDelayMs;
+    return capped < 0 ? 0 : capped;
+}
+
+unittest
+{
+    RetryConfig cfg;
+    // A zero base never grows (as before the kernel).
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs = 5000;
+    foreach (a; 0u .. 10u) assert(backoffCapMs(cfg, a) == 0);
+    // Delays above the kernel limit are honoured, not capped at 600000.
+    cfg.baseDelayMs = 900_000;
+    cfg.maxDelayMs = 900_000;
+    assert(backoffCapMs(cfg, 0) == 900_000);
+    assert(backoffCapMs(cfg, 5) == 900_000);
+    cfg.baseDelayMs = 500_000;
+    cfg.maxDelayMs = 2_000_000;
+    assert(backoffCapMs(cfg, 1) == 1_000_000);
+    // Inside the kernel domain the kernel decides.
+    cfg.baseDelayMs = 50;
+    cfg.maxDelayMs = 5000;
+    assert(backoffCapMs(cfg, 0) == 50);
+    assert(backoffCapMs(cfg, 2) == 200);
+    assert(backoffCapMs(cfg, 999) == 5000);
 }
 
 /// Run `op`, retrying on transient failures per `cfg`.
