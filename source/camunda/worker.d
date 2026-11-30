@@ -744,16 +744,22 @@ final class JobWorker
         {
             p.attempts++;
             inFlight[tag] = p;
-            try transport.submitJson("POST", p.command.path, p.command.body_, sink, tag);
+            try
+            {
+                version (unittest) if (failSubmitFromAttempt > 0 && p.attempts >= failSubmitFromAttempt)
+                    throw new CamundaException("the HTTP engine is closed");
+                transport.submitJson("POST", p.command.path, p.command.body_, sink, tag);
+            }
             catch (Exception e)
             {
                 inFlight.remove(tag);
+                // Not sent (e.g. the client is closing). After an earlier
+                // unknown outcome (504) the command may have landed: keep it
+                // unknown and warn, with the reason the retry was not sent.
                 if (p.unknownSeen)
                 {
-                    // An earlier attempt may have landed: report it as
-                    // unknown, not as a definite failure.
                     jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
-                        commandKind(p.command.kind), p.attempts - 1));
+                        commandKind(p.command.kind), p.attempts - 1) ~ "; retry not sent: " ~ e.msg);
                     ctl.count!"outcomeUnknown";
                 }
                 else ctl.count!"actionFailures";
@@ -1242,6 +1248,11 @@ private struct Command
         this.outcome = outcome;
     }
 }
+
+/// Tests: when > 0, the dispatcher's submit throws (as a closing client
+/// does) from this attempt on. Thread-local: set on the thread that runs
+/// the worker.
+version (unittest) private uint failSubmitFromAttempt;
 
 /// The job command a `JobAction.Kind` sends (`leave` sends none).
 private JobCommandKind commandKind(JobAction.Kind kind)
@@ -2598,6 +2609,27 @@ unittest
     assert(commands > 1 && commands < 30, summary);
     assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
     assert(logLinesWith("failJob outcome unknown after") == 1, format("%s", jobCommandLogLines));
+    assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
+}
+
+// #91: a client-close exception on the retry after a 504 keeps the
+// outcome unknown and warns once (with the close error); no failure is
+// reported and no failJob follows.
+unittest
+{
+    import camunda.retry : captureJobCommandLog, jobCommandLogLines;
+    import std.format : format;
+    jobCommandLogLines = null;
+    captureJobCommandLog = true;
+    failSubmitFromAttempt = 2;
+    scope (exit) { captureJobCommandLog = false; failSubmitFromAttempt = 0; }
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 1, Act.complete, plainJob, s);
+    assert(summary == "1 0 0", summary);
+    assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0 && s.completed == 0,
+        format("%s", s));
+    assert(logLinesWith("completeJob outcome unknown after 1 attempt(s)") == 1, format("%s", jobCommandLogLines));
+    assert(logLinesWith("the HTTP engine is closed") == 1, format("%s", jobCommandLogLines));
     assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
 }
 
