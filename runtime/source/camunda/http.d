@@ -134,7 +134,6 @@ private string[] missingInlinePemSupport(string sslVersion, uint versionNum,
 
 /// The running libcurl's TLS backend and version number. Must run after
 /// `curlGlobalInitOnce`.
-version (Windows) {} else
 private auto curlVersionProbe()
 {
     import etc.c.curl : CURLVERSION_NOW, curl_version_info;
@@ -169,12 +168,10 @@ package SendHookMode currentSendHookMode()
 }
 
 /// The modes a test of a bounded job-command retry runs under, so both
-/// behaviours are covered whatever libcurl the host has. WinHTTP always
-/// bounds the send time, so Windows has one behaviour.
+/// behaviours are covered whatever libcurl the host has.
 package SendHookMode[] sendHookTestModes()
 {
-    version (Windows) return [SendHookMode.detect];
-    else return [SendHookMode.missing, SendHookMode.emulated];
+    return [SendHookMode.missing, SendHookMode.emulated];
 }
 
 /// Whether this HTTP backend can enforce a request's latest send time right
@@ -183,18 +180,14 @@ package SendHookMode[] sendHookTestModes()
 /// sent and ends as `notSent` with `sendHookMissingError`.
 bool sendDeadlineEnforceable()
 {
-    version (Windows) return true;
-    else
+    import camunda.curlio : curlGlobalInitOnce;
+    final switch (currentSendHookMode())
     {
-        import camunda.curlio : curlGlobalInitOnce;
-        final switch (currentSendHookMode())
-        {
-            case SendHookMode.missing: return false;
-            case SendHookMode.emulated: return true;
-            case SendHookMode.detect:
-                curlGlobalInitOnce();
-                return curlVersionProbe().num >= 0x07_50_00;
-        }
+        case SendHookMode.missing: return false;
+        case SendHookMode.emulated: return true;
+        case SendHookMode.detect:
+            curlGlobalInitOnce();
+            return curlVersionProbe().num >= 0x07_50_00;
     }
 }
 
