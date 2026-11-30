@@ -861,10 +861,10 @@ unittest
 string jobCommandStopWarning(string key, JobCommandKind kind, uint attempt, Exception e,
     bool retry, bool unknownBefore, bool unknownSeen)
 {
-    const abandoned = cast(RequestAbandonedException) e !is null;
+    const closing = closingReason(e);
     if (retry) return retriesExhaustedMessage(key, kind, attempt);
-    if (abandoned)
-        return unknownBefore ? unknownOutcomeMessage(key, kind, attempt, "the client is closing") : null;
+    if (closing !is null)
+        return unknownBefore ? unknownOutcomeMessage(key, kind, attempt, closing) : null;
     if (unknownSeen) return unknownOutcomeMessage(key, kind, attempt);
     if (isFirstAttemptNotFound(e, attempt)) return jobNotFoundMessage(key, kind);
     return null;
@@ -878,6 +878,11 @@ unittest
     // #91: the client closes during the retry after a 504: warn.
     auto w = jobCommandStopWarning("1", JobCommandKind.complete, 2, closed, false, true, true);
     assert(w.canFind("outcome unknown") && w.canFind("the client is closing"), w);
+    // A retry refused while queued when the engine closes (#91).
+    import camunda.http : engineClosedError;
+    w = jobCommandStopWarning("1", JobCommandKind.complete, 2, new CamundaException(engineClosedError),
+        false, true, true);
+    assert(w.canFind("the client is closing") && !w.canFind("unfenced"), w);
     // A first attempt abandoned by close: no command warning here.
     assert(jobCommandStopWarning("1", JobCommandKind.complete, 1, closed, false, false, true) is null);
 }

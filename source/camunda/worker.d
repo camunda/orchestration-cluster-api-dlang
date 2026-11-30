@@ -31,7 +31,7 @@ import camunda.generated;
 import camunda.http : HttpResult, HttpSink;
 import camunda.transport : JobCommandStats;
 import camunda.jsonx;
-import camunda.retry : JobCommandKind;
+import camunda.retry : JobCommandKind, closingReason, unknownOutcomeMessage;
 import camunda.safeio : Chan, Isolated, JoinHandle, ThreadSafe, assumeIsolated, isSendable, spawn;
 import std.json;
 
@@ -989,7 +989,8 @@ final class JobWorker
                     {
                         // An earlier attempt may have landed: same as the
                         // blocking path, whatever the last error was.
-                        jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, pending.attempts));
+                        jobCommandLog(logLevel, LogLevel.warn,
+                            sinkUnknownOutcomeWarning(key, kind, pending.attempts, e));
                         ctl.count!"outcomeUnknown";
                     }
                     else if (reportCommandFailure(pending.command.path, e, warnEnabled(logLevel)))
@@ -1552,6 +1553,30 @@ private string commandFailureMessage(string path, Exception e)
         return "camunda worker: WARN outcome unknown; the job may have completed, otherwise it will time out "
             ~ "and be re-activated: POST " ~ path ~ " (" ~ failureSummary(e) ~ ")";
     return "camunda worker: WARN job command failed: POST " ~ path ~ " (" ~ failureSummary(e) ~ ")";
+}
+
+/// The warning when a sink-delivered failure stops a command after an
+/// earlier unknown outcome. A close delivered through the sink (refused,
+/// queued or abandoned retry) names the shutdown, not "unfenced" (#91).
+private string sinkUnknownOutcomeWarning(string key, JobCommandKind kind, uint attempts, Exception e)
+{
+    const closing = closingReason(e);
+    return closing is null ? unknownOutcomeMessage(key, kind, attempts)
+        : unknownOutcomeMessage(key, kind, attempts, closing);
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    import camunda.http : engineClosedError;
+    import camunda.errors : RequestAbandonedException;
+    foreach (e; [cast(Exception) new CamundaException(engineClosedError), new RequestAbandonedException("x")])
+    {
+        auto w = sinkUnknownOutcomeWarning("1", JobCommandKind.complete, 2, e);
+        assert(w.canFind("the client is closing") && !w.canFind("unfenced"), w);
+    }
+    auto w = sinkUnknownOutcomeWarning("1", JobCommandKind.fail, 2, new ApiException(503, "x"));
+    assert(w.canFind("unfenced"), w);
 }
 
 /// Why a retry was not sent, safe to log: the known shutdown text, else

@@ -162,6 +162,50 @@ unittest
     assert(m.canFind("(the client is closing)") && !m.canFind("unfenced"), m);
 }
 
+/// The reason an unknown-outcome warning gives when `e` stopped a retry
+/// because the client is closing (a `RequestAbandonedException`, or the
+/// engine-closed `CamundaException` of a refused or queued request; #91),
+/// else null. Every job-command path (blocking, worker submit, worker
+/// sink) uses this, so a shutdown never reads as "unfenced".
+string closingReason(Exception e)
+{
+    import camunda.http : engineClosedError;
+    if (cast(RequestAbandonedException) e !is null) return "the client is closing";
+    if (e !is null && typeid(e) is typeid(CamundaException) && e.msg == engineClosedError)
+        return "the client is closing: " ~ engineClosedError;
+    return null;
+}
+
+unittest
+{
+    import camunda.http : engineClosedError;
+    assert(closingReason(new RequestAbandonedException("x")) == "the client is closing");
+    assert(closingReason(new CamundaException(engineClosedError)) == "the client is closing: " ~ engineClosedError);
+    assert(closingReason(new CamundaException("other")) is null);
+    assert(closingReason(null) is null);
+}
+
+/// `s` with every control character (and DEL) written as `\xNN`, so a
+/// logged value (e.g. a job key from the server) stays on one line.
+string escapeControl(string s) pure
+{
+    import std.format : format;
+    foreach (c; s)
+        if (c < 0x20 || c == 0x7f) goto escape;
+    return s;
+escape:
+    string r;
+    foreach (char c; s)
+        r ~= (c < 0x20 || c == 0x7f) ? format!"\\x%02x"(c) : [c];
+    return r;
+}
+
+unittest
+{
+    assert(escapeControl("123") == "123");
+    assert(escapeControl("1\nFAKE\r\x7f") == "1\\x0aFAKE\\x0d\\x7f");
+}
+
 /// Whether `configured` lets a message of `level` through.
 bool logEnabled(LogLevel configured, LogLevel level) pure nothrow @nogc
 {
@@ -193,7 +237,8 @@ void jobCommandLog(LogLevel configured, LogLevel level, string msg) nothrow
     import std.uni : toUpper;
     if (!logEnabled(configured, level)) return;
     string line;
-    try line = "camunda: " ~ (cast(string) level).toUpper ~ " " ~ msg;
+    // Escape control characters: messages carry server-supplied job keys.
+    try line = "camunda: " ~ (cast(string) level).toUpper ~ " " ~ escapeControl(msg);
     catch (Exception) return;
     if (captureJobCommandLog) jobCommandLogLines ~= line;
     import camunda.safeio : stdErr;
