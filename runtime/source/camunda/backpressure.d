@@ -146,6 +146,14 @@ final class BackpressureManager
             if (waiting) waiters -= 1;
             return true;
         }
+        // LEGACY is observe-only: it never gates. Past the kernel's slot
+        // bound the call proceeds uncounted rather than waiting.
+        if (gate.observeOnly)
+        {
+            token = got.token; // uncounted: its release is a no-op
+            if (waiting) waiters -= 1;
+            return true;
+        }
         if (!waiting)
         {
             if (waiters >= MAX_WAITERS)
@@ -376,4 +384,18 @@ unittest // waiting on a full gate is not a healthy event: it never loosens the 
     assert(!bp.state.unlimited);
     assert(bp.state.severity == BackpressureSeverity.soft);
     assert(bp.state.permitsCurrent == cap);
+}
+
+@("legacy profile never gates, even past the kernel slot bound")
+unittest
+{
+    import camunda.clock : TestClock;
+    auto bp = new BackpressureManager(BackpressureProfile.legacy, new TestClock);
+    PermitToken[] held;
+    foreach (_; 0 .. 10_001) held ~= bp.acquireToken();
+    assert(!held[$ - 1].counted);
+    assert(bp.state.waiters == 0);
+    bp.release(held[$ - 1]); // no-op
+    foreach (ref t; held[0 .. $ - 1]) bp.release(t);
+    assert(bp.state.permitsCurrent == 0);
 }
