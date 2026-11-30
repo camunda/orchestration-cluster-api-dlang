@@ -311,3 +311,32 @@ unittest
     foreach (token; held) bp.release(token);
     assert(bp.state().permitsCurrent == 0);
 }
+
+unittest
+{
+    // The tokenless v11 release() frees current-epoch permits first, then
+    // carried ones, and is a no-op once nothing is outstanding.
+    import camunda.clock : TestClock;
+    auto bp = new BackpressureManager(BackpressureProfile.balanced, new TestClock);
+    bp.release(); // nothing outstanding: no-op
+    assert(bp.state.permitsCurrent == 0);
+    bp.recordBackpressure(); // limited
+    const cap = bp.state.permitsMax;
+    foreach (_; 0 .. cap) bp.acquire();
+    bp.recordBackpressure(); // cap shrinks: surplus moves to carried
+    const inFlight = bp.gate.inFlight;
+    const carried = bp.gate.carried;
+    assert(carried > 0 && inFlight > 0);
+    assert(inFlight + carried == cap);
+    foreach (i; 0 .. inFlight)
+    {
+        bp.release();
+        assert(bp.gate.carried == carried, "carried freed before in-flight");
+    }
+    assert(bp.gate.inFlight == 0);
+    foreach (_; 0 .. carried) bp.release();
+    assert(bp.gate.carried == 0);
+    assert(bp.state.permitsCurrent == 0);
+    bp.release(); // drained: still a no-op
+    assert(bp.state.permitsCurrent == 0);
+}
