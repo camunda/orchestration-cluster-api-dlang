@@ -25,11 +25,13 @@ module camunda.worker;
 
 import camunda.client : CamundaClient;
 import camunda.clock : Clock;
-import camunda.config : LogLevel, WorkerDefaults;
+import camunda.config : JobCommandRetryConfig, LogLevel, UnfencedJobCommandRetry, WorkerDefaults;
 import camunda.errors;
 import camunda.generated;
 import camunda.http : HttpResult, HttpSink;
+import camunda.transport : JobCommandStats;
 import camunda.jsonx;
+import camunda.retry : JobCommandKind;
 import camunda.safeio : Chan, Isolated, JoinHandle, ThreadSafe, assumeIsolated, isSendable, spawn;
 import std.json;
 
@@ -76,7 +78,19 @@ struct JobWorkerConfig
     string[] fetchVariables;
     string[] tenantIds;
     long startupJitterMaxSeconds;
+    /// Activate jobs with a job lease (`withLease`): each job then carries
+    /// a job lease token, and its complete / fail / throw-error commands are
+    /// fenced by it (see README "Retries for job commands"). Default off.
     bool withLease;
+    // Fields added after v11.0.0 go below, at the end.
+    /// Overrides the client's `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` for this
+    /// worker: whether unfenced `failJob` / `throwError` are retried after
+    /// an unknown outcome. Unset: the client's setting.
+    import std.typecons : Nullable;
+    Nullable!UnfencedJobCommandRetry unfencedFailAndError;
+    /// Overrides the client's `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS`
+    /// for this worker. Unset: the client's setting.
+    Nullable!long leaseMarginMs;
 
     static JobWorkerConfig create(string jobType)
     {
@@ -112,6 +126,25 @@ struct JobWorkerConfig
     JobWorkerConfig variables(string[] names) { fetchVariables = names; return this; }
     JobWorkerConfig tenants(string[] ids) { tenantIds = ids; return this; }
     JobWorkerConfig lease(bool enabled) { withLease = enabled; return this; }
+    /// Set this worker's unfenced `failJob` / `throwError` retry (see
+    /// `unfencedFailAndError`), and optionally its lease margin.
+    JobWorkerConfig jobCommandRetry(UnfencedJobCommandRetry mode, long marginMs = -1)
+    {
+        unfencedFailAndError = mode;
+        if (marginMs >= 0) leaseMarginMs = marginMs;
+        return this;
+    }
+
+    /// The job-command retry this worker uses: its own settings over the
+    /// client's (`client`: explicit client config over the environment over
+    /// the default `off`).
+    JobCommandRetryConfig effectiveJobCommandRetry(const JobCommandRetryConfig client) const
+    {
+        JobCommandRetryConfig r = client;
+        if (!unfencedFailAndError.isNull) r.unfencedFailAndError = unfencedFailAndError.get;
+        if (!leaseMarginMs.isNull) r.leaseMarginMs = leaseMarginMs.get;
+        return r;
+    }
 
     /// Most handler threads alive at once.
     int effectiveThreads() const
@@ -179,11 +212,15 @@ struct WorkerStats
     /// not retried and no `failJob` follows; if it was not applied, the job
     /// times out and is activated again.
     long outcomeUnknown;
+    /// A complete/fail/error retry that got 404 (the first attempt landed,
+    /// or the job is gone) or, for a command fenced by a job lease token,
+    /// 409 (the job was re-activated). Counted as done, not as a failure.
+    long doneOnRetry;
 }
 
 /// A worker's run state, shared by its poller, its handler threads and
 /// whoever stops it. Every member is atomic.
-final class WorkerControl
+final class WorkerControl : JobCommandStats
 {
     import core.atomic : atomicLoad, atomicOp, atomicStore;
     private shared bool stopping_;
@@ -196,7 +233,7 @@ final class WorkerControl
     private shared long runGen_, abandonedGen_;
     private shared long activated, completed, failed, errored, left, overActivated,
         handlerExceptions, actionFailures, outcomeUnknown, activationFailures,
-        handlerAborts, unaccounted, abandonedActivations;
+        handlerAborts, unaccounted, abandonedActivations, doneOnRetry;
     private shared int poolLive, poolPeak;
     private shared long poolSpawned, poolRetired;
     // Test-only: handler threads that have left `handlerLoop`, so a test
@@ -206,6 +243,10 @@ final class WorkerControl
     /// Ask the worker to stop: it activates no more jobs, finishes the ones
     /// it holds, and `run` returns (within the shutdown timeout).
     void stop() { atomicStore(stopping_, true); }
+
+    /// A handler-issued job command was done on a retry (see
+    /// `JobLease.stats`).
+    override void countDoneOnRetry() { count!"doneOnRetry"; }
 
     /// Whether the shutdown timeout ran out with jobs held.
     /// Cleared when the worker runs again.
@@ -268,6 +309,7 @@ final class WorkerControl
         s.handlerAborts = atomicLoad(handlerAborts);
         s.unaccounted = atomicLoad(unaccounted);
         s.abandonedActivations = atomicLoad(abandonedActivations);
+        s.doneOnRetry = atomicLoad(doneOnRetry);
         return s;
     }
 
@@ -319,7 +361,7 @@ struct Job
     JSONValue customHeaders() const { return raw.customHeaders; }
     string leaseToken() const
     {
-        return raw.has_jobLeaseToken ? raw.jobLeaseToken.value : null;
+        return leaseTokenOf(raw);
     }
     Clock clock() { return _clock; }
     /// The worker's client, for calls the handler makes itself.
@@ -372,15 +414,22 @@ struct Job
                     ~ "not sending " ~ c.path);
             _ledger.record(action.kind);
         }
+        import camunda.transport : takeJobCommandDoneOnRetry, isUnknownJobCommandFailureFor;
+        takeJobCommandDoneOnRetry(c.jobKey);
         try _client.get.requestVoid("POST", c.path, parseJSON(c.body_), null);
         catch (Exception e)
         {
             import camunda.retry : isUnknownOutcome;
+            // An earlier attempt's unknown outcome counts, even when the
+            // last response was a definite failure.
             if (_ledger !is null)
-                _ledger.settle(isUnknownOutcome(e) ? HandlerOutcome.unknown : HandlerOutcome.failed);
+                _ledger.settle(isUnknownOutcome(e) || isUnknownJobCommandFailureFor(e, c.jobKey)
+                    ? HandlerOutcome.unknown : HandlerOutcome.failed);
             throw e;
         }
-        if (_ledger !is null) _ledger.settle(HandlerOutcome.applied);
+        // Done on retry: superseded, not applied (counted as doneOnRetry).
+        if (_ledger !is null)
+            _ledger.settle(takeJobCommandDoneOnRetry(c.jobKey) ? HandlerOutcome.doneOnRetry : HandlerOutcome.applied);
     }
 
     /// Whether the handler already sent a terminal command (complete, fail
@@ -431,6 +480,7 @@ private enum HandlerOutcome
     applied,  /// the engine accepted it
     unknown,  /// no answer: it may have been applied
     failed,   /// rejected: not applied
+    doneOnRetry, /// superseded on a retry (404 / fenced 409): counted as doneOnRetry
 }
 
 /// The action a handler asks the worker to take after processing a job.
@@ -515,6 +565,9 @@ final class JobWorker
         if (config.maxJobsActive < 1 || config.maxJobsActive > maxSlots)
             throw new ConfigException(text("JobWorkerConfig.maxJobsActive must be in 1 .. ", maxSlots,
                 ", got ", config.maxJobsActive));
+        if (!config.leaseMarginMs.isNull && config.leaseMarginMs.get < 0)
+            throw new ConfigException(text("JobWorkerConfig.leaseMarginMs must not be negative, got ",
+                config.leaseMarginMs.get));
         this.config = config;
         this.ctl = new WorkerControl;
     }
@@ -559,7 +612,10 @@ final class JobWorker
     {
         import camunda.contract : BackpressureState, RpcKind, WorkerSlotState,
             isBackpressureStatus, retryDelayMs, usesBackpressureGate;
-        import camunda.retry : backoffDelayMs, isJobCommandRetryable;
+        import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
+            jobCommandLog, jobCommandRetryAllowedAt, retriesExhaustedMessage, shouldRetryJobCommand,
+            unknownOutcomeMessage;
+        import camunda.transport : JobLease, logDoneOnRetry;
         import std.algorithm.comparison : max, min;
         ctl.restart();
         long gen = ctl.generation;
@@ -576,6 +632,33 @@ final class JobWorker
         auto transport = client.transport;
         const retry = transport.config.retry;
         const maxAttempts = max(1, retry.maxAttempts);
+        const commandRetry = config.effectiveJobCommandRetry(transport.config.jobCommandRetry);
+        const logLevel = transport.config.logLevel;
+        // Jobs whose lease this run registered on the transport; dropped as
+        // they settle, and the rest when `run` returns.
+        // By lease id: activations of the same job may overlap (an old
+        // handler outlives its lease), and each keeps its own lease.
+        struct Leased { string key; long deadlineMs; }
+        Leased[ulong] leased;
+        bool abandoned; // the shutdown timeout ran out with jobs held
+        // After a shutdown timeout, detached handlers may still send
+        // commands: their leases stay registered, so a later activation of
+        // the same job is ambiguous and its token is never borrowed by them
+        // (see `Transport.jobLease`).
+        // A detached handler forgets its own lease when it returns; leases
+        // of jobs no handler holds (`unheld`) are dropped here.
+        bool[ulong] unheld;
+        scope (exit) foreach (id, l; leased)
+            if (!abandoned || id in unheld) transport.forgetJobLease(l.key, id);
+        void forget(ulong leaseId)
+        {
+            if (auto l = leaseId in leased)
+            {
+                transport.forgetJobLease(l.key, leaseId);
+                leased.remove(leaseId);
+            }
+        }
+        long activationSentMs;
         // Slot accounting and the activation AIMD limit follow the
         // SPARK-proved contract (camunda.contract): held jobs never exceed
         // the capacity, a release never underflows, and the batch asked for
@@ -601,7 +684,6 @@ final class JobWorker
         JoinHandle[] handlers;
         int live;     // threads serving jobs
         int retiring; // threads sent a retire signal and not yet exited
-        bool abandoned; // the shutdown timeout ran out with jobs held
         scope (exit)
         {
             // After a shutdown timeout, jobs still queued for a handler are
@@ -610,7 +692,12 @@ final class JobWorker
             if (abandoned)
             {
                 Ticket dropped;
-                while (tickets.tryTake(dropped)) {}
+                while (tickets.tryTake(dropped)) unheld[dropped.leaseId] = true;
+                // Jobs a handler already finished with: settled by nobody.
+                Event ev;
+                while (events.tryTake(ev))
+                    if (ev.kind == Event.Kind.handled || ev.kind == Event.Kind.aborted)
+                        unheld[ev.command.leaseId] = true;
             }
             tickets.close();
             // A thread that died was reported (`aborted`) and accounted
@@ -641,8 +728,9 @@ final class JobWorker
             live++;
             ctl.poolGrew(live + retiring);
         }
-        void settled(JobAction.Kind kind)
+        void settled(JobAction.Kind kind, ulong leaseId = 0)
         {
+            forget(leaseId);
             slots.releaseSlots(1);
             final switch (kind)
             {
@@ -660,7 +748,16 @@ final class JobWorker
             catch (Exception e)
             {
                 inFlight.remove(tag);
-                ctl.count!"actionFailures";
+                if (p.unknownSeen)
+                {
+                    // An earlier attempt may have landed: report it as
+                    // unknown, not as a definite failure.
+                    jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
+                        commandKind(p.command.kind), p.attempts - 1));
+                    ctl.count!"outcomeUnknown";
+                }
+                else ctl.count!"actionFailures";
+                forget(p.command.leaseId);
                 slots.releaseSlots(1);
             }
         }
@@ -677,6 +774,9 @@ final class JobWorker
             try
             {
                 const timeout = max(30_000, config.requestTimeoutMs + 10_000);
+                // Before submitting: the local lease bound (sent + timeout)
+                // must never be later than the engine's deadline.
+                activationSentMs = clock.nowMs;
                 transport.submitJson("POST", "/jobs/activation", activationBody(slots.requestedBatchSize(aimd.currentLimit)), sink,
                     activationTag, true, timeout);
                 activating = true;
@@ -708,7 +808,7 @@ final class JobWorker
                 foreach (j; jobs)
                 {
                     auto a = ActivatedJobResult.fromJson(j);
-                    if (!a.has_jobLeaseToken || !a.jobLeaseToken.value.length)
+                    if (!leaseTokenOf(a).length)
                     {
                         // The server ignored the lease request: hand out
                         // nothing and stop, as these jobs cannot be settled
@@ -728,10 +828,29 @@ final class JobWorker
             }
             foreach (j; jobs)
             {
+                // Register the job's lease: its token (if any) and its
+                // deadline on the monotonic clock. The engine's deadline is
+                // wall-clock; the local bound (activation sent + timeout) is
+                // never later than the true one.
+                auto a = ActivatedJobResult.fromJson(j);
+                ulong leaseId;
+                if (a.has_jobKey && a.jobKey.value.length)
+                {
+                    JobLease l;
+                    l.token = leaseTokenOf(a);
+                    l.deadlineMs = activationSentMs + config.jobTimeoutMs;
+                    l.hasCommandRetry = true;
+                    l.commandRetry = commandRetry;
+                    l.stats = ctl;
+                    if (a.has_deadline && a.deadline > 0)
+                        l.deadlineMs = min(l.deadlineMs, clock.nowMs + (a.deadline - clock.nowWallMs));
+                    leaseId = transport.registerJobLease(a.jobKey.value, l);
+                    leased[leaseId] = Leased(a.jobKey.value, l.deadlineMs);
+                }
                 busy++;
                 // The parsed response is dropped below; each job subtree
                 // goes to exactly one handler thread.
-                tickets.put(Ticket(false, assumeIsolated(j)));
+                tickets.put(Ticket(false, assumeIsolated(j), leaseId));
             }
             if (!jobs.length && config.pollIntervalMs > 0)
                 nextActivationMs = clock.nowMs + config.pollIntervalMs;
@@ -753,6 +872,7 @@ final class JobWorker
             case HandlerOutcome.pending:
             case HandlerOutcome.unknown: ctl.count!"outcomeUnknown"; break;
             case HandlerOutcome.failed: ctl.count!"actionFailures"; break;
+            case HandlerOutcome.doneOnRetry: break; // counted by the client
             }
         }
         void handle(ref Event ev)
@@ -774,27 +894,36 @@ final class JobWorker
                 ctl.count!"handlerAborts";
                 if (ev.command.byHandler)
                 {
+                    forget(ev.command.leaseId);
                     countHandlerOutcome(ev.command);
                     slots.releaseSlots(1);
                 }
-                else settled(JobAction.Kind.leave);
+                else settled(JobAction.Kind.leave, ev.command.leaseId);
                 ctl.poolShrank(live + retiring, 0);
                 return;
             case Event.Kind.handled:
                 busy--;
                 if (ev.command.byHandler)
                 {
+                    forget(ev.command.leaseId);
                     countHandlerOutcome(ev.command);
                     slots.releaseSlots(1);
                     return;
                 }
                 if (ev.command.kind == JobAction.Kind.leave || !ev.command.path.length)
                 {
-                    if (ev.command.kind == JobAction.Kind.leave) settled(JobAction.Kind.leave);
-                    else slots.releaseSlots(1); // the command could not even be built (counted by the handler)
+                    if (ev.command.kind == JobAction.Kind.leave) settled(JobAction.Kind.leave, ev.command.leaseId);
+                    else
+                    {
+                        // The command could not even be built (counted by the handler).
+                        forget(ev.command.leaseId);
+                        slots.releaseSlots(1);
+                    }
                     return;
                 }
-                send(nextTag++, Pending(ev.command));
+                auto fresh = Pending(ev.command);
+                if (auto l = ev.command.leaseId in leased) fresh.deadlineMs = l.deadlineMs;
+                send(nextTag++, fresh);
                 return;
             case Event.Kind.http:
                 if (ev.http.tag == activationTag)
@@ -806,33 +935,62 @@ final class JobWorker
                 if (p is null) return;
                 auto pending = *p;
                 inFlight.remove(ev.http.tag);
+                const key = pending.command.jobKey;
+                const kind = commandKind(pending.command.kind);
                 try
                 {
                     transport.checked(ev.http);
                     transport.recordOutcome(null);
-                    settled(pending.command.kind);
+                    settled(pending.command.kind, pending.command.leaseId);
                 }
                 catch (Exception e)
                 {
-                    // Job commands are not idempotent: retried only when
-                    // not applied (429/503, never sent). This is the only
-                    // retry loop for them: the submit path does not retry.
-                    if (isJobCommandRetryable(e) && pending.attempts < maxAttempts)
+                    // The job-command retry rule (#84): see
+                    // `shouldRetryJobCommand`. This is the only retry loop
+                    // for them: the submit path does not retry.
+                    if (isDoneOnRetry(e, pending.attempts, pending.command.fenced))
+                    {
+                        transport.recordOutcome(null);
+                        logDoneOnRetry(logLevel, key, kind, e);
+                        ctl.count!"doneOnRetry";
+                        forget(pending.command.leaseId);
+                        slots.releaseSlots(1);
+                        return;
+                    }
+                    long delay = backoffDelayMs(retry, pending.attempts - 1);
+                    version (unittest) if (fixedRetryDelayMs >= 0) delay = fixedRetryDelayMs;
+                    const again = shouldRetryJobCommand(e, kind, pending.command.fenced, commandRetry,
+                        clock.nowMs + delay, pending.deadlineMs, pending.unknownSeen);
+                    if (isUnknownOutcome(e)) pending.unknownSeen = true;
+                    if (again && pending.attempts < maxAttempts)
                     {
                         // Like the blocking path, only a command given up
                         // on counts as backpressure.
-                        long delay = backoffDelayMs(retry, pending.attempts - 1);
-                        version (unittest) if (fixedRetryDelayMs >= 0) delay = fixedRetryDelayMs;
                         pending.dueMs = clock.nowMs + delay;
                         retrying[ev.http.tag] = pending;
+                        return;
                     }
-                    else
+                    transport.recordOutcome(e);
+                    // No failJob either way: the engine could not take this
+                    // command, so it would not take a failJob either.
+                    if (again)
                     {
-                        transport.recordOutcome(e);
-                        if (reportCommandFailure(pending.command.path, e, warnEnabled(transport.config.logLevel))) ctl.count!"outcomeUnknown";
+                        jobCommandLog(logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, pending.attempts));
+                        if (pending.unknownSeen) ctl.count!"outcomeUnknown";
                         else ctl.count!"actionFailures";
-                        slots.releaseSlots(1);
                     }
+                    else if (pending.unknownSeen)
+                    {
+                        // An earlier attempt may have landed: same as the
+                        // blocking path, whatever the last error was.
+                        jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, pending.attempts));
+                        ctl.count!"outcomeUnknown";
+                    }
+                    else if (reportCommandFailure(pending.command.path, e, warnEnabled(logLevel)))
+                        ctl.count!"outcomeUnknown";
+                    else ctl.count!"actionFailures";
+                    forget(pending.command.leaseId);
+                    slots.releaseSlots(1);
                 }
                 return;
             }
@@ -855,6 +1013,18 @@ final class JobWorker
                 {
                     auto p = retrying[tag];
                     retrying.remove(tag);
+                    // Re-check the lease bound at dispatch: a late loop
+                    // must not send an unfenced retry past it.
+                    if (!jobCommandRetryAllowedAt(commandKind(p.command.kind), p.command.fenced,
+                            p.unknownSeen, commandRetry, now, p.deadlineMs))
+                    {
+                        jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
+                            commandKind(p.command.kind), p.attempts));
+                        ctl.count!"outcomeUnknown";
+                        forget(p.command.leaseId);
+                        slots.releaseSlots(1);
+                        continue;
+                    }
                     send(tag, p);
                 }
             // Join retirees that have exited (they left their slot already).
@@ -886,10 +1056,21 @@ final class JobWorker
                 // retry was not applied, and the rest (handlers still
                 // running, jobs still queued) is unaccounted. No dispatcher
                 // is left to read a late response, so none is counted twice.
-                const drained = drainAccounting(slots.inFlight, inFlight.length, retrying.length);
+                // A queued retry whose earlier attempt had an unknown
+                // outcome may have landed: it counts as unknown, not as
+                // not applied.
+                size_t retryUnknown;
+                foreach (ref p; retrying) if (p.unknownSeen) retryUnknown++;
+                const drained = drainAccounting(slots.inFlight, inFlight.length + retryUnknown,
+                    retrying.length - retryUnknown);
                 const warn = warnEnabled(transport.config.logLevel);
                 foreach (p; inFlight) reportAbandonedCommand(p.command.path, true, warn);
-                foreach (p; retrying) reportAbandonedCommand(p.command.path, false, warn);
+                foreach (p; retrying) reportAbandonedCommand(p.command.path, p.unknownSeen, warn);
+                // Commands the dispatcher still owns are settled by nobody
+                // now: their jobs' leases are dropped (no handler holds
+                // them). Mark them before the maps are cleared.
+                foreach (ref p; inFlight) unheld[p.command.leaseId] = true;
+                foreach (ref p; retrying) unheld[p.command.leaseId] = true;
                 inFlight = null;
                 retrying = null;
                 if (drained.unknown > 0) ctl.count!"outcomeUnknown"(drained.unknown);
@@ -1034,6 +1215,7 @@ private struct Ticket
 {
     bool retire;
     Isolated!JSONValue job;
+    ulong leaseId; // the job's lease on the transport (0: none)
 }
 
 /// The engine call that settles a job once its handler returned (none for
@@ -1043,11 +1225,33 @@ private struct Command
     JobAction.Kind kind;
     string path;
     string body_;
+    string jobKey;
+    bool fenced; // carries a job lease token
+    ulong leaseId; // the activation's lease on the transport (0: none)
     /// The handler already settled the job itself: send nothing, count
     /// nothing more, count `outcome`, and free the slot.
     bool byHandler;
     /// For `byHandler`: how the handler's command ended.
     HandlerOutcome outcome;
+
+    /// Mark the job as settled by the handler's own `kind` command.
+    void settledByHandler(JobAction.Kind kind, HandlerOutcome outcome)
+    {
+        this.kind = kind;
+        byHandler = true;
+        this.outcome = outcome;
+    }
+}
+
+/// The job command a `JobAction.Kind` sends (`leave` sends none).
+private JobCommandKind commandKind(JobAction.Kind kind)
+{
+    final switch (kind)
+    {
+    case JobAction.Kind.fail: return JobCommandKind.fail;
+    case JobAction.Kind.error: return JobCommandKind.throwError;
+    case JobAction.Kind.complete, JobAction.Kind.leave: return JobCommandKind.complete;
+    }
 }
 
 /// What the dispatcher reacts to.
@@ -1065,6 +1269,8 @@ private struct Pending
     Command command;
     uint attempts;
     long dueMs; // when retrying: when to send it again
+    long deadlineMs = long.max; // the job's deadline (monotonic), long.max if unknown
+    bool unknownSeen; // an attempt's outcome was unknown
 }
 
 /// Hands the engine's results to the dispatcher.
@@ -1098,7 +1304,16 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
     {
         // After a shutdown timeout, a ticket taken during or after the
         // drain is already counted in `unaccounted`: do not run it.
-        if (ctl.abandonedRun(gen)) return;
+        if (ctl.abandonedRun(gen))
+        {
+            if (t.leaseId)
+            {
+                // Not run: drop its lease (the dispatcher may be gone).
+                auto a = ActivatedJobResult.fromJson(t.job.take);
+                if (a.has_jobKey) c.transport.forgetJobLease(a.jobKey.value, t.leaseId);
+            }
+            return;
+        }
         Event done;
         if (t.retire)
         {
@@ -1114,24 +1329,56 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
         {
             Event aborted;
             aborted.kind = Event.Kind.aborted;
+            aborted.command.jobKey = jobKeyOf(job);
+            aborted.command.leaseId = t.leaseId;
             if (job._ledger !is null && job._ledger.terminal)
-                aborted.command = Command(job._ledger.kind, null, null, true, job._ledger.outcome);
+                aborted.command.settledByHandler(job._ledger.kind, job._ledger.outcome);
             events.put(aborted);
         }
+        // A handler that outlives a shutdown timeout drops its own lease
+        // once it returns: nobody else settles it (see `run`). An aborted
+        // handler (an `Error` escaped) can issue no more commands, so its
+        // lease goes too, before the aborted event is published: a shutdown
+        // that drains events in between must not leave it registered.
+        scope (exit) if ((!reported || ctl.abandonedRun(gen)) && t.leaseId)
+            c.transport.forgetJobLease(jobKeyOf(job), t.leaseId);
         job.raw = ActivatedJobResult.fromJson(t.job.take);
         job._clock = c.clock;
         job._client = client;
         job._control = control;
+        import camunda.transport : clearJobCommandFailures;
+        clearJobCommandFailures();
         job._ledger = new CommandLedger(gen);
         JobAction action;
         bool threw;
         try action = handler(job, context);
         catch (Exception e)
         {
+            import camunda.transport : isJobCommandFailureFor, isUnknownJobCommandFailureFor;
             threw = true;
-            ctl.count!"handlerExceptions";
-            action = JobAction.fail(e.msg);
-            action.retries = job.retries > 0 ? job.retries - 1 : 0;
+            // A command the handler sent itself is counted by its ledger.
+            const own = job._ledger.terminal;
+            if (isUnknownJobCommandFailureFor(e, jobKeyOf(job)))
+            {
+                // The command may have landed (warned once by the client).
+                if (!own) ctl.count!"outcomeUnknown";
+                action = JobAction.leave();
+            }
+            else if (isJobCommandFailureFor(e, jobKeyOf(job)))
+            {
+                // The SDK's own job command for this job failed (it was
+                // already retried per the job-command rule): never answer
+                // that with failJob. Leave the job: it times out and is
+                // activated again if the command did not land.
+                if (!own) ctl.count!"actionFailures";
+                action = JobAction.leave();
+            }
+            else
+            {
+                ctl.count!"handlerExceptions";
+                action = JobAction.fail(e.msg);
+                action.retries = job.retries > 0 ? job.retries - 1 : 0;
+            }
         }
         done.kind = Event.Kind.handled;
         if (job._ledger.terminal)
@@ -1139,17 +1386,36 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             // The handler settled the job itself: no automatic command.
             if (debugEnabled(c.transport.config.logLevel))
                 reportSkippedCommand(job.key, job._ledger.kind, threw);
-            done.command = Command(job._ledger.kind, null, null, true, job._ledger.outcome);
+            done.command.settledByHandler(job._ledger.kind, job._ledger.outcome);
         }
         else try done.command = command(job, action);
         catch (Exception e)
         {
             ctl.count!"actionFailures";
             done.command = Command(JobAction.Kind.complete); // no path: the dispatcher drops the job
+            done.command.jobKey = jobKeyOf(job);
+            done.command.leaseId = t.leaseId;
         }
+        done.command.leaseId = t.leaseId;
         reported = true;
         events.put(done);
     }
+}
+
+/// The key of `job`, or null when it has none.
+private string jobKeyOf(const ref Job job)
+{
+    return job.raw.has_jobKey ? job.raw.jobKey.value : null;
+}
+
+/// The job lease token of an activated job: only a non-empty string counts
+/// (`jobLeaseToken: null` means the job is not fenced).
+private string leaseTokenOf(const ActivatedJobResult a)
+{
+    if (a.raw.type != JSONType.object) return null;
+    if (auto p = "jobLeaseToken" in a.raw.objectNoRef)
+        if (p.type == JSONType.string) return p.str;
+    return null;
 }
 
 /// Log a failed job command at warn level (no stack trace). Returns
@@ -1308,6 +1574,8 @@ private Command command(const ref Job job, JobAction action)
     import std.uri : encodeComponent;
     Command c;
     c.kind = action.kind;
+    c.jobKey = job.key;
+    c.fenced = job.leaseToken.length > 0;
     const base = "/jobs/" ~ encodeComponent(job.key) ~ "/";
     final switch (action.kind)
     {
@@ -1401,6 +1669,7 @@ version (unittest)
         port.put((cast(InternetAddress) listener.localAddress).port);
         Socket[] conns;
         string[] pending;
+        bool[] dead;
         int handedOut, completed, failed, maxOutstanding, badFailures;
         bool reported;
         auto set = new SocketSet();
@@ -1617,6 +1886,210 @@ unittest
 
 version (unittest)
 {
+    /// A fake engine with one job (`jobJson`, key 1). Requests to
+    /// `POST /v2/jobs/1/<command>` answer the statuses in `statuses` in
+    /// turn, then 200. When such a request succeeded, or `settle` of them
+    /// arrived, it sends "commands others tokens" on `done`: the requests
+    /// to `<command>`, the job commands to other paths (e.g. a follow-up
+    /// failJob), and the job commands that carried a `jobLeaseToken`.
+    /// A status of 0 closes the connection after reading the request,
+    /// without an answer: a transport failure after the command was sent.
+    /// Serves until `quit`.
+    private void scriptedCommandServer(immutable(int)[] statuses, int settle, string command, string jobJson,
+        Chan!int port, Chan!string done, Chan!int quit)
+    {
+        import std.algorithm.searching : canFind, startsWith;
+        import std.conv : to;
+        import std.format : format;
+        import std.socket : TcpSocket, InternetAddress, Socket, SocketSet, SocketOption, SocketOptionLevel;
+        import std.string : indexOf, strip, toLower;
+        import core.time : msecs;
+        auto listener = new TcpSocket();
+        scope (exit) listener.close();
+        listener.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(16);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        Socket[] conns;
+        string[] pending;
+        bool[] dead;
+        bool handedOut, reported;
+        int commands, others, tokens;
+        auto set = new SocketSet();
+        int q;
+        const target = "/v2/jobs/1/" ~ command ~ " ";
+        while (!quit.tryTake(q))
+        {
+            set.reset();
+            set.add(listener);
+            foreach (i, c; conns) if (!dead[i]) set.add(c);
+            if (Socket.select(set, null, null, 50.msecs) <= 0) continue;
+            if (set.isSet(listener))
+            {
+                conns ~= listener.accept();
+                pending ~= "";
+                dead ~= false;
+            }
+            foreach (i, c; conns)
+            {
+                if (dead[i] || !set.isSet(c)) continue;
+                ubyte[8192] chunk;
+                const n = c.receive(chunk[]);
+                if (n <= 0) continue;
+                pending[i] ~= cast(const(char)[]) chunk[0 .. n];
+                for (;;)
+                {
+                    const end = pending[i].indexOf("\r\n\r\n");
+                    if (end < 0) break;
+                    const head = pending[i][0 .. end + 4];
+                    size_t bodyLen;
+                    const cl = head.toLower.indexOf("\r\ncontent-length:");
+                    if (cl >= 0)
+                    {
+                        auto rest = head[cl + 17 .. $];
+                        bodyLen = rest[0 .. rest.indexOf("\r\n")].strip.to!size_t;
+                    }
+                    if (pending[i].length < head.length + bodyLen) break;
+                    const body_ = pending[i][head.length .. head.length + bodyLen];
+                    pending[i] = pending[i][head.length + bodyLen .. $];
+                    int status = 200;
+                    string reply = "{}";
+                    const isTarget = head.canFind(target);
+                    if (head.startsWith("POST /v2/jobs/activation "))
+                    {
+                        reply = handedOut ? `{"jobs":[]}` : `{"jobs":[` ~ jobJson ~ `]}`;
+                        handedOut = true;
+                    }
+                    else if (isTarget)
+                    {
+                        if (commands < statuses.length) status = statuses[commands];
+                        commands++;
+                    }
+                    else if (head.canFind("/v2/jobs/1/")) others++;
+                    if (head.canFind("/v2/jobs/1/") && body_.canFind(`"jobLeaseToken"`)) tokens++;
+                    if (status == 0)
+                    {
+                        if (!reported && isTarget && commands >= settle)
+                        {
+                            reported = true;
+                            done.put(format("%d %d %d", commands, others, tokens));
+                        }
+                        c.close();
+                        dead[i] = true;
+                        break;
+                    }
+                    // Status -1: never answer (the outcome stays unknown).
+                    if (status != -1)
+                        c.send(format("HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+                            status, reply.length, reply));
+                    if (!reported && isTarget && (status == 200 || commands >= settle))
+                    {
+                        reported = true;
+                        done.put(format("%d %d %d", commands, others, tokens));
+                    }
+                }
+            }
+        }
+        foreach (i, c; conns) if (!dead[i]) c.close();
+        done.put(format("%d %d %d", commands, others, tokens));
+    }
+
+    /// What `commandHandler` does with its job.
+    private enum Act { complete, fail, error, raise, clientComplete, clientFail, jobFail }
+
+    private JobAction commandHandler(Job job, Act act)
+    {
+        import camunda.generated : JobKey, JobCompletionRequest;
+        final switch (act)
+        {
+        case Act.complete: return JobAction.complete();
+        case Act.fail: return JobAction.fail("nope");
+        case Act.error: return JobAction.bpmnError("E1");
+        case Act.raise: throw new Exception("handler bug");
+        case Act.clientComplete:
+            // The handler sends the command itself, by key, through the
+            // client; a failure of it propagates out of the handler.
+            job.client.completeJob(JobKey.assumeExists(job.key));
+            return JobAction.leave();
+        case Act.clientFail:
+            job.client.failJob(JobKey.assumeExists(job.key));
+            return JobAction.leave();
+        case Act.jobFail:
+            // The handler settles the job through `Job` and swallows a
+            // failure: its ledger alone decides what is counted.
+            try job.fail("nope");
+            catch (Exception) {}
+            return JobAction.leave();
+        }
+    }
+
+    private enum plainJob = `{"jobKey":"1","type":"t","retries":3,"variables":{}}`;
+    private enum leasedJob = `{"jobKey":"1","type":"t","retries":3,"variables":{},"jobLeaseToken":"tok-1"}`;
+
+    /// Run one job through a worker against `scriptedCommandServer`.
+    /// Returns the server's "commands others tokens", read a moment after
+    /// the worker settled, and the worker's stats. `cfg` adjusts the
+    /// worker config; `env` adds client settings. `shutdownMs` sets the
+    /// shutdown timeout; `fixedRetryMs` fixes the command retry delay.
+    private string scriptedCommandRun(immutable(int)[] statuses, int settle, Act act, string jobJson,
+        out WorkerStats stats, string[string] env = null,
+        JobWorkerConfig function(JobWorkerConfig) @safe cfg = null, long shutdownMs = 0,
+        long fixedRetryMs = -1)
+    {
+        import std.conv : to;
+        static immutable commands = ["completion", "failure", "error", "failure", "completion", "failure", "failure"];
+        auto port = Chan!int.make;
+        auto done = Chan!string.make;
+        auto relay = Chan!string.make;
+        auto quit = Chan!int.make;
+        auto server = spawn(&scriptedCommandServer, statuses, settle, commands[act], jobJson, port, done, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        string[string] settings = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "5",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "1",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "5",
+        ];
+        foreach (k, v; env) settings[k] = v;
+        auto client = CamundaClient.fromEnv(settings);
+        auto wc = JobWorkerConfig.create("t").maxJobs(1).threads(1).shutdownTimeout(shutdownMs);
+        if (cfg !is null) wc = cfg(wc);
+        auto worker = client.createJobWorker(wc);
+        worker.config.pollIntervalMs = 10;
+        worker.fixedRetryDelayMs = fixedRetryMs;
+        auto stopper = spawn(&stopWhenDone, done, relay, worker.control);
+        worker.run(&commandHandler, act);
+        stopper.join();
+        // Give a (wrong) retry or follow-up failJob time to arrive.
+        import camunda.safeio : sleepMs;
+        sleepMs(300);
+        stats = worker.stats;
+        string summary;
+        relay.take(summary);
+        quit.put(1);
+        server.join();
+        joined = true;
+        done.take(summary); // the final counts
+        return summary;
+    }
+
+    /// The job-command log lines (this thread) that contain `needle`.
+    private size_t logLinesWith(string needle)
+    {
+        import camunda.retry : jobCommandLogLines;
+        import std.algorithm.searching : canFind, count;
+        return jobCommandLogLines.count!(l => l.canFind(needle));
+    }
+}
+
+// Harness for the handler-settled (own command) tests: counts completions,
+// failures and errors.
+version (unittest)
+{
     /// A fake engine with one job (key 1). `POST /v2/jobs/1/completion`
     /// answers the statuses in `statuses` in turn, then 200. When the
     /// completion succeeded, or `settle` completion requests arrived, it
@@ -1785,15 +2258,18 @@ version (unittest)
     }
 }
 
-// A job command whose outcome is unknown (504) is sent exactly once, and no
-// failJob follows; the worker counts it as an unknown outcome.
+// #84: completeJob with an unknown outcome (504) is retried, without a lease
+// token and with one; no failJob follows.
 unittest
 {
     import std.format : format;
     WorkerStats s;
-    auto summary = scriptedCompletionRun([504], 1, s);
-    assert(summary == "1 0 0", summary);
-    assert(s.outcomeUnknown == 1 && s.completed == 0 && s.failed == 0, format("%s", s));
+    auto summary = scriptedCommandRun([504], 2, Act.complete, plainJob, s);
+    assert(summary == "2 0 0", summary);
+    assert(s.completed == 1 && s.outcomeUnknown == 0 && s.failed == 0, format("%s", s));
+    summary = scriptedCommandRun([504], 2, Act.complete, leasedJob, s);
+    assert(summary == "2 0 2", summary); // the token went out on both attempts
+    assert(s.completed == 1 && s.outcomeUnknown == 0, format("%s", s));
 }
 
 // A job command the server did not apply (503, 429) is retried.
@@ -1801,7 +2277,7 @@ unittest
 {
     import std.format : format;
     WorkerStats s;
-    auto summary = scriptedCompletionRun([503, 429], 3, s);
+    auto summary = scriptedCommandRun([503, 429], 3, Act.complete, plainJob, s);
     assert(summary == "3 0 0", summary);
     assert(s.completed == 1 && s.outcomeUnknown == 0 && s.actionFailures == 0, format("%s", s));
 }
@@ -1813,7 +2289,7 @@ unittest
 {
     import std.format : format;
     WorkerStats s;
-    auto summary = scriptedCompletionRun([0], 1, s, 200);
+    auto summary = scriptedCommandRun([-1], 1, Act.complete, plainJob, s, null, null, 200);
     assert(summary == "1 0 0", summary);
     assert(s.outcomeUnknown == 1 && s.unaccounted == 0 && s.actionFailures == 0
         && s.completed == 0 && s.failed == 0, format("%s", s));
@@ -1826,7 +2302,7 @@ unittest
 {
     import std.format : format;
     WorkerStats s;
-    auto summary = scriptedCompletionRun([503], 1, s, 200, 60_000);
+    auto summary = scriptedCommandRun([503], 1, Act.complete, plainJob, s, null, null, 200, 60_000);
     assert(summary == "1 0 0", summary);
     assert(s.actionFailures == 1 && s.outcomeUnknown == 0 && s.unaccounted == 0
         && s.completed == 0 && s.failed == 0, format("%s", s));
@@ -1990,24 +2466,253 @@ unittest
 }
 
 // A handler's own command with an unknown outcome (504) also suppresses the
-// automatic one: the completion is sent exactly once.
+// automatic one: the client retries it (#84) and nothing more is sent.
 unittest
 {
     import std.format : format;
     WorkerStats s;
-    auto summary = scriptedCompletionRun([504], 1, s, 0, -1, &completeThenReturn);
-    assert(summary == "1 0 0", summary);
-    assert(s.outcomeUnknown == 1 && s.completed == 0, format("%s", s));
+    auto summary = scriptedCompletionRun([504], 2, s, 0, -1, &completeThenReturn);
+    assert(summary == "2 0 0", summary);
+    assert(s.completed == 1 && s.outcomeUnknown == 0, format("%s", s));
 }
 
-// A 404 on a job command is an action failure, not retried, no failJob.
+// Same, after an unknown outcome (504): the queued retry may have landed,
+// so the shutdown records it as outcome unknown, not as not applied.
 unittest
 {
     import std.format : format;
     WorkerStats s;
-    auto summary = scriptedCompletionRun([404], 1, s);
+    auto summary = scriptedCommandRun([504], 1, Act.complete, plainJob, s, null, null, 200, 60_000);
+    assert(summary == "1 0 0", summary);
+    assert(s.actionFailures == 0 && s.outcomeUnknown == 1 && s.unaccounted == 0
+        && s.completed == 0 && s.failed == 0, format("%s", s));
+}
+
+// A 404 on a first attempt is an action failure, not retried, no failJob.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([404], 1, Act.complete, plainJob, s);
     assert(summary == "1 0 0", summary);
     assert(s.actionFailures == 1 && s.outcomeUnknown == 0, format("%s", s));
+}
+
+// #84: 404 on a retry counts as done (any command): no failure, no failJob.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504, 404], 2, Act.complete, plainJob, s);
+    assert(summary == "2 0 0", summary);
+    assert(s.doneOnRetry == 1 && s.actionFailures == 0 && s.outcomeUnknown == 0, format("%s", s));
+}
+
+// #84: 409 on a retry of a leased command counts as done (superseded).
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504, 409], 2, Act.fail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.doneOnRetry == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
+    // Unfenced, a 409 is not "superseded": it is a plain failure.
+    summary = scriptedCommandRun([503, 409], 2, Act.fail, plainJob, s);
+    assert(summary == "2 0 0", summary);
+    assert(s.doneOnRetry == 0 && s.actionFailures == 1, format("%s", s));
+}
+
+// #84: failJob / throwError without a token after an unknown outcome are not
+// retried when the switch is off (the default).
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 1, Act.fail, plainJob, s);
+    assert(summary == "1 0 0", summary);
+    assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
+    summary = scriptedCommandRun([504], 1, Act.error, plainJob, s);
+    assert(summary == "1 0 0", summary);
+    assert(s.outcomeUnknown == 1 && s.errored == 0, format("%s", s));
+}
+
+// #84: failJob / throwError WITH a token after an unknown outcome are retried.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 2, Act.fail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.failed == 1 && s.outcomeUnknown == 0, format("%s", s));
+    summary = scriptedCommandRun([504], 2, Act.error, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.errored == 1, format("%s", s));
+}
+
+// #84: with `within-lease`, an unfenced failJob after an unknown outcome is
+// retried, and the retries stop at deadline - margin (job timeout 400 ms,
+// margin 200 ms, one attempt every 20-40 ms: the retry limit of 100 is never
+// reached).
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+    import std.algorithm.searching : canFind;
+    WorkerStats s;
+    immutable(int)[] all504;
+    foreach (_; 0 .. 100) all504 ~= 504;
+    auto summary = scriptedCommandRun(all504, 100, Act.fail, plainJob, s, [
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
+        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
+    ], (JobWorkerConfig c) => c.timeoutMs(400).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 200));
+    int commands;
+    import std.format : formattedRead;
+    auto rest = summary;
+    rest.formattedRead!"%d"(commands);
+    assert(commands > 1 && commands < 30, summary);
+    assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
+}
+
+// #84: an unknown outcome followed by a not-applied stop (504, then 503
+// past the lease bound) still counts as outcome unknown and warns once.
+unittest
+{
+    import camunda.retry : captureJobCommandLog, jobCommandLogLines;
+    import std.format : format;
+    jobCommandLogLines = null;
+    captureJobCommandLog = true;
+    scope (exit) captureJobCommandLog = false;
+    WorkerStats s;
+    immutable(int)[] script = [504];
+    foreach (_; 0 .. 99) script ~= 503;
+    auto summary = scriptedCommandRun(script, 100, Act.fail, plainJob, s, [
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "100",
+        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
+    ], (JobWorkerConfig c) => c.timeoutMs(400).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 200));
+    int commands;
+    import std.format : formattedRead;
+    auto rest = summary;
+    rest.formattedRead!"%d"(commands);
+    assert(commands > 1 && commands < 30, summary);
+    assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
+    assert(logLinesWith("failJob outcome unknown after") == 1, format("%s", jobCommandLogLines));
+    assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
+}
+
+// #84: retries exhausted give no failJob and exactly one warn log.
+unittest
+{
+    import camunda.retry : captureJobCommandLog, jobCommandLogLines;
+    import std.format : format;
+    jobCommandLogLines = null;
+    captureJobCommandLog = true;
+    scope (exit) captureJobCommandLog = false;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504, 504, 504, 504, 504], 5, Act.complete, plainJob, s);
+    assert(summary == "5 0 0", summary);
+    assert(s.outcomeUnknown == 1 && s.failed == 0, format("%s", s));
+    assert(logLinesWith("job 1: completeJob outcome unknown after 5 attempts") == 1, format("%s", jobCommandLogLines));
+    assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
+}
+
+// #84: a handler error still gives failJob.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([], 1, Act.raise, plainJob, s);
+    assert(summary == "1 0 0", summary);
+    assert(s.handlerExceptions == 1 && s.failed == 1, format("%s", s));
+}
+
+// #84: a job command the handler sends itself (by key, through the client)
+// carries the job's lease token and is retried by the same rule; when it
+// fails, the worker does not turn that into failJob.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 2, Act.clientComplete, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.left == 1 && s.failed == 0, format("%s", s));
+    summary = scriptedCommandRun([400], 1, Act.clientComplete, leasedJob, s);
+    assert(summary == "1 0 1", summary);
+    assert(s.failed == 0 && s.handlerExceptions == 0 && s.actionFailures == 1, format("%s", s));
+}
+
+// #84: a command sent through `Job` that ends done on a retry was
+// superseded, not applied: it counts in doneOnRetry only, not in failed.
+// One that saw an unknown outcome and then a definite failure counts as
+// outcomeUnknown, not actionFailures.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504, 409], 2, Act.jobFail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.doneOnRetry == 1 && s.failed == 0 && s.actionFailures == 0, format("%s", s));
+    summary = scriptedCommandRun([504, 404], 2, Act.jobFail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.doneOnRetry == 1 && s.failed == 0 && s.actionFailures == 0, format("%s", s));
+    summary = scriptedCommandRun([504, 400], 2, Act.jobFail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
+}
+
+// #84: a handler-issued command treated as done on a retry (404; 409 when
+// fenced) counts in doneOnRetry, once, like a dispatcher-issued one.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504, 404], 2, Act.clientComplete, plainJob, s);
+    assert(summary == "2 0 0", summary);
+    assert(s.doneOnRetry == 1 && s.left == 1 && s.actionFailures == 0, format("%s", s));
+    summary = scriptedCommandRun([503, 409], 2, Act.clientFail, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.doneOnRetry == 1 && s.left == 1 && s.actionFailures == 0, format("%s", s));
+}
+
+// #84: a handler-issued unfenced failJob whose outcome is unknown (504,
+// retries off) counts as outcome unknown, not as an action failure. (The
+// client warns on the handler thread, which the log capture cannot see.)
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 1, Act.clientFail, plainJob, s);
+    assert(summary == "1 0 0", summary);
+    assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0, format("%s", s));
+}
+
+// #84: `jobLeaseToken: null` is not a lease token (the job is unfenced).
+unittest
+{
+    assert(leaseTokenOf(ActivatedJobResult.fromJson(parseJSON(`{"jobKey":"1","jobLeaseToken":null}`))) is null);
+    assert(leaseTokenOf(ActivatedJobResult.fromJson(parseJSON(`{"jobKey":"1"}`))) is null);
+    assert(leaseTokenOf(ActivatedJobResult.fromJson(parseJSON(`{"jobKey":"1","jobLeaseToken":"t"}`))) == "t");
+}
+
+// #84: precedence of the unfenced retry switch: per worker, then explicit
+// client config, then environment, then the default `off`.
+unittest
+{
+    import camunda.config : CamundaConfig;
+    auto byDefault = CamundaConfig.fromMap(null).jobCommandRetry;
+    auto client = CamundaConfig.fromMap(["CAMUNDA_JOB_COMMAND_RETRY_UNFENCED": "within-lease",
+        "CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS": "700"]).jobCommandRetry;
+    auto plain = JobWorkerConfig.create("t");
+    assert(plain.effectiveJobCommandRetry(byDefault).unfencedFailAndError == UnfencedJobCommandRetry.off);
+    assert(plain.effectiveJobCommandRetry(client).unfencedFailAndError == UnfencedJobCommandRetry.withinLease);
+    assert(plain.effectiveJobCommandRetry(client).leaseMarginMs == 700);
+    auto own = JobWorkerConfig.create("t").jobCommandRetry(UnfencedJobCommandRetry.off, 50);
+    assert(own.effectiveJobCommandRetry(client).unfencedFailAndError == UnfencedJobCommandRetry.off);
+    assert(own.effectiveJobCommandRetry(client).leaseMarginMs == 50);
+    auto modeOnly = JobWorkerConfig.create("t").jobCommandRetry(UnfencedJobCommandRetry.withinLease);
+    assert(modeOnly.effectiveJobCommandRetry(byDefault).unfencedFailAndError == UnfencedJobCommandRetry.withinLease);
+    assert(modeOnly.effectiveJobCommandRetry(byDefault).leaseMarginMs == 2000);
 }
 
 version (unittest)
@@ -2122,6 +2827,21 @@ unittest
     assert(client.createJobWorker(JobWorkerConfig.create("t").maxJobs(maxSlots)).config.maxJobsActive == maxSlots);
     assertThrown!ConfigException(client.createJobWorker(JobWorkerConfig.create("t").maxJobs(maxSlots + 1)));
     assertThrown!ConfigException(client.createJobWorker(JobWorkerConfig.create("t").maxJobs(-1)));
+}
+
+// #84: a negative worker lease margin would let retries pass the lease
+// deadline; it is rejected like the client setting.
+unittest
+{
+    import std.exception : assertThrown;
+    import camunda.config : UnfencedJobCommandRetry;
+    auto client = CamundaClient.fromEnv(["CAMUNDA_REST_ADDRESS": "http://127.0.0.1:1"]);
+    auto cfg = JobWorkerConfig.create("t");
+    cfg.leaseMarginMs = -1000;
+    assertThrown!ConfigException(client.createJobWorker(cfg));
+    cfg.leaseMarginMs = 0;
+    assert(client.createJobWorker(cfg).config.effectiveJobCommandRetry(client.transport.config.jobCommandRetry)
+        .leaseMarginMs == 0);
 }
 
 version (unittest)
@@ -2584,11 +3304,15 @@ unittest
     worker.run(&stuckHandler, gate);
     stopper.join();
     assert(worker.control.get.abandoned);
+    // The detached handler's lease stays registered until it returns, so a
+    // late command of it never borrows a newer activation's token (#84).
+    assert(client.transport.jobLease("1").id != 0, "lease dropped under a running handler");
     auto again = spawn(&stopWhenCompleted, worker.control);
     worker.run(&slowActivationHandler);
     again.join();
     gate.put(1);
     sleepMs(100);
+    assert(client.transport.jobLease("1").id == 0, "detached handler kept its lease");
     const s = worker.stats;
     assert(!worker.control.get.abandoned, format("%s", s));
     assert(s.completed == 1, format("the restarted worker ran no job: %s", s));
@@ -2637,6 +3361,7 @@ version (unittest)
         port.put((cast(InternetAddress) listener.localAddress).port);
         Socket[] conns;
         string[] pending;
+        bool[] dead;
         string[] log;
         size_t next;
         int handedOut, completed;
@@ -2885,4 +3610,131 @@ unittest
     assert(a.length >= 3, format("%s", log));
     foreach (x; a) assert(x[0] == 8, format("LEGACY shrank the batch: %s", log));
     assert(a[1][1] - a[0][1] >= 50, format("%s", log));
+}
+
+// #84: a handler-issued, unfenced failJob follows the worker's job-command
+// retry setting, not the client's: worker within-lease over client off
+// retries after a 504; worker off over client within-lease does not.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([504], 2, Act.clientFail, plainJob, s, null,
+        (JobWorkerConfig c) => c.timeoutMs(60_000).jobCommandRetry(UnfencedJobCommandRetry.withinLease, 0));
+    assert(summary == "2 0 0", summary);
+    assert(s.left == 1, format("%s", s));
+    summary = scriptedCommandRun([504], 1, Act.clientFail, plainJob, s,
+        ["CAMUNDA_JOB_COMMAND_RETRY_UNFENCED": "within-lease"],
+        (JobWorkerConfig c) => c.jobCommandRetry(UnfencedJobCommandRetry.off));
+    assert(summary == "1 0 0", summary);
+}
+
+// #84: a transport failure after a job command was sent (the connection
+// closes without an answer) leaves the outcome unknown: the command may have
+// been applied. An unfenced failJob / throwError (retries off) is then not
+// sent again, and no failJob follows, whoever issued the command.
+unittest
+{
+    import std.format : format;
+    foreach (act; [Act.fail, Act.error, Act.clientFail])
+    {
+        WorkerStats s;
+        auto summary = scriptedCommandRun([0, 0, 0], 1, act, plainJob, s);
+        assert(summary == "1 0 0", format("%s: %s", act, summary));
+        assert(s.outcomeUnknown == 1 && s.actionFailures == 0 && s.failed == 0 && s.errored == 0
+            && s.handlerExceptions == 0, format("%s: %s", act, s));
+    }
+}
+
+// #84: a completeJob whose outcome is unknown after a transport failure is
+// retried (with and without a token) and no failJob follows.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([0], 2, Act.complete, plainJob, s);
+    assert(summary == "2 0 0", summary);
+    assert(s.completed == 1 && s.outcomeUnknown == 0 && s.failed == 0, format("%s", s));
+    summary = scriptedCommandRun([0], 2, Act.complete, leasedJob, s);
+    assert(summary == "2 0 2", summary);
+    assert(s.completed == 1 && s.outcomeUnknown == 0 && s.failed == 0, format("%s", s));
+}
+
+// #84: the lease deadline on an injected clock. With `within-lease`, an
+// unfenced failJob sent through the client after an unknown outcome is
+// retried only while `deadline - margin` lies ahead: every attempt is sent
+// before it, the retry that would land past it is never sent, and the
+// command ends as outcome unknown (no failJob follow-up).
+unittest
+{
+    import camunda.clock : TestClock;
+    import camunda.config : JobCommandRetryConfig;
+    import camunda.generated : JobKey;
+    import camunda.transport : CamundaOptions, JobLease, isUnknownJobCommandFailureFor, clearJobCommandFailures;
+    import std.conv : to;
+    import std.format : format, formattedRead;
+    immutable(int)[] all504;
+    foreach (_; 0 .. 200) all504 ~= 504;
+    foreach (fenced; [false, true])
+    {
+        auto port = Chan!int.make;
+        auto done = Chan!string.make;
+        auto quit = Chan!int.make;
+        auto server = spawn(&scriptedCommandServer, all504, 1_000, "failure", plainJob, port, done, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        auto clock = new TestClock(10_000);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "200",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "100",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "100",
+        ];
+        auto client = CamundaClient.create(o.withClock(clock));
+        enum deadline = 12_000, margin = 500, bound = deadline - margin;
+        JobLease lease;
+        if (fenced) lease.token = "tok-1";
+        lease.deadlineMs = deadline;
+        lease.hasCommandRetry = true;
+        lease.commandRetry.unfencedFailAndError = UnfencedJobCommandRetry.withinLease;
+        lease.commandRetry.leaseMarginMs = margin;
+        client.transport.registerJobLease("1", lease);
+        clearJobCommandFailures();
+        Exception err;
+        try client.failJob(JobKey.assumeExists("1"));
+        catch (Exception e) err = e;
+        assert(err !is null, "504s must not end as success");
+        quit.put(1);
+        server.join();
+        joined = true;
+        string summary;
+        done.take(summary);
+        int commands, others, tokens;
+        auto rest = summary;
+        rest.formattedRead!"%d %d %d"(commands, others, tokens);
+        assert(others == 0, "a follow-up command was sent: " ~ summary);
+        const sleeps = clock.sleeps;
+        // One sleep before each retry: attempt i is sent at 10_000 + sum(sleeps[0 .. i]).
+        assert(commands == sleeps.length + 1, format("%s %s", summary, sleeps));
+        long at = 10_000;
+        foreach (d; sleeps) at += d;
+        if (fenced)
+        {
+            // A token makes the retry idempotent: it is not bounded by the
+            // lease (#84 table) and runs until the attempts run out.
+            assert(commands == 200 && tokens == 200, summary);
+        }
+        else
+        {
+            assert(commands > 1, summary);
+            assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
+            assert(clock.nowMs < bound, format("%s", clock.nowMs));
+            assert(tokens == 0, summary);
+            assert(isUnknownJobCommandFailureFor(err, "1"), err.msg);
+        }
+    }
 }
