@@ -82,9 +82,13 @@ private final class Transfer
     /// The prereq callback stopped it: connection setup ran past the latest
     /// send time, so no request byte went out.
     bool sendDeadlineHit;
+    /// No prereq hook (libcurl before 7.80): connection setup was capped to
+    /// the time left before the latest send time instead.
+    bool connectCapped;
 }
 
 version (unittest) private shared long prereqDelayMs; // test hook: slow connection setup
+version (unittest) private shared bool forceNoPrereq; // test hook: behave like libcurl < 7.80
 
 /// libcurl's prereq callback: runs once the connection is set up (new or
 /// reused), right before the request is sent. Aborts a request whose latest
@@ -351,11 +355,27 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     // No silent re-send on a reused connection (see `WireRequest.freshConnection`).
     if (req.freshConnection) curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
     // The latest send time is checked again once the connection is set up,
-    // right before the request goes out. libcurl before 7.80 lacks the
-    // hook: there the check before the transfer starts is the last one.
-    if (req.sendBeforeMonoMs != long.max
-        && curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, &onPrereq) == 0)
-        curl_easy_setopt(e, cast(CurlOption) curlOptPrereqData, cast(void*) t);
+    // right before the request goes out. libcurl before 7.80 lacks that
+    // hook: there connection setup (DNS, TCP, TLS) is capped to the time
+    // left, so it cannot run past the latest send time (fail closed).
+    if (req.sendBeforeMonoMs != long.max)
+    {
+        bool hooked;
+        version (unittest) { import core.atomic : atomicLoad; const skipHook = atomicLoad(forceNoPrereq); }
+        else enum skipHook = false;
+        if (!skipHook
+            && curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, &onPrereq) == 0)
+            hooked = curl_easy_setopt(e, cast(CurlOption) curlOptPrereqData, cast(void*) t) == 0;
+        if (!hooked)
+        {
+            if (!skipHook) curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
+            const left = req.sendBeforeMonoMs - monoNowMs;
+            if (left <= 0) { failed = sendDeadlineResult(t.sub); spare ~= e; t.easy = null; return false; }
+            if (left < req.timeoutMs)
+                curl_easy_setopt(e, CurlOption.connecttimeout_ms, cast(c_long) left);
+            t.connectCapped = true;
+        }
+    }
 
     // TLS.
     if (req.caPath.length) str(CurlOption.cainfo, req.caPath);
@@ -462,6 +482,14 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     c_long status, opened;
     curl_easy_getinfo(t.easy, CurlInfo.response_code, &status);
     curl_easy_getinfo(t.easy, CurlInfo.num_connects, &opened);
+    // Capped connection setup timed out before any request byte was sent.
+    if (code == 28 /* CURLE_OPERATION_TIMEDOUT */ && t.connectCapped
+        && t.sub.sendDeadlinePassed(monoNowMs))
+    {
+        double pretransfer = 0;
+        curl_easy_getinfo(t.easy, CurlInfo.pretransfer_time, &pretransfer);
+        if (pretransfer <= 0) t.sendDeadlineHit = true;
+    }
     connects = opened;
     curl_multi_remove_handle(multi, t.easy);
     curl_slist_free_all(cast(curl_slist*) t.headers);
@@ -551,10 +579,52 @@ unittest
     assert(r.tag == 7 && r.notSent, r.error);
     assert(collectException!SendDeadlineException(r.get) !is null);
 
-    // The connection was made, but nothing was written to it.
+    // The connection was made (unless the I/O thread already saw the
+    // deadline pass before starting), but nothing was written to it.
+    // Bounded wait: a request rejected before connecting opens no connection.
+    import std.socket : SocketSet;
+    auto ready = new SocketSet;
+    ready.add(listener);
+    if (Socket.select(ready, null, null, dur!"msecs"(1_000)) <= 0) return;
     Socket conn = listener.accept();
     scope (exit) conn.close();
     conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(500));
     ubyte[64] buf;
     assert(conn.receive(buf[]) <= 0, "a request byte was sent after the latest send time");
+}
+
+// Without the prereq hook (libcurl before 7.80), connection setup is capped
+// to the time left before the latest send time: a TLS handshake that never
+// completes ends as `notSent`, not as a network error after the cutoff.
+unittest
+{
+    import core.atomic : atomicStore;
+    import std.conv : to;
+    import std.exception : collectException;
+    import std.socket : InternetAddress, TcpSocket;
+    import camunda.errors : SendDeadlineException;
+    import camunda.http : ChanSink, HttpEngine, HttpRequest, HttpResult;
+    import camunda.safeio : Chan;
+
+    auto listener = new TcpSocket; // accepts TCP, never answers the TLS handshake
+    scope (exit) listener.close();
+    listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+    listener.listen(1);
+    const port = (cast(InternetAddress) listener.localAddress).port;
+
+    atomicStore(forceNoPrereq, true);
+    scope (exit) atomicStore(forceNoPrereq, false);
+    auto engine = new HttpEngine(1);
+    auto results = Chan!HttpResult.make;
+    HttpRequest req;
+    req.method = "POST";
+    req.url = "https://127.0.0.1:" ~ port.to!string ~ "/v2/jobs/1/completion";
+    req.body_ = "{}";
+    req.timeoutMs = 5_000;
+    req.sendBeforeMonoMs = monoNowMs + 200;
+    engine.submit(req, ChanSink.of(results), 8);
+    HttpResult r;
+    results.take(r);
+    assert(r.tag == 8 && r.notSent, r.error);
+    assert(collectException!SendDeadlineException(r.get) !is null);
 }
