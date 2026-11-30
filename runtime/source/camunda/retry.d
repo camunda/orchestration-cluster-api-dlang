@@ -127,6 +127,20 @@ bool jobCommandRetryAllowedAt(JobCommandKind kind, bool fenced, bool unknownSeen
     return d.action == RetryAction.retry;
 }
 
+/// The latest send time (exclusive) of a job-command retry per
+/// `jobCommandRetryAllowedAt`: `long.max` when it is not bounded,
+/// `long.min` when it may not be sent at all. Enforced at the last moment
+/// before the bytes go out (after authentication and any wait for a
+/// connection), so a retry that was due in time is still not sent late.
+long jobCommandSendBeforeMs(JobCommandKind kind, bool fenced, bool unknownSeen,
+    const ref JobCommandRetryConfig cfg, long leaseDeadlineMs)
+{
+    if (!unknownSeen || kind == JobCommandKind.complete || fenced) return long.max;
+    if (cfg.unfencedFailAndError != UnfencedJobCommandRetry.withinLease) return long.min;
+    if (leaseDeadlineMs == long.max) return long.min;
+    return leaseDeadlineMs - cfg.leaseMarginMs;
+}
+
 /// Whether a failure of a job command's retry (attempt 2 or later) means
 /// the command is done: 404 (the first attempt landed, or the job is gone),
 /// or 409 on a fenced command (the job was re-activated: the token is
@@ -216,6 +230,27 @@ unittest
     assert(unknownOutcomeMessage("1", JobCommandKind.fail, 1).canFind("unfenced, outside the lease bound"));
     auto m = unknownOutcomeMessage("1", JobCommandKind.complete, 1, "the client is closing");
     assert(m.canFind("(the client is closing)") && !m.canFind("unfenced"), m);
+}
+
+/// The reason an unknown-outcome warning gives when `e` is a retry that was
+/// not sent because this libcurl cannot enforce a latest send time (before
+/// 7.80), else null. The fix is a libcurl upgrade, not a larger lease window.
+string sendHookMissingReason(Exception e)
+{
+    import camunda.http : sendHookMissingError;
+    if (auto s = cast(SendDeadlineException) e)
+        if (s.msg == sendHookMissingError)
+            return "libcurl older than 7.80 cannot bound a retry's send time; upgrade libcurl";
+    return null;
+}
+
+unittest
+{
+    import camunda.http : sendHookMissingError;
+    import std.algorithm.searching : canFind;
+    assert(sendHookMissingReason(new SendDeadlineException(sendHookMissingError)).canFind("upgrade libcurl"));
+    assert(sendHookMissingReason(new SendDeadlineException("not sent: the latest send time passed")) is null);
+    assert(sendHookMissingReason(null) is null);
 }
 
 /// The reason an unknown-outcome warning gives when `e` stopped a retry
