@@ -131,6 +131,59 @@ unittest
     assert(legacySendCap(1_000, 1_001, 5_000).reject);
 }
 
+/// What `applyLegacySendCap` decided.
+enum LegacyStart
+{
+    send,   /// send with the unchanged timeouts
+    capped, /// send with both timeouts clamped to the time left
+    reject, /// do not send: past the latest send time, or the clamp failed
+}
+
+/// Enforces the latest send time without the prereq hook. Reads `now`
+/// once: call it right before the transfer is added to libcurl, so
+/// libcurl's timer starts as close as possible to the reading. `capped`
+/// means both timeouts must be clamped to `limitMs` before sending; pass
+/// whether that worked to `clampOutcome`.
+LegacyStart applyLegacySendCap(Now)(long sendBeforeMs, long timeoutMs, scope Now now,
+    out long limitMs)
+{
+    const cap = legacySendCap(sendBeforeMs, now(), timeoutMs);
+    limitMs = cap.limitMs;
+    if (cap.reject) return LegacyStart.reject;
+    return cap.capped ? LegacyStart.capped : LegacyStart.send;
+}
+
+/// Fails closed: if the clamp could not be set, libcurl could run past the
+/// latest send time, so the request is not sent.
+LegacyStart clampOutcome(bool clamped) pure nothrow @nogc
+{
+    return clamped ? LegacyStart.capped : LegacyStart.reject;
+}
+
+// Deterministic, on a fake clock: the clock is read when the cap is
+// applied (not earlier), and a failing clamp is not sent.
+unittest
+{
+    long clock = 900;
+    long now() { return clock; }
+    long limit;
+    // Time passes between preparing the request and applying the cap: the
+    // clamp uses the later reading.
+    clock = 950;
+    assert(applyLegacySendCap(1_000, 5_000, &now, limit) == LegacyStart.capped);
+    assert(limit == 50);
+    // Past the cutoff by the time the cap is applied: not sent.
+    clock = 1_000;
+    assert(applyLegacySendCap(1_000, 5_000, &now, limit) == LegacyStart.reject);
+    // No clamp needed.
+    clock = 900;
+    assert(applyLegacySendCap(10_000, 5_000, &now, limit) == LegacyStart.send);
+    assert(limit == 5_000);
+    // The clamp fails: fail closed.
+    assert(clampOutcome(false) == LegacyStart.reject);
+    assert(clampOutcome(true) == LegacyStart.capped);
+}
+
 /// libcurl's prereq callback: runs once the connection is set up (new or
 /// reused), right before the request is sent. Aborts a request whose latest
 /// send time passed during connection setup (DNS, TCP, TLS).
@@ -345,7 +398,7 @@ private Done[] step(CURLM* multi, int timeoutMs) @trusted
 private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult failed) @trusted
 {
     import etc.c.curl : CurlOption, curl_easy_init, curl_easy_setopt, curl_multi_add_handle,
-        curl_slist, curl_slist_append;
+        curl_slist, curl_slist_append, curl_slist_free_all;
     import std.string : toStringz;
     import std.uni : toLower;
     const req = &t.sub.req;
@@ -399,6 +452,7 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     // right before the request goes out. libcurl before 7.80 lacks that
     // hook: there connection setup (DNS, TCP, TLS) is capped to the time
     // left, so it cannot run past the latest send time (fail closed).
+    bool legacyCap;
     if (req.sendBeforeMonoMs != long.max)
     {
         bool hooked;
@@ -415,12 +469,7 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
                 import core.atomic : atomicStore;
                 atomicStore(prereqUnsupported, true);
             }
-            const cap = legacySendCap(req.sendBeforeMonoMs, monoNowMs, req.timeoutMs);
-            if (cap.reject) { failed = sendDeadlineResult(t.sub); spare ~= e; t.easy = null; return false; }
-            if (cap.capped)
-                t.connectCapped =
-                    curl_easy_setopt(e, CurlOption.timeout_ms, cast(c_long) cap.limitMs) == 0
-                    && curl_easy_setopt(e, CurlOption.connecttimeout_ms, cast(c_long) cap.limitMs) == 0;
+            legacyCap = true; // applied right before the handle is added
         }
     }
 
@@ -502,6 +551,26 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     foreach (l; lines) list = curl_slist_append(list, l.toStringz);
     t.headers = list;
     curl_easy_setopt(e, CurlOption.httpheader, list);
+    if (legacyCap)
+    {
+        // The clock is read here, right before the handle is added, so the
+        // time spent on the settings above is not given to libcurl.
+        long limit;
+        auto step = applyLegacySendCap(req.sendBeforeMonoMs, req.timeoutMs, () => monoNowMs, limit);
+        if (step == LegacyStart.capped)
+            step = clampOutcome(curl_easy_setopt(e, CurlOption.timeout_ms, cast(c_long) limit) == 0
+                && curl_easy_setopt(e, CurlOption.connecttimeout_ms, cast(c_long) limit) == 0);
+        if (step == LegacyStart.reject)
+        {
+            failed = sendDeadlineResult(t.sub);
+            curl_slist_free_all(list);
+            t.headers = null;
+            spare ~= e;
+            t.easy = null;
+            return false;
+        }
+        t.connectCapped = step == LegacyStart.capped;
+    }
     curl_multi_add_handle(multi, e);
     return true;
 }
