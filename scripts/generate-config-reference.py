@@ -81,6 +81,11 @@ CONFIG_REFERENCE: list[tuple[str, str, str]] = [
     ("CAMUNDA_WORKER_NAME", "d-sdk-worker", "Default worker name reported when activating jobs."),
     ("CAMUNDA_WORKER_STARTUP_JITTER_MAX_SECONDS", "0",
      "Maximum random startup delay before the first poll, in seconds."),
+    ("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED", "off",
+     "`off` or `within-lease`: whether `failJob` / `throwError` without a job lease token are retried "
+     "after an unknown outcome, until the job's deadline minus the margin (see \"Retries for job commands\")."),
+    ("CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS", "2000",
+     "With `within-lease`, stop retrying this many milliseconds before the job's deadline."),
     ("CAMUNDA_MTLS_CERT", "", "Inline PEM client certificate."),
     ("CAMUNDA_MTLS_KEY", "", "Inline PEM client private key."),
     ("CAMUNDA_MTLS_CA", "", "Inline PEM CA bundle."),

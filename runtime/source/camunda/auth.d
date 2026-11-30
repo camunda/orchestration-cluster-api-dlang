@@ -78,8 +78,9 @@ unittest
     try new FileCacheIo().write(dir ~ "/target", "{}");
     catch (Exception) threw = true;
     assert(threw, "rename onto a non-empty directory did not fail");
+    import std.path : baseName;
     foreach (e; dirEntries(dir, SpanMode.shallow))
-        assert(e.name == dir ~ "/target", "temp file left behind: " ~ e.name);
+        assert(baseName(e.name) == "target", "temp file left behind: " ~ e.name);
 }
 
 private struct DiskReadResult
