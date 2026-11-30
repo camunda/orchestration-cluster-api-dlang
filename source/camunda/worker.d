@@ -391,6 +391,9 @@ final class JobWorker
     private enum long backoffMaxMs = 5_000;
     /// The tag of the activation request; commands get 1, 2, ...
     private enum long activationTag = 0;
+    /// Tests only: a fixed command retry delay instead of the jittered
+    /// backoff, so a retry's due time is deterministic.
+    version (unittest) private long fixedRetryDelayMs = -1;
 
     this(CamundaClient client, JobWorkerConfig config)
     {
@@ -678,7 +681,9 @@ final class JobWorker
                     {
                         // Like the blocking path, only a command given up
                         // on counts as backpressure.
-                        pending.dueMs = clock.nowMs + backoffDelayMs(retry, pending.attempts - 1);
+                        long delay = backoffDelayMs(retry, pending.attempts - 1);
+                        version (unittest) if (fixedRetryDelayMs >= 0) delay = fixedRetryDelayMs;
+                        pending.dueMs = clock.nowMs + delay;
                         retrying[ev.http.tag] = pending;
                     }
                     else
@@ -701,8 +706,12 @@ final class JobWorker
             Event ev;
             while (events.tryTake(ev)) handle(ev);
             const now = clock.nowMs;
+            // No retry is sent once the shutdown deadline is reached: the
+            // timeout below reports it as not applied, never as sent.
+            const pastDeadline = (ctl.stopping || fatal !is null) && stopDeadlineMs != long.max
+                && now >= stopDeadlineMs;
             foreach (tag; retrying.keys)
-                if (retrying[tag].dueMs <= now)
+                if (!pastDeadline && retrying[tag].dueMs <= now)
                 {
                     auto p = retrying[tag];
                     retrying.remove(tag);
@@ -1510,7 +1519,7 @@ version (unittest)
     /// Returns the server's completion and failure request counts, read a
     /// moment after the worker settled, and the worker's stats.
     private string scriptedCompletionRun(immutable(int)[] statuses, int settle, out WorkerStats stats,
-        long shutdownMs = 0, string retryDelayMs = "1")
+        long shutdownMs = 0, long fixedRetryMs = -1)
     {
         import std.conv : to;
         auto port = Chan!int.make;
@@ -1526,12 +1535,13 @@ version (unittest)
             "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
             "CAMUNDA_AUTH_STRATEGY": "NONE",
             "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "5",
-            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": retryDelayMs,
-            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": retryDelayMs == "1" ? "5" : retryDelayMs,
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "1",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "5",
         ]);
         auto worker = client.createJobWorker(JobWorkerConfig.create("t").maxJobs(1).threads(1)
             .shutdownTimeout(shutdownMs));
         worker.config.pollIntervalMs = 10;
+        worker.fixedRetryDelayMs = fixedRetryMs;
         auto stopper = spawn(&stopWhenDone, done, relay, worker.control);
         worker.run(&completeHandler, 0);
         stopper.join();
@@ -1585,11 +1595,12 @@ unittest
 
 // Shutdown while a not-applied command waits for its retry: the retry is not
 // sent after the timeout, and the command is recorded once as not applied.
+// The retry delay is fixed far past the timeout, so it cannot fire first.
 unittest
 {
     import std.format : format;
     WorkerStats s;
-    auto summary = scriptedCompletionRun([503], 1, s, 200, "60000");
+    auto summary = scriptedCompletionRun([503], 1, s, 200, 60_000);
     assert(summary == "1 0", summary);
     assert(s.actionFailures == 1 && s.outcomeUnknown == 0 && s.unaccounted == 0
         && s.completed == 0 && s.failed == 0, format("%s", s));
