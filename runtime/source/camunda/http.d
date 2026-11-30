@@ -872,6 +872,7 @@ final class HttpEngine
                     req.timeoutMs = left;
                     r.response = winHttpPerform(req);
                 }
+                catch (SendDeadlineException ex) r = sendDeadlineResult(s);
                 catch (NetworkException ex) r.error = ex.msg;
                 catch (Exception ex)
                 {
