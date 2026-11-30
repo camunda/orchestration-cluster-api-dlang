@@ -1,3 +1,15 @@
+# [11.0.0-alpha.29](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.28...v11.0.0-alpha.29) (2026-11-30)
+
+
+### Bug Fixes
+
+* **gen:** regenerate artifacts ([f8cf167](https://github.com/camunda/orchestration-cluster-api-dlang/commit/f8cf167e10e9ce4527522215c6a6965dce19f885))
+
+
+### Features
+
+* replay the contract kernel and call it from the SDK ([#102](https://github.com/camunda/orchestration-cluster-api-dlang/issues/102)) ([19521a9](https://github.com/camunda/orchestration-cluster-api-dlang/commit/19521a99d142a6816783602a585233a32437e325))
+
 # [11.0.0-alpha.28](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.27...v11.0.0-alpha.28) (2026-11-30)
 
 
