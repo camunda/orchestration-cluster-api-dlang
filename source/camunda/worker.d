@@ -867,9 +867,10 @@ final class JobWorker
                     auto p = retrying[tag];
                     retrying.remove(tag);
                     // Re-check the lease bound at dispatch: a late loop
-                    // must not send an unfenced retry past it.
+                    // must not send an unfenced retry past it. Read the
+                    // clock per retry: earlier sends in this batch take time.
                     if (!jobCommandRetryAllowedAt(commandKind(p.command.kind), p.command.fenced,
-                            p.unknownSeen, commandRetry, now, p.deadlineMs))
+                            p.unknownSeen, commandRetry, clock.nowMs, p.deadlineMs))
                     {
                         jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
                             commandKind(p.command.kind), p.attempts));
