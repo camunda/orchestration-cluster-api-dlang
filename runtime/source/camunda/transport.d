@@ -844,8 +844,6 @@ unittest
     assert(jobCommandKind("/jobs/1/completion") == JobCommandKind.complete);
 }
 
-/// Log a job command treated as done on a retry: 404 at debug, 409
-/// (stale lease token: superseded) at info.
 /// Whether `e` is a 404 on the first attempt: the job was gone before the
 /// command was sent (a 404 on a retry is "done on retry" instead).
 bool isFirstAttemptNotFound(Exception e, uint attempt)
@@ -872,6 +870,8 @@ unittest
     assert(jobNotFoundMessage("7", JobCommandKind.fail).canFind("job not found"));
 }
 
+/// Log a job command treated as done on a retry: 404 at debug, 409
+/// (stale lease token: superseded) at info.
 void logDoneOnRetry(LogLevel configured, string jobKey, JobCommandKind kind, Exception e)
 {
     static immutable names = ["completeJob", "failJob", "throwError"];
