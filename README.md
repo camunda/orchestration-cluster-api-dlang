@@ -384,6 +384,12 @@ limit. Their outcome:
   re-activated") and counts `worker.stats.outcomeUnknown`. A 404 on a first
   attempt is logged as "job not found" and counted in
   `worker.stats.actionFailures`.
+- **A definite failure** (a 4xx other than 404, 408, 409 and 429, such as 400 or
+  403): the engine rejected the command, so it is not retried and no
+  `failJob` follows. One warning is logged with the job key, the command
+  and the status ("job <key>: <command> rejected with HTTP <status> (not
+  applied, not retried); the job will time out and be re-activated"), and
+  `worker.stats.actionFailures` is counted.
 
 `failJob` is only for errors thrown by **your handler's own code**. When a
 job command the SDK sends for the handler's job fails (including one the
@@ -397,19 +403,30 @@ outcome.** `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` (or
 
 - `off` (default): not retried. Jobs activated without `withLease` are
   unfenced, so by default their `failJob` behaviour is unchanged.
-- `within-lease`: retried, but only while this worker can still hold the
-  job: up to its deadline minus `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS`
-  (default 2000). Before the deadline no other worker can hold the job, so
-  a retry that lands only brings its re-activation forward; after it, the
-  risk above applies, so the retries stop there. Direct client calls retry
-  this way only for a job the client's worker activated (its deadline is
-  known).
+- `within-lease`: retried, but only up to the job's deadline minus
+  `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS` (default 2000). The deadline
+  is the earlier of the engine's `deadline` and activation sent + job
+  timeout. Direct client calls retry this way only for a job the client's
+  worker activated (its deadline is known). The latest send time is
+  checked again right before the request goes out, using libcurl's
+  pre-request hook (libcurl 7.80 or later). With an older libcurl these
+  retries are not sent at all: the command ends as not sent.
+
+**`within-lease` cannot guarantee exclusive ownership of the job.** Without
+a lease token the engine does not check which activation a command belongs
+to, so nothing stops an unfenced retry from landing on another worker's
+activation. The deadline and margin are a local estimate only: the request
+can sit in a proxy or the network past the deadline, the engine can time
+the job out early or a clock can drift, and then the retry fails or
+error-throws a job another worker now holds. The margin makes this less
+likely; it does not rule it out. If you need that guarantee, activate
+with `withLease` (fenced commands are rejected with 409 once the job is
+re-activated) or keep the switch `off`.
 
 The trade-off: `within-lease` gets a failed job (and its retry count and
 backoff, or its BPMN error) to the engine sooner after a transient outage,
-at the cost of relying on the job's deadline and the margin to keep a late
-retry off another worker's activation; `off` never risks that, and leaves
-the job to time out instead. Precedence: the worker's own setting, then the
+at the risk above; `off` never takes that risk, and leaves the job to time
+out instead. Precedence: the worker's own setting, then the
 client's explicit configuration (`CamundaOptions` / `fromEnv(overrides)`),
 then the environment, then `off`.
 
@@ -489,7 +506,7 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_WORKER_REQUEST_TIMEOUT` | `10000` | Default long-poll request timeout, in milliseconds. |
 | `CAMUNDA_WORKER_NAME` | `d-sdk-worker` | Default worker name reported when activating jobs. |
 | `CAMUNDA_WORKER_STARTUP_JITTER_MAX_SECONDS` | `0` | Maximum random startup delay before the first poll, in seconds. |
-| `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` | `off` | `off` or `within-lease`: whether `failJob` / `throwError` without a job lease token are retried after an unknown outcome, until the job's deadline minus the margin (see "Retries for job commands"). |
+| `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` | `off` | `off` or `within-lease`: whether `failJob` / `throwError` without a job lease token are retried after an unknown outcome, until the job's deadline minus the margin. `within-lease` cannot guarantee exclusive ownership of the job (see "Retries for job commands"). |
 | `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS` | `2000` | With `within-lease`, stop retrying this many milliseconds before the job's deadline. |
 | `CAMUNDA_MTLS_CERT` | — | Inline PEM client certificate. |
 | `CAMUNDA_MTLS_KEY` | — | Inline PEM client private key. |

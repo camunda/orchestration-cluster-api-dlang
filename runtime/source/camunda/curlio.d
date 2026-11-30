@@ -33,6 +33,8 @@ private extern (C) @system nothrow @nogc
 private enum : int { curlOptSslCertBlob = 40_291, curlOptSslKeyBlob = 40_292, curlOptCaInfoBlob = 40_309 }
 // CURLOPT_POSTFIELDSIZE_LARGE, CURLOPT_COPYPOSTFIELDS.
 private enum : int { curlOptPostFieldSizeLarge = 30_120, curlOptCopyPostFields = 10_165 }
+// libcurl >= 7.80: CURLOPT_PREREQFUNCTION, CURLOPT_PREREQDATA.
+private enum : int { curlOptPrereqFunction = 20_312, curlOptPrereqData = 10_313 }
 
 /// `struct curl_blob`; CURL_BLOB_COPY makes libcurl keep its own copy.
 private struct CurlBlob
@@ -77,6 +79,36 @@ private final class Transfer
     ubyte[] body_;
     string contentType;
     char[256] errorBuffer; // CURL_ERROR_SIZE
+    /// The prereq callback stopped it: connection setup ran past the latest
+    /// send time, so no request byte went out.
+    bool sendDeadlineHit;
+}
+
+version (unittest) private shared long prereqDelayMs; // test hook: slow connection setup
+
+
+/// libcurl's prereq callback: runs once the connection is set up (new or
+/// reused), right before the request is sent. Aborts a request whose latest
+/// send time passed during connection setup (DNS, TCP, TLS).
+/// `@trusted`: `data` is the `Transfer` registered with CURLOPT_PREREQDATA,
+/// kept alive in `active` for the whole transfer; the address strings are
+/// not read.
+private extern (C) int onPrereq(void* data, char* primaryIp, char* localIp, int primaryPort,
+    int localPort) @trusted nothrow
+{
+    version (unittest)
+    {
+        import core.atomic : atomicLoad;
+        import camunda.safeio : sleepMs;
+        if (const d = atomicLoad(prereqDelayMs)) try sleepMs(d); catch (Exception) {}
+    }
+    auto t = cast(Transfer) data;
+    bool late = true; // fail closed: a clock that can't be read means "too late"
+    try late = t.sub.sendDeadlinePassed(monoNowMs);
+    catch (Exception) {}
+    if (!late) return 0; // CURL_PREREQFUNC_OK
+    t.sendDeadlineHit = true;
+    return 1; // CURL_PREREQFUNC_ABORT
 }
 
 /// libcurl's write callback: append the body chunk.
@@ -156,6 +188,14 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
             if (!w.req.longPoll && ordinary >= engine.maxConnections)
             {
                 later ~= w;
+                continue;
+            }
+            // Checked last, right before the transfer starts: a request
+            // that waited for a slot past its latest send time is not sent.
+            if (w.sendDeadlinePassed(monoNowMs))
+            {
+                engine.counted(0);
+                deliver(w, sendDeadlineResult(w));
                 continue;
             }
             auto t = new Transfer;
@@ -311,6 +351,34 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     curl_easy_setopt(e, CurlOption.connecttimeout_ms, cast(c_long) req.timeoutMs);
     // No silent re-send on a reused connection (see `WireRequest.freshConnection`).
     if (req.freshConnection) curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
+    // The latest send time is checked again once the connection is set up,
+    // right before the request goes out. libcurl before 7.80 lacks that
+    // hook, and no relative timeout is an absolute pre-send guard there, so
+    // a bounded request is not sent at all (fail closed): the job-command
+    // retry ends as `notSent`.
+    if (req.sendBeforeMonoMs != long.max)
+    {
+        bool hooked;
+        import camunda.http : currentSendHookMode, SendHookMode;
+        const mode = currentSendHookMode();
+        const skipHook = mode == SendHookMode.missing;
+        if (!skipHook
+            && curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, &onPrereq) == 0)
+            hooked = curl_easy_setopt(e, cast(CurlOption) curlOptPrereqData, cast(void*) t) == 0;
+        if (!hooked && mode == SendHookMode.emulated)
+        {
+            // Test-only emulation: the start-time check above already ran.
+            if (!skipHook) curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
+        }
+        else if (!hooked)
+        {
+            if (!skipHook) curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
+            failed = sendHookMissingResult(t.sub);
+            spare ~= e;
+            t.easy = null;
+            return false;
+        }
+    }
 
     // TLS.
     if (req.caPath.length) str(CurlOption.cainfo, req.caPath);
@@ -423,6 +491,8 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     t.headers = null;
     recycle(spare, t.easy);
     t.easy = null;
+    if (code != 0 && t.sendDeadlineHit)
+        return sendDeadlineResult(t.sub);
     if (code != 0)
     {
         const detail = fromStringz(t.errorBuffer.ptr);
@@ -466,4 +536,100 @@ private void freeAll(CURLM* multi, CURL*[] spare) @trusted
     import etc.c.curl : curl_easy_cleanup, curl_multi_cleanup;
     foreach (e; spare) curl_easy_cleanup(e);
     curl_multi_cleanup(multi);
+}
+
+// A request whose latest send time passes during connection setup (after
+// it was admitted to libcurl) is not sent: no byte reaches the server, and
+// the result is `notSent`, not a network error.
+unittest
+{
+    import core.atomic : atomicStore;
+    import core.time : dur;
+    import std.conv : to;
+    import std.exception : collectException;
+    import std.socket : InternetAddress, Socket, SocketOptionLevel, SocketOption, TcpSocket;
+    import camunda.errors : SendDeadlineException;
+    import camunda.http : ChanSink, HttpEngine, HttpRequest, HttpResult;
+    import camunda.safeio : Chan;
+
+    auto listener = new TcpSocket;
+    scope (exit) listener.close();
+    listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+    listener.listen(1);
+    const port = (cast(InternetAddress) listener.localAddress).port;
+
+    atomicStore(prereqDelayMs, 300L);
+    scope (exit) atomicStore(prereqDelayMs, 0L);
+    auto engine = new HttpEngine(1);
+    auto results = Chan!HttpResult.make;
+    HttpRequest req;
+    req.method = "POST";
+    req.url = "http://127.0.0.1:" ~ port.to!string ~ "/v2/jobs/1/completion";
+    req.body_ = "{}";
+    req.timeoutMs = 5_000;
+    req.sendBeforeMonoMs = monoNowMs + 100;
+    engine.submit(req, ChanSink.of(results), 7);
+    HttpResult r;
+    results.take(r);
+    // With the prereq hook the callback stops it; without it (libcurl
+    // before 7.80) the bounded request is never started. Both are `notSent`.
+    assert(r.tag == 7 && r.notSent, r.error);
+    assert(collectException!SendDeadlineException(r.get) !is null);
+
+    // The connection was made (unless the I/O thread already saw the
+    // deadline pass before starting), but nothing was written to it.
+    // Bounded wait: a request rejected before connecting opens no connection.
+    import std.socket : SocketSet;
+    auto ready = new SocketSet;
+    ready.add(listener);
+    if (Socket.select(ready, null, null, dur!"msecs"(1_000)) <= 0) return;
+    Socket conn = listener.accept();
+    scope (exit) conn.close();
+    conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(500));
+    ubyte[64] buf;
+    assert(conn.receive(buf[]) <= 0, "a request byte was sent after the latest send time");
+}
+
+// Without the prereq hook (libcurl before 7.80) a request with a latest send
+// time is never started, whatever time is left: no request byte goes out
+// and it ends as `notSent`.
+unittest
+{
+    import core.atomic : atomicStore;
+    import std.conv : to;
+    import std.exception : collectException;
+    import std.socket : InternetAddress, TcpSocket;
+    import camunda.errors : SendDeadlineException;
+    import camunda.http : ChanSink, HttpEngine, HttpRequest, HttpResult, sendDeadlineEnforceable,
+        sendHookMissingError, sendHookMode, SendHookMode;
+    import camunda.safeio : Chan;
+
+    auto listener = new TcpSocket; // accepts TCP, never answers the TLS handshake
+    scope (exit) listener.close();
+    listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+    listener.listen(1);
+    const port = (cast(InternetAddress) listener.localAddress).port;
+
+    atomicStore(sendHookMode, cast(int) SendHookMode.missing);
+    scope (exit) atomicStore(sendHookMode, cast(int) SendHookMode.detect);
+    auto engine = new HttpEngine(1);
+    auto results = Chan!HttpResult.make;
+    HttpRequest req;
+    req.method = "POST";
+    req.url = "https://127.0.0.1:" ~ port.to!string ~ "/v2/jobs/1/completion";
+    req.body_ = "{}";
+    req.timeoutMs = 5_000;
+    foreach (i, offset; [60_000L, 200L, -1L])
+    {
+        req.sendBeforeMonoMs = monoNowMs + offset;
+        engine.submit(req, ChanSink.of(results), cast(long) i);
+        HttpResult r;
+        results.take(r);
+        assert(r.tag == i && r.notSent, r.error);
+        // The reason names the missing hook, not a passed send time.
+        // (Already past when the I/O thread starts it: that reason wins.)
+        assert(offset < 0 || r.error == sendHookMissingError, r.error);
+        assert(collectException!SendDeadlineException(r.get) !is null);
+    }
+    assert(!sendDeadlineEnforceable());
 }

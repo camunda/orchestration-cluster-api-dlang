@@ -48,6 +48,9 @@ struct HttpRequest
     /// Send on a new connection, never a reused one: see
     /// `WireRequest.freshConnection`.
     bool freshConnection;
+    /// Do not send at or after this `monoNowMs` instant: see
+    /// `WireRequest.sendBeforeMonoMs`.
+    long sendBeforeMonoMs = long.max;
 }
 
 struct HttpResponse
@@ -178,6 +181,72 @@ private string[] missingInlinePemSupport(string sslVersion, uint versionNum,
     return missing;
 }
 
+/// The running libcurl's TLS backend and version number. Must run after
+/// `curlGlobalInitOnce`.
+version (Windows) {} else
+private auto curlVersionProbe()
+{
+    import etc.c.curl : CURLVERSION_NOW, curl_version_info;
+    import std.string : fromStringz;
+    static struct Probe { string ssl; uint num; }
+    // `@trusted`: `curl_version_info` returns a pointer to libcurl's own
+    // static, never-freed info struct; `ssl_version` is a static
+    // NUL-terminated string and `version_num` a plain integer. All read-only.
+    return () @trusted {
+        auto i = curl_version_info(CURLVERSION_NOW);
+        return i is null ? Probe("", 0)
+            : Probe(i.ssl_version is null ? "" : fromStringz(i.ssl_version).idup, i.version_num);
+    }();
+}
+
+/// Test seam for the libcurl pre-send hook, so tests of both behaviours run
+/// the same on every libcurl. Never set outside tests.
+package enum SendHookMode : int
+{
+    detect = 0,    /// use the hook when the running libcurl has it (production)
+    missing = 1,   /// behave like libcurl < 7.80: never send a bounded request
+    emulated = 2,  /// behave like libcurl >= 7.80; where the hook is absent, the
+                   /// latest send time is only checked when the transfer starts
+}
+package shared int sendHookMode = SendHookMode.detect;
+
+/// The current `sendHookMode`.
+package SendHookMode currentSendHookMode()
+{
+    import core.atomic : atomicLoad;
+    return cast(SendHookMode) atomicLoad(sendHookMode);
+}
+
+/// The modes a test of a bounded job-command retry runs under, so both
+/// behaviours are covered whatever libcurl the host has. WinHTTP always
+/// bounds the send time, so Windows has one behaviour.
+package SendHookMode[] sendHookTestModes()
+{
+    version (Windows) return [SendHookMode.detect];
+    else return [SendHookMode.missing, SendHookMode.emulated];
+}
+
+/// Whether this HTTP backend can enforce a request's latest send time right
+/// before it goes out. libcurl before 7.80 has no pre-send hook: there a
+/// request with a latest send time (a bounded job-command retry) is never
+/// sent and ends as `notSent` with `sendHookMissingError`.
+bool sendDeadlineEnforceable()
+{
+    version (Windows) return true;
+    else
+    {
+        import camunda.curlio : curlGlobalInitOnce;
+        final switch (currentSendHookMode())
+        {
+            case SendHookMode.missing: return false;
+            case SendHookMode.emulated: return true;
+            case SendHookMode.detect:
+                curlGlobalInitOnce();
+                return curlVersionProbe().num >= 0x07_50_00;
+        }
+    }
+}
+
 /// Thin probe: read the running libcurl's backend + version and decide.
 /// Must run after libcurl is initialized (`curlGlobalInitOnce`, which `toWire`
 /// calls first); `curl_version_info` is not documented as
@@ -188,15 +257,7 @@ private string[] curlTlsBackendMissingBlobs(const ref HttpRequest req, out strin
     import etc.c.curl : CURLVERSION_NOW, curl_version_info;
     import std.string : fromStringz;
 
-    // `@trusted`: `curl_version_info` returns a pointer to libcurl's own
-    // static, never-freed info struct; `ssl_version` is a static
-    // NUL-terminated string and `version_num` a plain integer. All read-only.
-    const probe = () @trusted {
-        auto i = curl_version_info(CURLVERSION_NOW);
-        static struct Probe { string ssl; uint num; }
-        return i is null ? Probe("", 0)
-            : Probe(i.ssl_version is null ? "" : fromStringz(i.ssl_version).idup, i.version_num);
-    }();
+    const probe = curlVersionProbe();
     sslVersion = probe.ssl;
     return missingInlinePemSupport(probe.ssl, probe.num,
         req.caPem.length != 0, req.certPem.length != 0, req.keyPem.length != 0);
@@ -292,6 +353,10 @@ struct WireRequest
     /// command that must not be sent twice (an unfenced `failJob` /
     /// `throwError`, #84) a fresh connection rules that out.
     bool freshConnection;
+    /// The latest send time (`monoNowMs`, exclusive). Checked when the
+    /// transfer would start, after any wait for a connection: a request
+    /// still unsent then is delivered as `HttpResult.notSent`.
+    long sendBeforeMonoMs = long.max;
 
     /// The request this was made from.
     HttpRequest toRequest() const
@@ -315,6 +380,7 @@ struct WireRequest
         r.keystorePassword = keystorePassword;
         r.longPoll = longPoll;
         r.freshConnection = freshConnection;
+        r.sendBeforeMonoMs = sendBeforeMonoMs;
         return r;
     }
 }
@@ -365,6 +431,7 @@ WireRequest toWire(const ref HttpRequest req)
     w.keystorePassword = req.keystorePassword;
     w.longPoll = req.longPoll;
     w.freshConnection = req.freshConnection;
+    w.sendBeforeMonoMs = req.sendBeforeMonoMs;
     return w;
 }
 
@@ -389,6 +456,9 @@ struct HttpResult
     /// `error` ends a request that was in flight when the engine closed:
     /// `get` throws `RequestAbandonedException` (the outcome is unknown).
     bool abandoned;
+    /// The request was never sent: its latest send time passed while it
+    /// waited (`get` throws `SendDeadlineException`).
+    bool notSent;
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
@@ -404,6 +474,7 @@ struct HttpResult
             throw a;
         }
         if (abandoned) throw new RequestAbandonedException(error);
+        if (notSent) throw new SendDeadlineException(error);
         if (configError) throw new CamundaException(error);
         if (error.length) throw new NetworkException(error);
         return cast(HttpResponse) response;
@@ -451,6 +522,38 @@ struct Submission
     {
         return req.timeoutMs - (nowMs - submittedMs);
     }
+
+    /// Whether its latest send time has passed at `nowMs`.
+    bool sendDeadlinePassed(long nowMs) const
+    {
+        return nowMs >= req.sendBeforeMonoMs;
+    }
+}
+
+/// The result for a submission whose latest send time passed before it
+/// was sent.
+HttpResult sendDeadlineResult(ref const Submission s)
+{
+    HttpResult r;
+    r.tag = s.tag;
+    r.notSent = true;
+    r.error = "not sent: the latest send time passed before a connection was free";
+    return r;
+}
+
+/// The error of a bounded request that this libcurl cannot send safely.
+enum sendHookMissingError = "not sent: this libcurl has no pre-send hook (7.80 or later is needed),"
+    ~ " so a request with a latest send time is never sent; upgrade libcurl to retry job commands";
+
+/// The result for a bounded submission not sent because libcurl lacks the
+/// pre-send hook (see `sendDeadlineEnforceable`).
+HttpResult sendHookMissingResult(ref const Submission s)
+{
+    HttpResult r;
+    r.tag = s.tag;
+    r.notSent = true;
+    r.error = sendHookMissingError;
+    return r;
 }
 
 /// The result for a submission whose timeout ran out before it was sent.
@@ -841,6 +944,7 @@ final class HttpEngine
                 HttpResult r;
                 r.tag = s.tag;
                 if (left <= 0) r = queuedTimeout(s);
+                else if (s.sendDeadlinePassed(monoNowMs)) r = sendDeadlineResult(s);
                 else try
                 {
                     import camunda.winhttp : winHttpPerform;
@@ -848,6 +952,7 @@ final class HttpEngine
                     req.timeoutMs = left;
                     r.response = winHttpPerform(req);
                 }
+                catch (SendDeadlineException ex) r = sendDeadlineResult(s);
                 catch (NetworkException ex) r.error = ex.msg;
                 catch (Exception ex)
                 {
@@ -1459,4 +1564,40 @@ unittest
     assert(first.error.canFind("queued"), first.error);
     assert(waited < 1_000, "queued timeout fired only after " ~ waited.to!string ~ " ms");
     assert(second.tag == 1 && second.error == "", second.error);
+}
+
+// A request that waits for a busy connection slot past its latest send
+// time is not sent when the slot frees up: it is delivered as not sent
+// (`SendDeadlineException`), while its timeout has not run out.
+unittest
+{
+    import std.conv : to;
+    import std.exception : collectException;
+    import camunda.safeio : monoNowMs;
+
+    auto port = Chan!int.make;
+    auto received = Chan!int.make;
+    auto server = spawn(&slowServer, port, received, 300);
+    int p;
+    port.take(p);
+    auto engine = new HttpEngine(1);
+    auto results = Chan!HttpResult.make;
+    HttpRequest slow;
+    slow.method = "GET";
+    slow.url = "http://127.0.0.1:" ~ p.to!string ~ "/v2/slow";
+    slow.timeoutMs = 5_000;
+    engine.submit(slow, ChanSink.of(results), 1);
+    int got;
+    received.take(got); // the slot is taken
+    HttpRequest queued = slow;
+    queued.sendBeforeMonoMs = monoNowMs + 100;
+    engine.submit(queued, ChanSink.of(results), 2);
+    HttpResult first, second;
+    results.take(first);
+    results.take(second);
+    server.join();
+    if (first.tag == 2) { auto x = first; first = second; second = x; }
+    assert(first.tag == 1 && first.error == "", first.error);
+    assert(second.tag == 2 && second.notSent, second.error);
+    assert(collectException!SendDeadlineException(second.get) !is null);
 }
