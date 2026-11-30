@@ -1,3 +1,10 @@
+# [11.0.0-alpha.28](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.27...v11.0.0-alpha.28) (2026-11-30)
+
+
+### Bug Fixes
+
+* **worker:** keep a job command UNKNOWN when its retry after a 504 cannot be sent ([#93](https://github.com/camunda/orchestration-cluster-api-dlang/issues/93)) ([c436fd2](https://github.com/camunda/orchestration-cluster-api-dlang/commit/c436fd20891fec0d680fd61999b1f772030cf93a)), closes [#91](https://github.com/camunda/orchestration-cluster-api-dlang/issues/91)
+
 # [11.0.0-alpha.27](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.26...v11.0.0-alpha.27) (2026-11-30)
 
 
