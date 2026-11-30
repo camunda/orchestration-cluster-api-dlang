@@ -528,7 +528,14 @@ final class Transport
     /// connection is free; a request not sent by then is delivered with
     /// `HttpResult.notSent` (`checked` throws `SendDeadlineException`).
     void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
-        bool longPoll = false, long timeoutMs = 0, long sendBeforeMs = long.max)
+        bool longPoll = false, long timeoutMs = 0)
+    {
+        submitJson(method, path, jsonBody, sink, tag, longPoll, timeoutMs, long.max);
+    }
+
+    /// ditto
+    void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
+        bool longPoll, long timeoutMs, long sendBeforeMs)
     {
         ensureOpen();
         auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs);
