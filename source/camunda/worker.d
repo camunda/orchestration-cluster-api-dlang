@@ -1808,11 +1808,12 @@ version (unittest)
 
     /// `fakeJobServer` answering every request `latencyMs` late (without
     /// holding up the others), like an engine behind a slow link. The
-    /// summary gets a fifth field: the connections it accepted.
+    /// summary gets a fifth field, the connections it accepted, and a sixth:
+    /// the most completions it held unanswered at once.
     private void fakeJobServerWith(int total, long latencyMs, Chan!int port, Chan!string done, Chan!int quit)
     {
         import camunda.safeio : monoNowMs;
-        static struct Reply { size_t conn; long due; string text; }
+        static struct Reply { size_t conn; long due; string text; bool completion; }
         Reply[] replies;
         int accepted;
         import std.algorithm.comparison : max, min;
@@ -1832,6 +1833,8 @@ version (unittest)
         string[] pending;
         bool[] dead;
         int handedOut, completed, failed, maxOutstanding, badFailures;
+        // Completions received and not yet answered, and the most at once.
+        int completionsOpen, peakCompletionsOpen;
         bool reported;
         auto set = new SocketSet();
         int q;
@@ -1843,7 +1846,11 @@ version (unittest)
             // Send the replies that are due.
             Reply[] later;
             foreach (r; replies)
-                if (r.due <= monoNowMs) conns[r.conn].send(r.text);
+                if (r.due <= monoNowMs)
+                {
+                    conns[r.conn].send(r.text);
+                    if (r.completion) completionsOpen--;
+                }
                 else later ~= r;
             replies = later;
             if (Socket.select(set, null, null, (replies.length ? 1 : 50).msecs) <= 0) continue;
@@ -1889,8 +1896,13 @@ version (unittest)
                         import std.array : join;
                         reply = `{"jobs":[` ~ jobs.join(",") ~ `]}`;
                     }
-                    else if (head.canFind("/completion "))
+                    const isCompletion = head.canFind("/completion ");
+                    if (isCompletion)
+                    {
                         completed++;
+                        completionsOpen++;
+                        peakCompletionsOpen = max(peakCompletionsOpen, completionsOpen);
+                    }
                     else if (head.canFind("/failure "))
                     {
                         failed++;
@@ -1901,11 +1913,12 @@ version (unittest)
                     maxOutstanding = max(maxOutstanding, handedOut - completed - failed);
                     replies ~= Reply(i, monoNowMs + latencyMs,
                         format("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-                        reply.length, reply));
+                        reply.length, reply), isCompletion);
                     if (!reported && completed + failed == total)
                     {
                         reported = true;
-                        done.put(format("%d %d %d %d %d", completed, failed, maxOutstanding, badFailures, accepted));
+                        done.put(format("%d %d %d %d %d %d", completed, failed, maxOutstanding, badFailures, accepted,
+                            peakCompletionsOpen));
                     }
                 }
             }
@@ -2958,8 +2971,9 @@ version (unittest)
     /// Run `total` jobs of `sleepMs` work each through a worker against a
     /// fake engine answering `latencyMs` late. Returns the elapsed time,
     /// the connections the engine accepted, the connections the client's
-    /// engine opened, and the handler pool's peak.
-    private long[4] timedRun(int total, long latencyMs, int maxJobs, int threads, long sleepMs,
+    /// engine opened, the handler pool's peak, and the most completions the
+    /// engine held unanswered at once.
+    private long[5] timedRun(int total, long latencyMs, int maxJobs, int threads, long sleepMs,
         int maxConnections = 16)
     {
         import camunda.safeio : monoNowMs;
@@ -2988,11 +3002,13 @@ version (unittest)
         stopper.join();
         string summary;
         relay.take(summary);
-        int completed, failed, maxOutstanding, badFailures, accepted;
-        summary.formattedRead("%d %d %d %d %d", completed, failed, maxOutstanding, badFailures, accepted);
+        int completed, failed, maxOutstanding, badFailures, accepted, peakCompletionsOpen;
+        summary.formattedRead("%d %d %d %d %d %d", completed, failed, maxOutstanding, badFailures, accepted,
+            peakCompletionsOpen);
         assert(completed == total && failed == 0, summary);
         assert(worker.stats.completed == total && worker.stats.actionFailures == 0);
-        return [elapsed, accepted, client.transport.engine.connectionsOpened, worker.pool.peak];
+        return [elapsed, accepted, client.transport.engine.connectionsOpened, worker.pool.peak,
+            peakCompletionsOpen];
     }
 }
 
@@ -3011,24 +3027,22 @@ unittest
     assert(r[2] <= bound, format("client opened %s connections", r[2]));
 }
 
-// 2 ms of engine latency does not lower the worker's throughput: engine
-// calls overlap on the I/O thread instead of each blocking a handler
-// thread (camunda/orchestration-cluster-api-dlang#54).
+// Engine latency does not block handler threads: completions overlap on the
+// I/O thread (camunda/orchestration-cluster-api-dlang#54). A design where each
+// completion blocks its handler thread has at most one completion per
+// handler thread in flight; here the fake engine sees more completions
+// unanswered at once than there are handler threads. This checks the
+// structure, not wall-clock time, so a slow or noisy machine cannot fail it:
+// a slower machine only lets more completions pile up behind the latency.
 unittest
 {
     import std.format : format;
-    // Handler work (1 ms) is smaller than the engine latency, so a design
-    // where each completion blocks a handler thread would pay the latency
-    // on every job: 2_000 x 2 ms / 16 threads = 250 ms extra. The
-    // tolerance below sits well under that penalty, so the test goes red
-    // if completions block handler threads. HTTP/1.1 answers one request
-    // per connection at a time, so the pool (32 connections) must cover
-    // the request rate times the latency; maxJobs covers the jobs held
-    // while their completion is in flight.
-    timedRun(200, 0, 512, 16, 1, 32);
-    const fast = timedRun(2_000, 0, 512, 16, 1, 32)[0];
-    const slow = timedRun(2_000, 2, 512, 16, 1, 32)[0];
-    assert(slow <= fast + fast / 4 + 60, format("2 ms latency: %s ms, none: %s ms", slow, fast));
+    enum threads = 4;
+    // 1 ms of handler work against 50 ms of engine latency; enough
+    // connections and job slots that neither caps the overlap.
+    const r = timedRun(400, 50, 512, threads, 1, 64);
+    assert(r[4] > threads, format("at most %s completions in flight with %s handler threads: "
+        ~ "completions block handler threads", r[4], threads));
 }
 
 // Explicit settings win over CAMUNDA_WORKER_* defaults; unset ones take
