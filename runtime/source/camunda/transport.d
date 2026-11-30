@@ -852,7 +852,6 @@ unittest
     assert(jobCommandKind("/jobs/1/completion") == JobCommandKind.complete);
 }
 
-/// Whether `e` is a 404 on the first attempt: the job was gone before the
 /// The one warning (or "") when a blocking job command stops: after
 /// exhausted retries, when the rule stops retrying an unknown outcome, when
 /// the client closes during a retry after an unknown outcome
@@ -883,6 +882,7 @@ unittest
     assert(jobCommandStopWarning("1", JobCommandKind.complete, 1, closed, false, false, true) is null);
 }
 
+/// Whether `e` is a 404 on the first attempt: the job was gone before the
 /// command was sent (a 404 on a retry is "done on retry" instead).
 bool isFirstAttemptNotFound(Exception e, uint attempt)
 {
