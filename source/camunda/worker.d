@@ -497,7 +497,7 @@ final class JobWorker
         import camunda.contract : BackpressureState, RpcKind, WorkerSlotState,
             isBackpressureStatus, retryDelayMs, usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
-            jobCommandLog, jobCommandRetryAllowedAt, retriesExhaustedMessage, shouldRetryJobCommand,
+            jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage, shouldRetryJobCommand,
             unknownOutcomeMessage;
         import camunda.transport : JobLease, definiteFailureMessage, isDefiniteJobCommandFailure, logDoneOnRetry;
         import std.algorithm.comparison : max, min;
@@ -628,7 +628,11 @@ final class JobWorker
         {
             p.attempts++;
             inFlight[tag] = p;
-            try transport.submitJson("POST", p.command.path, p.command.body_, sink, tag);
+            // A retry carries its latest send time: the transport enforces it
+            // after authentication and again when a connection is free.
+            try transport.submitJson("POST", p.command.path, p.command.body_, sink, tag,
+                false, 0, p.attempts > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
+                    p.unknownSeen, commandRetry, p.deadlineMs) : long.max);
             catch (Exception e)
             {
                 inFlight.remove(tag);
@@ -831,7 +835,9 @@ final class JobWorker
                     {
                         // An earlier attempt may have landed: same as the
                         // blocking path, whatever the last error was.
-                        jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, pending.attempts));
+                        jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind,
+                            // A retry dropped at its latest send time was never sent.
+                            cast(SendDeadlineException) e ? pending.attempts - 1 : pending.attempts));
                         ctl.count!"outcomeUnknown";
                     }
                     else if (isDefiniteJobCommandFailure(e))

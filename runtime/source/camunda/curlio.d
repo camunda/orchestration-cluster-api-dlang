@@ -158,6 +158,14 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
                 later ~= w;
                 continue;
             }
+            // Checked last, right before the transfer starts: a request
+            // that waited for a slot past its latest send time is not sent.
+            if (w.sendDeadlinePassed(monoNowMs))
+            {
+                engine.counted(0);
+                deliver(w, sendDeadlineResult(w));
+                continue;
+            }
             auto t = new Transfer;
             t.sub = w;
             t.sub.req.timeoutMs = left;
