@@ -141,16 +141,86 @@ string retriesExhaustedMessage(string jobKey, JobCommandKind kind, uint attempts
         ~ " attempts; the job will time out and be re-activated";
 }
 
-/// The warning when the job-command rule stops retrying a command whose
-/// outcome is unknown (an unfenced fail/error past its lease bound, or with
-/// retries off).
-string unknownOutcomeMessage(string jobKey, JobCommandKind kind, uint attempts)
+/// The warning when a command whose outcome is unknown is not retried.
+/// `reason` says why (default: the job-command rule stopped it, i.e. an
+/// unfenced fail/error past its lease bound, or retries off).
+string unknownOutcomeMessage(string jobKey, JobCommandKind kind, uint attempts,
+    string reason = "unfenced, outside the lease bound")
 {
     import std.conv : to;
     static immutable names = ["completeJob", "failJob", "throwError"];
     return "job " ~ jobKey ~ ": " ~ names[kind] ~ " outcome unknown after " ~ attempts.to!string
-        ~ " attempt(s) and not retried (unfenced, outside the lease bound); the job will time out"
+        ~ " attempt(s) and not retried (" ~ reason ~ "); the job will time out"
         ~ " and be re-activated if it did not land";
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    assert(unknownOutcomeMessage("1", JobCommandKind.fail, 1).canFind("unfenced, outside the lease bound"));
+    auto m = unknownOutcomeMessage("1", JobCommandKind.complete, 1, "the client is closing");
+    assert(m.canFind("(the client is closing)") && !m.canFind("unfenced"), m);
+}
+
+/// The reason an unknown-outcome warning gives when `e` stopped a retry
+/// because the client is closing (a `RequestAbandonedException`, or the
+/// engine-closed `CamundaException` of a refused or queued request; #91),
+/// else null. Every job-command path (blocking, worker submit, worker
+/// sink) uses this, so a shutdown never reads as "unfenced".
+string closingReason(Exception e)
+{
+    import camunda.http : engineClosedError;
+    if (cast(RequestAbandonedException) e !is null) return "the client is closing";
+    // The retry's OAuth token request was cut short by the close. Never
+    // quote the OAuth error text: name the shutdown only.
+    if (auto a = cast(AuthException) e) return a.closing ? "the client is closing" : null;
+    if (e !is null && typeid(e) is typeid(CamundaException) && e.msg == engineClosedError)
+        return "the client is closing: " ~ engineClosedError;
+    return null;
+}
+
+unittest
+{
+    import camunda.http : engineClosedError;
+    assert(closingReason(new RequestAbandonedException("x")) == "the client is closing");
+    assert(closingReason(new CamundaException(engineClosedError)) == "the client is closing: " ~ engineClosedError);
+    assert(closingReason(new CamundaException("other")) is null);
+    auto a = new AuthException("token endpoint returned HTTP 500: secret");
+    assert(closingReason(a) is null);
+    a.closing = true;
+    assert(closingReason(a) == "the client is closing");
+    // Sink delivery keeps the marker through `HttpResult`.
+    import std.exception : collectException;
+    import camunda.http : HttpResult;
+    HttpResult r;
+    r.error = "authentication error: OAuth token request abandoned at close: closed";
+    r.authError = true;
+    r.authClosing = true;
+    assert(closingReason(collectException(r.get)) == "the client is closing");
+    r.authClosing = false;
+    assert(closingReason(collectException(r.get)) is null);
+    assert(closingReason(null) is null);
+}
+
+/// `s` with every control character (and DEL) written as `\xNN`, so a
+/// logged value (e.g. a job key from the server) stays on one line.
+string escapeControl(string s) pure
+{
+    import std.format : format;
+    foreach (c; s)
+        if (c < 0x20 || c == 0x7f) goto escape;
+    return s;
+escape:
+    string r;
+    foreach (char c; s)
+        r ~= (c < 0x20 || c == 0x7f) ? format!"\\x%02x"(c) : [c];
+    return r;
+}
+
+unittest
+{
+    assert(escapeControl("123") == "123");
+    assert(escapeControl("1\nFAKE\r\x7f") == "1\\x0aFAKE\\x0d\\x7f");
 }
 
 /// Whether `configured` lets a message of `level` through.
@@ -184,7 +254,8 @@ void jobCommandLog(LogLevel configured, LogLevel level, string msg) nothrow
     import std.uni : toUpper;
     if (!logEnabled(configured, level)) return;
     string line;
-    try line = "camunda: " ~ (cast(string) level).toUpper ~ " " ~ msg;
+    // Escape control characters: messages carry server-supplied job keys.
+    try line = "camunda: " ~ (cast(string) level).toUpper ~ " " ~ escapeControl(msg);
     catch (Exception) return;
     if (captureJobCommandLog) jobCommandLogLines ~= line;
     import camunda.safeio : stdErr;
