@@ -199,6 +199,9 @@ final class WorkerControl
         handlerAborts, unaccounted, abandonedActivations;
     private shared int poolLive, poolPeak;
     private shared long poolSpawned, poolRetired;
+    // Test-only: handler threads that have left `handlerLoop`, so a test
+    // can wait for a detached handler's bookkeeping without sleeping.
+    version (unittest) private shared long handlerExits;
 
     /// Ask the worker to stop: it activates no more jobs, finishes the ones
     /// it holds, and `run` returns (within the shutdown timeout).
@@ -1088,6 +1091,8 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
 {
     auto c = client.get;
     auto ctl = control.get;
+    version (unittest) import core.atomic : atomicOp;
+    version (unittest) scope (exit) atomicOp!"+="(ctl.handlerExits, 1);
     Ticket t;
     while (tickets.take(t))
     {
@@ -1757,6 +1762,17 @@ version (unittest)
         if (afterRun !is null)
         {
             afterRun();
+            // Wait until every handler thread has left `handlerLoop`, so
+            // a late handler's post-return bookkeeping is in the snapshot.
+            import core.atomic : atomicLoad;
+            auto ctl = worker.control.get;
+            const spawned = ctl.pool.spawned;
+            foreach (_; 0 .. 10_000)
+            {
+                if (atomicLoad(ctl.handlerExits) >= spawned) break;
+                sleepMs(1);
+            }
+            assert(atomicLoad(ctl.handlerExits) >= spawned, "a late handler thread did not exit");
             if (lateStats !is null) *lateStats = worker.stats;
         }
         string summary;
@@ -1937,7 +1953,6 @@ unittest
 unittest
 {
     import std.format : format;
-    import camunda.safeio : sleepMs;
     WorkerStats s, late;
     auto gate = HangGate(Chan!int.make, Chan!int.make);
     // The handler stays blocked until the run has returned (abandoned at its
@@ -1948,7 +1963,6 @@ unittest
         gate.release.put(1);
         int unused;
         gate.finished.take(unused);
-        sleepMs(100); // let the handler thread finish processing its return
     }
     auto summary = scriptedCompletionRunCtx([], 1, s, 100, -1, &completeThenHang, gate,
         &releaseAndWait, &late);
