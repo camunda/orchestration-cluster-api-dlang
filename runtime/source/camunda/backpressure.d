@@ -9,8 +9,11 @@ module camunda.backpressure;
 
 import camunda.clock : Clock;
 import camunda.config : BackpressureProfile;
+import camunda.contract : GateSeverity, HttpGateState, gateMsLast;
 import camunda.errors;
 import std.algorithm : max, min;
+
+public import camunda.contract : PermitToken;
 
 enum BackpressureSeverity
 {
@@ -46,22 +49,18 @@ bool isBackpressureError(Exception err)
     return false;
 }
 
-private enum uint INITIAL_MAX = 16;
-private enum uint FLOOR = 1;
-private enum double SOFT_FACTOR = 0.70;
-private enum double SEVERE_FACTOR = 0.50;
-private enum long RECOVERY_INTERVAL_MS = 1000;
-private enum uint RECOVERY_STEP = 1;
-private enum uint SEVERE_THRESHOLD = 3;
-private enum long DECAY_QUIET_MS = 2000;
 private enum uint MAX_WAITERS = 1000;
-private enum double HEALTHY_RECOVERY_MULTIPLIER = 1.5;
-private enum long UNLIMITED_AFTER_HEALTHY_MS = 30_000;
 private enum long BACKOFF_INITIAL_MS = 25;
 private enum long BACKOFF_MAX_MS = 2000;
 private enum uint BACKOFF_ESCALATE = 2;
 
 /// Adaptive backpressure manager shared by a client and its workers.
+///
+/// The cap, severity and permit counters are `HttpGateState` (the proved
+/// kernel). This class is the adapter: the lock, the waiter queue, the
+/// sleep, and the floor backoff. Each `acquire` returns the token the
+/// caller must pass to `release`; a previous-generation token only drains
+/// carried occupancy and cannot free a permit of the current epoch.
 ///
 /// Thread-safe: every method takes `lock`, and `acquire` sleeps between
 /// attempts without holding it, so workers on several threads share one
@@ -70,35 +69,27 @@ final class BackpressureManager
 {
     import camunda.safeio : Lock;
     private Lock lock;
-    private bool observeOnly;
     private Clock clock;
-    private BackpressureSeverity severity = BackpressureSeverity.healthy;
-    private uint consecutive;
-    private long lastEventAt = -1;
-    private uint permitsCurrent;
-    private bool unlimited = true;
-    private uint permitsMax;
-    private long lastRecoverCheck = -1;
-    private long healthySince = -1;
+    private HttpGateState gate;
     private uint waiters;
     private long backoffMs;
 
     this(BackpressureProfile profile, Clock clock)
     {
-        this.observeOnly = profile == BackpressureProfile.legacy;
         this.clock = clock;
         this.lock = new Lock;
+        this.gate = HttpGateState.make(profile == BackpressureProfile.legacy);
     }
 
     BackpressureState state() const
     {
         BackpressureState s;
         lock.run({
-            s.severity = severity;
-            s.consecutive = consecutive;
-            s.unlimited = unlimited;
-            s.permitsMax = permitsMax;
-            s.permitsCurrent = permitsCurrent;
+            s.severity = cast(BackpressureSeverity) gate.severity;
+            s.consecutive = cast(uint) gate.consecutive;
+            s.unlimited = gate.unlimited;
+            s.permitsMax = cast(uint) gate.reportedPermitsMax;
+            s.permitsCurrent = cast(uint) gate.outstanding;
             s.waiters = waiters;
             s.backoffMs = backoffMs;
         });
@@ -106,19 +97,20 @@ final class BackpressureManager
     }
 
     /// Acquire a permit. Blocks (via the injected clock) while the cap is held.
-    /// Fail-fast if the waiter queue is at capacity.
-    void acquire()
+    /// Fail-fast if the waiter queue is at capacity. Returns the token
+    /// `release` must be given.
+    PermitToken acquire()
     {
-        acquire(null);
+        return acquire(null);
     }
 
     /// Wait for a permit. `cancelled`, when not null, is checked before each
     /// attempt; once it returns true the wait ends with `CamundaException`
     /// carrying `cancelMsg` and no permit is held.
-    void acquire(scope bool delegate() @safe cancelled, string cancelMsg = "the request was cancelled")
+    PermitToken acquire(scope bool delegate() @safe cancelled, string cancelMsg = "the request was cancelled")
     {
-        if (observeOnly) return;
         bool waiting;
+        PermitToken token;
         // A wait interrupted (the sleep throws, or the waiter queue is full)
         // leaves the waiter count as it found it. No permit is counted
         // before `tryAcquire` returns true, and nothing can fail after.
@@ -128,19 +120,20 @@ final class BackpressureManager
             if (cancelled !is null && cancelled())
                 throw new CamundaException(cancelMsg);
             long delay;
-            if (lock.run(() => tryAcquire(waiting, delay))) return;
+            if (lock.run(() => tryAcquire(waiting, delay, token))) return token;
             clock.sleep(delay);
         }
     }
 
     /// One attempt at a permit, under `lock`. On failure, joins the waiters
     /// (once) and sets `delay` to how long to sleep before the next attempt.
-    private bool tryAcquire(ref bool waiting, ref long delay)
+    private bool tryAcquire(ref bool waiting, ref long delay, ref PermitToken token)
     {
-        maybeRecover();
-        if (unlimited || permitsCurrent < permitsMax)
+        gate.onHttpHealthy(gateNow());
+        auto got = gate.acquirePermit();
+        if (got.acquired)
         {
-            permitsCurrent += 1;
+            token = got.token;
             if (waiting) waiters -= 1;
             return true;
         }
@@ -155,90 +148,43 @@ final class BackpressureManager
         return false;
     }
 
-    void release()
+    void release(PermitToken token)
     {
-        if (observeOnly) return;
-        lock.run({ if (permitsCurrent > 0) permitsCurrent -= 1; });
+        lock.run({ gate.releasePermit(token); });
     }
 
     void recordHealthyHint()
     {
-        if (observeOnly) return;
-        lock.run(&recordHealthyHintLocked);
-    }
-
-    private void recordHealthyHintLocked()
-    {
-        auto now = clock.nowMs();
-        if (lastEventAt >= 0 && now - lastEventAt >= DECAY_QUIET_MS)
-        {
-            if (severity == BackpressureSeverity.severe)
-                severity = BackpressureSeverity.soft;
-            else if (severity == BackpressureSeverity.soft)
-            {
-                severity = BackpressureSeverity.healthy;
-                consecutive = 0;
-                if (healthySince < 0) healthySince = now;
-            }
-        }
-        maybeRecover();
+        lock.run({
+            gate.onHttpHealthy(gateNow());
+            if (gate.unlimited) backoffMs = 0;
+        });
     }
 
     void recordBackpressure()
     {
-        if (observeOnly) return;
-        lock.run(&recordBackpressureLocked);
-    }
-
-    private void recordBackpressureLocked()
-    {
-        auto now = clock.nowMs();
-        lastEventAt = now;
-        healthySince = -1;
-        consecutive += 1;
-        if (consecutive >= SEVERE_THRESHOLD) severity = BackpressureSeverity.severe;
-        else severity = BackpressureSeverity.soft;
-
-        if (unlimited)
-        {
-            unlimited = false;
-            permitsMax = INITIAL_MAX;
-        }
-        else
-        {
-            auto factor = severity == BackpressureSeverity.severe ? SEVERE_FACTOR : SOFT_FACTOR;
-            auto next = cast(uint)(permitsMax * factor);
-            if (next < FLOOR) next = FLOOR;
-            permitsMax = next;
-        }
-        if (permitsMax <= FLOOR && severity == BackpressureSeverity.severe)
-        {
-            if (backoffMs == 0) backoffMs = BACKOFF_INITIAL_MS;
-            else
+        lock.run({
+            gate.onHttpBackpressure(gateNow());
+            if (!gate.unlimited && gate.permitsMax <= gate.floor
+                && gate.severity == GateSeverity.severe)
             {
-                backoffMs *= BACKOFF_ESCALATE;
-                if (backoffMs > BACKOFF_MAX_MS) backoffMs = BACKOFF_MAX_MS;
+                if (backoffMs == 0) backoffMs = BACKOFF_INITIAL_MS;
+                else
+                {
+                    backoffMs *= BACKOFF_ESCALATE;
+                    if (backoffMs > BACKOFF_MAX_MS) backoffMs = BACKOFF_MAX_MS;
+                }
             }
-        }
+        });
     }
 
-    private void maybeRecover()
+    /// The kernel clock is `0 .. gateMsLast` and wraps. Reduce the adapter
+    /// clock before handing it in.
+    private long gateNow() const
     {
-        if (unlimited) return;
         auto now = clock.nowMs();
-        if (lastRecoverCheck >= 0 && now - lastRecoverCheck < RECOVERY_INTERVAL_MS) return;
-        lastRecoverCheck = now;
-        if (severity != BackpressureSeverity.healthy) return;
-        if (healthySince < 0) healthySince = now;
-        if (now - healthySince >= UNLIMITED_AFTER_HEALTHY_MS)
-        {
-            unlimited = true;
-            backoffMs = 0;
-            return;
-        }
-        auto grown = cast(uint)(permitsMax * HEALTHY_RECOVERY_MULTIPLIER);
-        if (grown < permitsMax + RECOVERY_STEP) grown = permitsMax + RECOVERY_STEP;
-        permitsMax = grown;
+        if (now < 0) now = 0;
+        return now % (gateMsLast + 1);
     }
 }
 
@@ -257,11 +203,12 @@ unittest
     auto clock = new TestClock;
     auto bp = new BackpressureManager(BackpressureProfile.balanced, clock);
     assert(bp.state.unlimited);
-    bp.acquire();
-    bp.release();
+    auto token = bp.acquire();
+    bp.release(token);
     bp.recordBackpressure();
     assert(!bp.state.unlimited);
-    assert(bp.state.permitsMax == INITIAL_MAX);
+    // Bootstrap 16, then the same event soft-scales: ceil(16 * 7/10) = 12.
+    assert(bp.state.permitsMax == 12);
     assert(bp.state.severity == BackpressureSeverity.soft);
 }
 
@@ -287,18 +234,18 @@ unittest
         auto bp = g.get;
         foreach (_; 0 .. 300)
         {
-            bp.acquire();
+            auto token = bp.acquire();
             const s = bp.state();
             assert(s.permitsCurrent <= s.permitsMax, "permit cap exceeded");
-            bp.release();
+            bp.release(token);
         }
     }
     auto bp = new BackpressureManager(BackpressureProfile.balanced, liveClock());
-    bp.recordBackpressure(); // limited mode, cap INITIAL_MAX
+    bp.recordBackpressure(); // limited mode: bootstrap then soft-scale to 12
     bp.recordBackpressure();
     bp.recordBackpressure(); // severe: cap shrinks
-    bp.recordBackpressure(); // cap 2 < 4 threads: the waiting path runs
-    assert(bp.state().permitsMax == 2);
+    bp.recordBackpressure(); // cap 3 < 4 threads: the waiting path runs
+    assert(bp.state().permitsMax == 3);
     // BackpressureManager takes its lock in every method.
     auto g = ThreadSafe!BackpressureManager.assumeThreadSafe(bp);
     JoinHandle[4] hs;
@@ -320,9 +267,11 @@ unittest
     }
     auto bp = new BackpressureManager(BackpressureProfile.balanced, new InterruptingClock);
     bp.recordBackpressure();
-    foreach (_; 0 .. INITIAL_MAX) bp.acquire(); // the cap is now held
+    const cap = bp.state.permitsMax;
+    PermitToken[] held;
+    foreach (_; 0 .. cap) held ~= bp.acquire(); // the cap is now held
     const before = bp.state();
-    assert(before.permitsCurrent == INITIAL_MAX && before.waiters == 0);
+    assert(before.permitsCurrent == cap && before.waiters == 0);
     bool thrown;
     try bp.acquire();
     catch (Exception e) thrown = true;
@@ -330,6 +279,6 @@ unittest
     const after = bp.state();
     assert(after.permitsCurrent == before.permitsCurrent);
     assert(after.waiters == 0);
-    foreach (_; 0 .. INITIAL_MAX) bp.release();
+    foreach (token; held) bp.release(token);
     assert(bp.state().permitsCurrent == 0);
 }
