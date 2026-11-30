@@ -323,6 +323,86 @@ struct Job
     CamundaClient client() { return _client.get; }
     /// Stop the worker that delivered this job (see `WorkerControl.stop`).
     void stopWorker() { _control.get.stop(); }
+
+    // Fields added after v11.0.0 go below, at the end.
+    private CommandLedger _ledger;
+
+    /// Complete this job now, from inside the handler. The worker records
+    /// the command, and sends no automatic complete (or `failJob`) for this
+    /// job afterwards, whatever the handler returns or throws.
+    void complete(JSONValue variables = JSONValue.init)
+    {
+        settle(variables.type == JSONType.null_ ? JobAction.complete() : JobAction.completeWith(variables));
+    }
+
+    /// Fail this job now, from inside the handler (`retries < 0`: the
+    /// engine's default). No automatic command follows for this job.
+    void fail(string errorMessage, int retries = -1, long retryBackoffMs = 0)
+    {
+        auto a = JobAction.fail(errorMessage);
+        a.retries = retries;
+        a.retryBackoffMs = retryBackoffMs;
+        settle(a);
+    }
+
+    /// Throw a BPMN error for this job now, from inside the handler. No
+    /// automatic command follows for this job.
+    void throwError(string errorCode, string errorMessage = null)
+    {
+        settle(JobAction.bpmnError(errorCode, errorMessage));
+    }
+
+    /// Send `action` for this job now (`leave` sends nothing). The command
+    /// is recorded in the job's command ledger before it is sent, so even
+    /// when it throws (its outcome may be unknown) the worker does not send
+    /// an automatic command after the handler.
+    void settle(JobAction action)
+    {
+        if (action.kind == JobAction.Kind.leave) return;
+        const c = command(this, action);
+        if (_ledger !is null) _ledger.record(action.kind);
+        try _client.get.requestVoid("POST", c.path, parseJSON(c.body_), null);
+        catch (Exception e)
+        {
+            import camunda.retry : isUnknownOutcome;
+            if (_ledger !is null && _control.get !is null)
+            {
+                if (isUnknownOutcome(e)) _control.get.count!"outcomeUnknown";
+                else _control.get.count!"actionFailures";
+            }
+            throw e;
+        }
+        if (_ledger !is null && _control.get !is null)
+        {
+            final switch (action.kind)
+            {
+            case JobAction.Kind.complete: _control.get.count!"completed"; break;
+            case JobAction.Kind.fail: _control.get.count!"failed"; break;
+            case JobAction.Kind.error: _control.get.count!"errored"; break;
+            case JobAction.Kind.leave: break;
+            }
+        }
+    }
+
+    /// Whether the handler already sent a terminal command (complete, fail
+    /// or throwError) for this job through this `Job`, whatever its outcome.
+    bool terminalCommandSent() const
+    {
+        return _ledger !is null && _ledger.terminal;
+    }
+}
+
+/// The commands a handler sent for one activated job.
+private final class CommandLedger
+{
+    JobAction.Kind kind;   /// the first terminal command sent
+    bool terminal;         /// a terminal command was sent (outcome may be unknown)
+
+    void record(JobAction.Kind k)
+    {
+        if (!terminal) kind = k;
+        terminal = true;
+    }
 }
 
 /// The action a handler asks the worker to take after processing a job.
@@ -648,6 +728,11 @@ final class JobWorker
                 return;
             case Event.Kind.handled:
                 busy--;
+                if (ev.command.byHandler)
+                {
+                    slots.releaseSlots(1);
+                    return;
+                }
                 if (ev.command.kind == JobAction.Kind.leave || !ev.command.path.length)
                 {
                     if (ev.command.kind == JobAction.Kind.leave) settled(JobAction.Kind.leave);
@@ -903,6 +988,9 @@ private struct Command
     JobAction.Kind kind;
     string path;
     string body_;
+    /// The handler already settled the job itself: send nothing, count
+    /// nothing more (`Job.settle` counted it), just free the slot.
+    bool byHandler;
 }
 
 /// What the dispatcher reacts to.
@@ -973,16 +1061,26 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
         job._clock = c.clock;
         job._client = client;
         job._control = control;
+        job._ledger = new CommandLedger;
         JobAction action;
+        bool threw;
         try action = handler(job, context);
         catch (Exception e)
         {
+            threw = true;
             ctl.count!"handlerExceptions";
             action = JobAction.fail(e.msg);
             action.retries = job.retries > 0 ? job.retries - 1 : 0;
         }
         done.kind = Event.Kind.handled;
-        try done.command = command(job, action);
+        if (job._ledger.terminal)
+        {
+            // The handler settled the job itself: no automatic command.
+            if (debugEnabled(c.transport.config.logLevel))
+                reportSkippedCommand(job.key, job._ledger.kind, threw);
+            done.command = Command(job._ledger.kind, null, null, true);
+        }
+        else try done.command = command(job, action);
         catch (Exception e)
         {
             ctl.count!"actionFailures";
@@ -1051,6 +1149,42 @@ private void reportAbandonedCommand(string path, bool sent, bool warn)
         ? "camunda worker: WARN shutdown timeout with the command in flight; outcome unknown, the job may have completed, otherwise it will time out and be re-activated: POST " ~ path
         : "camunda worker: WARN shutdown timeout before the command's retry; not applied, the job will time out and be re-activated: POST " ~ path;
     try stdErr.writeln(msg);
+    catch (Exception) {}
+}
+
+/// Whether `level` lets debug messages through.
+private bool debugEnabled(LogLevel level) pure nothrow @nogc
+{
+    return level == LogLevel.debug_ || level == LogLevel.trace;
+}
+
+unittest
+{
+    assert(!debugEnabled(LogLevel.info));
+    assert(debugEnabled(LogLevel.debug_));
+    assert(debugEnabled(LogLevel.trace));
+}
+
+/// The debug message for an automatic command skipped because the handler
+/// already sent a terminal command for the job.
+private string skippedCommandMessage(string jobKey, JobAction.Kind sent, bool threw)
+{
+    import std.conv : to;
+    return "camunda worker: DEBUG job " ~ jobKey ~ ": the handler already sent " ~ sent.to!string
+        ~ "; skipping the automatic " ~ (threw ? "failJob after its exception" : "command after it returned");
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    assert(skippedCommandMessage("1", JobAction.Kind.fail, true).canFind("skipping the automatic failJob"));
+    assert(skippedCommandMessage("1", JobAction.Kind.complete, false).canFind("already sent complete"));
+}
+
+private void reportSkippedCommand(string jobKey, JobAction.Kind sent, bool threw)
+{
+    import camunda.safeio : stdErr;
+    try stdErr.writeln(skippedCommandMessage(jobKey, sent, threw));
     catch (Exception) {}
 }
 
@@ -1444,7 +1578,7 @@ version (unittest)
         Socket[] conns;
         string[] pending;
         bool handedOut, reported;
-        int completions, failures;
+        int completions, failures, errors;
         auto set = new SocketSet();
         int q;
         while (!quit.tryTake(q))
@@ -1494,20 +1628,24 @@ version (unittest)
                     }
                     else if (head.canFind("/failure "))
                         failures++;
+                    else if (head.canFind("/error "))
+                        errors++;
                     // Status 0: never answer (the outcome stays unknown).
                     if (status != 0)
                         c.send(format("HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
                             status, reply.length, reply));
-                    if (!reported && head.canFind("/completion ") && (status == 200 || completions >= settle))
+                    const terminal = head.canFind("/failure ") || head.canFind("/error ")
+                        || (head.canFind("/completion ") && (status == 200 || completions >= settle));
+                    if (!reported && terminal)
                     {
                         reported = true;
-                        done.put(format("%d %d", completions, failures));
+                        done.put(format("%d %d %d", completions, failures, errors));
                     }
                 }
             }
         }
         foreach (c; conns) c.close();
-        done.put(format("%d %d", completions, failures));
+        done.put(format("%d %d %d", completions, failures, errors));
     }
 
     private JobAction completeHandler(Job job, int unused)
@@ -1519,7 +1657,8 @@ version (unittest)
     /// Returns the server's completion and failure request counts, read a
     /// moment after the worker settled, and the worker's stats.
     private string scriptedCompletionRun(immutable(int)[] statuses, int settle, out WorkerStats stats,
-        long shutdownMs = 0, long fixedRetryMs = -1)
+        long shutdownMs = 0, long fixedRetryMs = -1,
+        JobAction function(Job, int) @safe handler = &completeHandler)
     {
         import std.conv : to;
         auto port = Chan!int.make;
@@ -1543,7 +1682,7 @@ version (unittest)
         worker.config.pollIntervalMs = 10;
         worker.fixedRetryDelayMs = fixedRetryMs;
         auto stopper = spawn(&stopWhenDone, done, relay, worker.control);
-        worker.run(&completeHandler, 0);
+        worker.run(handler, 0);
         stopper.join();
         // Give a (wrong) retry or follow-up failJob time to arrive.
         import camunda.safeio : sleepMs;
@@ -1566,7 +1705,7 @@ unittest
     import std.format : format;
     WorkerStats s;
     auto summary = scriptedCompletionRun([504], 1, s);
-    assert(summary == "1 0", summary);
+    assert(summary == "1 0 0", summary);
     assert(s.outcomeUnknown == 1 && s.completed == 0 && s.failed == 0, format("%s", s));
 }
 
@@ -1576,7 +1715,7 @@ unittest
     import std.format : format;
     WorkerStats s;
     auto summary = scriptedCompletionRun([503, 429], 3, s);
-    assert(summary == "3 0", summary);
+    assert(summary == "3 0 0", summary);
     assert(s.completed == 1 && s.outcomeUnknown == 0 && s.actionFailures == 0, format("%s", s));
 }
 
@@ -1588,7 +1727,7 @@ unittest
     import std.format : format;
     WorkerStats s;
     auto summary = scriptedCompletionRun([0], 1, s, 200);
-    assert(summary == "1 0", summary);
+    assert(summary == "1 0 0", summary);
     assert(s.outcomeUnknown == 1 && s.unaccounted == 0 && s.actionFailures == 0
         && s.completed == 0 && s.failed == 0, format("%s", s));
 }
@@ -1601,9 +1740,70 @@ unittest
     import std.format : format;
     WorkerStats s;
     auto summary = scriptedCompletionRun([503], 1, s, 200, 60_000);
-    assert(summary == "1 0", summary);
+    assert(summary == "1 0 0", summary);
     assert(s.actionFailures == 1 && s.outcomeUnknown == 0 && s.unaccounted == 0
         && s.completed == 0 && s.failed == 0, format("%s", s));
+}
+
+version (unittest)
+{
+    private JobAction failThenReturn(Job job, int unused)
+    {
+        job.fail("boom", 0);
+        return JobAction.complete();
+    }
+
+    private JobAction errorThenReturn(Job job, int unused)
+    {
+        job.throwError("E1", "bpmn");
+        return JobAction.complete();
+    }
+
+    private JobAction completeThenReturn(Job job, int unused)
+    {
+        job.complete(JSONValue(["x": JSONValue(1)]));
+        return JobAction.complete();
+    }
+
+    private JobAction failThenThrow(Job job, int unused)
+    {
+        job.fail("boom", 0);
+        throw new Exception("handler failed after fail");
+    }
+}
+
+// A handler that sends a terminal command itself gets no automatic command
+// after it, whether it returns normally or throws (fail, throwError, complete).
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCompletionRun([], 1, s, 0, -1, &failThenReturn);
+    assert(summary == "0 1 0", summary);
+    assert(s.failed == 1 && s.completed == 0, format("%s", s));
+
+    summary = scriptedCompletionRun([], 1, s, 0, -1, &errorThenReturn);
+    assert(summary == "0 0 1", summary);
+    assert(s.errored == 1 && s.completed == 0, format("%s", s));
+
+    summary = scriptedCompletionRun([], 1, s, 0, -1, &completeThenReturn);
+    assert(summary == "1 0 0", summary);
+    assert(s.completed == 1, format("%s", s));
+
+    summary = scriptedCompletionRun([], 1, s, 0, -1, &failThenThrow);
+    assert(summary == "0 1 0", summary);
+    assert(s.failed == 1 && s.handlerExceptions == 1, format("%s", s));
+}
+
+// A handler's own command with an unknown outcome (504) also suppresses the
+// automatic one: the completion is sent exactly once.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto summary = scriptedCompletionRun([504], 1, s, 0, -1, &completeThenReturn);
+    assert(summary == "1 0 0", summary);
+    assert(s.outcomeUnknown == 1 && s.completed == 0, format("%s", s));
 }
 
 // A 404 on a job command is an action failure, not retried, no failJob.
@@ -1612,7 +1812,7 @@ unittest
     import std.format : format;
     WorkerStats s;
     auto summary = scriptedCompletionRun([404], 1, s);
-    assert(summary == "1 0", summary);
+    assert(summary == "1 0 0", summary);
     assert(s.actionFailures == 1 && s.outcomeUnknown == 0, format("%s", s));
 }
 

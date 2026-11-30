@@ -259,6 +259,17 @@ reported once in `worker.stats`: a command sent without an answer counts as
 `outcomeUnknown`, a command waiting for a retry as `actionFailures`, and a
 job still with its handler as `unaccounted`. No `failJob` follows any of them.
 
+**Settling a job from inside the handler (behaviour change).** A handler can
+send the job's terminal command itself with `job.complete(vars)`,
+`job.fail(message, retries, backoffMs)`, `job.throwError(code, message)` or
+`job.settle(action)`. Each records the command in the job's per-activation
+command ledger before sending it. When the ledger holds a terminal command,
+whatever its outcome (applied, rejected or unknown), the worker sends **no**
+automatic command for that job: no complete when the handler returns, and no
+`failJob` when it then throws. The skip is logged at debug level. Previously
+the worker also sent the handler's returned action. Calls made directly
+through `job.client` are not recorded.
+
 <!-- snippet-source: examples/readme.d | regions: JobWorker -->
 
 ```d
