@@ -125,7 +125,8 @@ them, or if Vault/the app token fails, it uses `GITHUB_TOKEN` and warns in the
 run summary. Adding rulesets to `main`/`stable/*` requires the Vault secrets.
 
 Before publishing, the `security-gate` job (camunda/sdk-infra's
-`sdk-security-gate.yml`) checks the released commit for open code scanning,
+`sdk-security-gate.yml`) checks the pushed commit that triggered the run (not
+the regeneration or version commits `release` adds on top) for open code scanning,
 Dependabot (default branch only, so skipped on `stable/*`) and secret scanning
 alerts at or above `high`. `release` needs it. It runs in
 `mode: report` for now: findings and gate errors are warnings. Code scanning
