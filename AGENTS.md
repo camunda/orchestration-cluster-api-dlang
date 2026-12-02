@@ -124,6 +124,18 @@ the `camunda-sdk-automation` app, which can bypass branch rulesets; without
 them, or if Vault/the app token fails, it uses `GITHUB_TOKEN` and warns in the
 run summary. Adding rulesets to `main`/`stable/*` requires the Vault secrets.
 
+Before publishing, the `security-gate` job (camunda/sdk-infra's
+`sdk-security-gate.yml`) checks the pushed commit that triggered the run (not
+the regeneration or version commits `release` adds on top) for open code scanning,
+Dependabot (default branch only, so skipped on `stable/*`) and secret scanning
+alerts at or above `high`. `release` needs it. It runs in
+`mode: report` for now: findings and gate errors are warnings. Code scanning
+reports "not enabled" until the repo has a code scanning analysis (CodeQL does
+not support D). Before switching to enforce, enable one or pass
+`alert-types: dependabot,secret-scanning`. A hotfix override is the repo
+variables `SECURITY_GATE_OVERRIDE_REASON` and `SECURITY_GATE_OVERRIDE_EXPIRES`
+(`YYYY-MM-DD`, at most 30 days ahead); delete both after the release.
+
 Set repo variable `CAMUNDA_SDK_CURRENT_STABLE_MAJOR` (same as the other SDKs)
 so `stable/<that>` is the `latest` channel. First registry listing is a
 one-time register of this GitHub repo on https://code.dlang.org.
