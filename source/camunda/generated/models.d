@@ -11738,7 +11738,7 @@ struct CreateProcessInstanceResult
         return this;
     }
 
-    /// All the variables visible in the root scope.
+    /// The result variables of the process instance. Only filled when the request sets `awaitCompletion` to `true`; otherwise this is an empty object. Use `fetchVariables` to limit which variables are returned.
     bool has_variables() const { return jsonHas(raw, "variables"); }
     JSONValue variables() const { return jsonGet(raw, "variables"); }
     ref CreateProcessInstanceResult variables(JSONValue value) return
