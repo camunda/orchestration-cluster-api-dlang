@@ -83,8 +83,8 @@ jobs:
       - run: dub test && dub test :runtime
       - run: dub build -b release && dub build -b release :runtime
 
-  # Blocks the release while the branch being released has open code scanning,
-  # Dependabot or secret scanning alerts (camunda/sdk-infra#125). It has no
+  # Blocks the release while the branch being released has open Dependabot or
+  # secret scanning alerts (camunda/sdk-infra#125). It has no
   # `needs`, so it runs alongside the tests. It checks the pushed branch and commit
   # (the default ref and sha). `release` may tag a later commit on top of it: the
   # regenerated code and semantic-release's version commit. A `repair-tag` run
@@ -101,6 +101,10 @@ jobs:
       # Report-only during rollout: findings and gate errors are warnings.
       # Switch to enforce (remove this line) once existing alerts are triaged.
       mode: report
+      # CodeQL cannot analyse D and the repo has no other code scanning tool, so
+      # there is never an analysis to check. Add code-scanning back here if one
+      # is set up.
+      alert-types: dependabot,secret-scanning
       override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}
       override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}
     secrets:
