@@ -247,6 +247,7 @@ enum AuditLogEntityTypeEnum : string
     USER_TASK = "USER_TASK",
     VARIABLE = "VARIABLE",
     CLIENT = "CLIENT",
+    PROBE = "PROBE",
 }
 
 AuditLogEntityTypeEnum parseAuditLogEntityTypeEnum(string value)
@@ -268,6 +269,7 @@ AuditLogEntityTypeEnum parseAuditLogEntityTypeEnum(string value)
     case "USER_TASK": return AuditLogEntityTypeEnum.USER_TASK;
     case "VARIABLE": return AuditLogEntityTypeEnum.VARIABLE;
     case "CLIENT": return AuditLogEntityTypeEnum.CLIENT;
+    case "PROBE": return AuditLogEntityTypeEnum.PROBE;
     default: throw new EnumDecodeError("AuditLogEntityTypeEnum", value);
     }
 }
@@ -1579,6 +1581,7 @@ enum VariableHistoryItemVariableOperationTypeEnum : string
     JOB_FAILURE = "JOB_FAILURE",
     JOB_ERROR = "JOB_ERROR",
     EXECUTION_LISTENER_COMPLETION = "EXECUTION_LISTENER_COMPLETION",
+    TASK_LISTENER_COMPLETION = "TASK_LISTENER_COMPLETION",
     MESSAGE_CORRELATION = "MESSAGE_CORRELATION",
     SIGNAL_BROADCAST = "SIGNAL_BROADCAST",
     CONDITIONAL_EVALUATION = "CONDITIONAL_EVALUATION",
@@ -1611,6 +1614,7 @@ VariableHistoryItemVariableOperationTypeEnum parseVariableHistoryItemVariableOpe
     case "JOB_FAILURE": return VariableHistoryItemVariableOperationTypeEnum.JOB_FAILURE;
     case "JOB_ERROR": return VariableHistoryItemVariableOperationTypeEnum.JOB_ERROR;
     case "EXECUTION_LISTENER_COMPLETION": return VariableHistoryItemVariableOperationTypeEnum.EXECUTION_LISTENER_COMPLETION;
+    case "TASK_LISTENER_COMPLETION": return VariableHistoryItemVariableOperationTypeEnum.TASK_LISTENER_COMPLETION;
     case "MESSAGE_CORRELATION": return VariableHistoryItemVariableOperationTypeEnum.MESSAGE_CORRELATION;
     case "SIGNAL_BROADCAST": return VariableHistoryItemVariableOperationTypeEnum.SIGNAL_BROADCAST;
     case "CONDITIONAL_EVALUATION": return VariableHistoryItemVariableOperationTypeEnum.CONDITIONAL_EVALUATION;

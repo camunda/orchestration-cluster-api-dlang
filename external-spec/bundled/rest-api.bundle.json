@@ -29544,7 +29544,8 @@
           "USER",
           "USER_TASK",
           "VARIABLE",
-          "CLIENT"
+          "CLIENT",
+          "PROBE"
         ]
       },
       "AuditLogOperationTypeEnum": {
@@ -46660,7 +46661,7 @@
           },
           "variables": {
             "additionalProperties": true,
-            "description": "All the variables visible in the root scope.",
+            "description": "The result variables of the process instance. Only filled when the request sets\n`awaitCompletion` to `true`; otherwise this is an empty object. Use `fetchVariables`\nto limit which variables are returned.\n",
             "type": "object"
           },
           "processDefinitionKey": {
@@ -49986,6 +49987,14 @@
             ],
             "description": "The key of the process instance."
           },
+          "rootProcessInstanceKey": {
+            "description": "The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. Filters user tasks belonging to a specific call hierarchy, including user tasks of called process instances. User tasks created before version 8.9 do not have a root process instance key and are not matched by this filter.\n",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProcessInstanceKeyFilterProperty"
+              }
+            ]
+          },
           "elementInstanceKey": {
             "allOf": [
               {
@@ -50053,6 +50062,10 @@
           },
           {
             "propertyName": "isSuspended",
+            "addedInVersion": "8.11"
+          },
+          {
+            "propertyName": "rootProcessInstanceKey",
             "addedInVersion": "8.11"
           }
         ]
@@ -51963,6 +51976,7 @@
           "JOB_FAILURE",
           "JOB_ERROR",
           "EXECUTION_LISTENER_COMPLETION",
+          "TASK_LISTENER_COMPLETION",
           "MESSAGE_CORRELATION",
           "SIGNAL_BROADCAST",
           "CONDITIONAL_EVALUATION",

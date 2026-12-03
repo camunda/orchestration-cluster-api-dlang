@@ -12360,7 +12360,7 @@ struct CreateProcessInstanceResult
         return this;
     }
 
-    /// All the variables visible in the root scope.
+    /// The result variables of the process instance. Only filled when the request sets `awaitCompletion` to `true`; otherwise this is an empty object. Use `fetchVariables` to limit which variables are returned.
     bool has_variables() const { return jsonHas(raw, "variables"); }
     JSONValue variables() const { return jsonGet(raw, "variables"); }
     ref CreateProcessInstanceResult variables(JSONValue value) return
@@ -32907,6 +32907,15 @@ struct UserTaskFilter
         return this;
     }
 
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. Filters user tasks belonging to a specific call hierarchy, including user tasks of called process instances. User tasks created before version 8.9 do not have a root process instance key and are not matched by this filter.
+    bool has_rootProcessInstanceKey() const { return jsonHas(raw, "rootProcessInstanceKey"); }
+    ProcessInstanceKeyFilterProperty rootProcessInstanceKey() const { return ProcessInstanceKeyFilterProperty.fromJson(jsonGet(raw, "rootProcessInstanceKey")); }
+    ref UserTaskFilter rootProcessInstanceKey(ProcessInstanceKeyFilterProperty value) return
+    {
+        jsonSet(raw, "rootProcessInstanceKey", value.toJson());
+        return this;
+    }
+
     /// The key of the element instance.
     bool has_elementInstanceKey() const { return jsonHas(raw, "elementInstanceKey"); }
     ElementInstanceKey elementInstanceKey() const { return ElementInstanceKey.fromJson(jsonGet(raw, "elementInstanceKey")); }
@@ -33130,6 +33139,15 @@ struct UserTaskFilterFields
     ref UserTaskFilterFields processInstanceKey(ProcessInstanceKeyFilterProperty value) return
     {
         jsonSet(raw, "processInstanceKey", value.toJson());
+        return this;
+    }
+
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. Filters user tasks belonging to a specific call hierarchy, including user tasks of called process instances. User tasks created before version 8.9 do not have a root process instance key and are not matched by this filter.
+    bool has_rootProcessInstanceKey() const { return jsonHas(raw, "rootProcessInstanceKey"); }
+    ProcessInstanceKeyFilterProperty rootProcessInstanceKey() const { return ProcessInstanceKeyFilterProperty.fromJson(jsonGet(raw, "rootProcessInstanceKey")); }
+    ref UserTaskFilterFields rootProcessInstanceKey(ProcessInstanceKeyFilterProperty value) return
+    {
+        jsonSet(raw, "rootProcessInstanceKey", value.toJson());
         return this;
     }
 
