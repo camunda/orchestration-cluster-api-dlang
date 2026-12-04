@@ -548,8 +548,8 @@ To check what your runtime uses:
 curves or cipher suites, since a pinned list would silently disable the hybrid.
 If you configure TLS yourself (for example a custom OpenSSL configuration file
 with `Groups` / `CipherSuites`, a libcurl built with restricted defaults, or a
-Windows TLS cipher-suite / curve policy), you can disable post-quantum key
-exchange the same way: keep `X25519MLKEM768` in any group list you set.
+Windows TLS cipher-suite / curve policy), a pinned list can disable post-quantum
+key exchange the same way; keep `X25519MLKEM768` in any group list you set.
 
 ## Safety
 
