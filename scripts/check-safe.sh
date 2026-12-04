@@ -66,8 +66,9 @@ fi
 # curves or cipher suites. The TLS library's defaults are what negotiate the
 # hybrid X25519MLKEM768 key exchange; a pinned list silently turns it off.
 # See README "Post-quantum TLS".
-tlspin='CurlOption\.(proxy_)?(ssl_cipher_list|tls13_ciphers|ssl_ec_curves|sslversion)\b|CURLOPT_(PROXY_)?(SSL_CIPHER_LIST|TLS13_CIPHERS|SSL_EC_CURVES|SSLVERSION)\b|\b(WINHTTP_OPTION_SECURE_PROTOCOLS|WINHTTP_FLAG_SECURE_PROTOCOL_[A-Z0-9_]+|SCH_CREDENTIALS|TLS_PARAMETERS|SSL_(CTX_)?set1_(groups|curves)(_list)?|SSL_(CTX_)?set_(cipher_list|ciphersuites))\b|\b(1_*0_*0_*8_*3|1_*0_*2_*7_*6|1_*0_*2_*9_*8)\b'
-# (numeric CURLOPT values, also written with D digit separators such as 10_298)
+tlspin='CurlOption\.(proxy_)?(ssl_cipher_list|tls13_ciphers|ssl_ec_curves|sslversion)\b|CURLOPT_(PROXY_)?(SSL_CIPHER_LIST|TLS13_CIPHERS|SSL_EC_CURVES|SSLVERSION)\b|\b(WINHTTP_OPTION_SECURE_PROTOCOLS|WINHTTP_FLAG_SECURE_PROTOCOL_[A-Z0-9_]+|SCH_CREDENTIALS|TLS_PARAMETERS|SSL_(CTX_)?set1_(groups|curves)(_list)?|SSL_(CTX_)?set_(cipher_list|ciphersuites))\b|\b(1_*0_*0_*8_*3|1_*0_*2_*7_*6|1_*0_*2_*9_*8|1_*0_*2_*5_*9|1_*0_*2_*7_*7)\b'
+# (numeric CURLOPT values incl. PROXY_ siblings, also with D digit separators
+# such as 10_298; best-effort: hex or computed spellings are not caught)
 if grep -rnE "$tlspin" $SRC --include='*.d' | grep -vE ':[0-9]+:[[:space:]]*(///|//)' >&2; then
     echo "Error: SDK code must not pin TLS versions, key-exchange groups, curves or cipher suites: it would disable post-quantum key exchange (README \"Post-quantum TLS\")" >&2
     status=1
