@@ -107,9 +107,9 @@ jobs:
       # changes. The release gate checks the same thing before publishing.
       - name: Bundle spec from upstream and regenerate
         if: steps.baseline.outputs.tag != ''
-        env:
-          # Same spec selection as publish.yml, so PR and release gates agree.
-          SPEC_REF: ${{ vars.SPEC_REF_OVERRIDE }}
+        # No SPEC_REF: publish.yml on stable/10 bundles the package.json default
+        # (stable/8.10) and has no SPEC_REF_OVERRIDE, so the PR check and the
+        # release gate compare the same generated API.
         run: |
           npm install --no-audit --no-fund
           npm run bundle:spec
