@@ -542,7 +542,8 @@ To check what your runtime uses:
 - Negotiated group: `openssl s_client -connect <host>:443 -groups X25519MLKEM768`
   (OpenSSL 3.5+) shows `Negotiated TLS1.3 group: X25519MLKEM768` when the
   server supports it, or capture the handshake with Wireshark and look at the
-  `key_share` extension.
+  `key_share` extension of the **ServerHello** (the group the server
+  selected; the ClientHello only lists what was offered).
 
 `scripts/check-safe.sh` fails the build if SDK code pins TLS versions, groups,
 curves or cipher suites, since a pinned list would silently disable the hybrid.
