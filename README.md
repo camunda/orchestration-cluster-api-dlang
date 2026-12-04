@@ -530,7 +530,7 @@ server offering it.
 | Platform | TLS stack | Hybrid `X25519MLKEM768` |
 | --- | --- | --- |
 | Linux, BSD | libcurl + OpenSSL | OpenSSL 3.5 or later (on by default) |
-| Linux, BSD | libcurl + GnuTLS | GnuTLS 3.8.9 or later |
+| Linux, BSD | libcurl + GnuTLS | GnuTLS 3.8.9 or later, built with ML-KEM support (leancrypto or liboqs); a version check alone does not prove it |
 | Linux, BSD | libcurl + other backends (wolfSSL, mbedTLS, rustls) | depends on the backend's version and defaults |
 | macOS, system `/usr/bin/curl` libcurl | LibreSSL (3.3.x on current macOS) | not supported: that LibreSSL has no ML-KEM. Link a libcurl built on OpenSSL 3.5+ (e.g. Homebrew `curl`) |
 | Windows | WinHTTP / SChannel | only on Windows releases whose SChannel offers ML-KEM hybrids; older releases negotiate classical X25519/ECDHE |
@@ -539,11 +539,15 @@ To check what your runtime uses:
 
 - libcurl backend: `curl -V` (the TLS library and version are on the first
   line) for the libcurl the program loads.
-- Negotiated group: `openssl s_client -connect <host>:443 -groups X25519MLKEM768`
+- Server support: `openssl s_client -connect <host>:443 -groups X25519MLKEM768`
   (OpenSSL 3.5+) shows `Negotiated TLS1.3 group: X25519MLKEM768` when the
-  server supports it, or capture the handshake with Wireshark and look at the
-  `key_share` extension of the **ServerHello** (the group the server
-  selected; the ClientHello only lists what was offered).
+  server supports it. This is a separate client, so it does not prove what the
+  SDK's own connection negotiates.
+- SDK connection: capture the SDK's handshake (Wireshark, or `SSLKEYLOGFILE`
+  where your TLS library honours it) and look at the `key_share` extension of
+  the **ServerHello** (the group the server selected; the ClientHello only
+  lists what was offered). This is the only check that covers your libcurl's
+  build-time options and defaults.
 
 `scripts/check-safe.sh` fails the build if SDK code pins TLS versions, groups,
 curves or cipher suites, since a pinned list would silently disable the hybrid.
