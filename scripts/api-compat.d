@@ -90,6 +90,7 @@ struct Sym
     string[string] display; /// overload signature -> source-like text for messages
     string[string] overloadProtection; /// overload signature -> its own visibility
     bool overridable;   /// functions: a non-final class/interface method a subclass may override
+    bool[string] overloadOverridable; /// overload signature -> that overload is overridable
 }
 
 alias Api = Sym[string]; // key: "<kind> <path>"
@@ -144,6 +145,8 @@ private void add(ref Api api, Sym s)
                 existing.overloadProtection[k2] = v;
         foreach (k2, v; s.display)
             existing.display[k2] = v;
+        foreach (k2, v; s.overloadOverridable)
+            existing.overloadOverridable[k2] = existing.overloadOverridable.get(k2, false) || v;
         return;
     }
     api[k] = s;
@@ -514,6 +517,7 @@ private void walk(ref Api api, string parent, JSONValue members, string parentKi
             {
                 auto fsc = "storageClass" in m;
                 s.overridable = fsc is null || !fsc.array.any!(x => x.str == "final" || x.str == "static");
+                s.overloadOverridable[s.overloads[0]] = s.overridable;
             }
             {
                 auto shown = str(m, "originalType");
@@ -872,8 +876,7 @@ string[] compare(Api old, Api neu)
         // own protection is just the first declaration's, so reordering
         // mixed-visibility overloads must not count as narrowing.
         const perOverload = o.kind == "function" || o.kind == "constructor";
-        if (!perOverload && o.protection != n.protection && !(o.protection == "protected"
-                && n.protection != "protected"))
+        if (!perOverload && visRank(n.protection) < visRank(o.protection))
             brk(o.path, format("visibility narrowed from %s to %s", o.protection, n.protection));
         switch (o.kind)
         {
@@ -881,14 +884,23 @@ string[] compare(Api old, Api neu)
             foreach (ov; o.overloads)
             {
                 const need = visRank(o.overloadProtection.get(ov, o.protection));
-                if (!n.overloads.any!(nv => overloadCompatible(ov, nv, o.overridable)))
+                // An overridable overload must stay overridable: making it
+                // `final` breaks subclasses that override it, and `final` is
+                // not part of the signature.
+                const ovr = o.overloadOverridable.get(ov, o.overridable);
+                bool compatible(string nv)
+                {
+                    return overloadCompatible(ov, nv, ovr)
+                        && (!ovr || n.overloadOverridable.get(nv, false));
+                }
+                if (!n.overloads.any!compatible)
                     // Name the new overload set too (sorted, with default
                     // masks), so an approval covers this exact before/after
                     // pair and not a later replacement; see applySuppressions
                     // for how compatible additions keep it valid.
                     brk(o.path, format("%s overload `%s` changed or removed; now: %s", o.kind,
                             label(ov, o.display), nowList(n)));
-                else if (!n.overloads.any!(nv => overloadCompatible(ov, nv, o.overridable)
+                else if (!n.overloads.any!(nv => compatible(nv)
                         && visRank(n.overloadProtection.get(nv, n.protection)) >= need))
                     brk(o.path, format("%s overload `%s` visibility narrowed", o.kind,
                             (ov in o.display) ? o.display[ov] : show(ov)));
@@ -1592,6 +1604,32 @@ unittest // static -> instance breaks; instance -> static breaks only overriders
             q{ interface I { static I make() { return null; } } }), "camunda.t.I.make: function overload"));
     assert(diff(q{ struct S { static S make() { return S.init; } } },
             q{ struct S { static S make() { return S.init; } } }) == []);
+}
+
+unittest // a virtual method made final breaks overriders; the reverse does not
+{
+    assert(has(diff(q{ class C { void f() {} } }, q{ class C { final void f() {} } }),
+            "camunda.t.C.f: function overload"));
+    assert(has(diff(q{ interface I { void f(); } }, q{ interface I { final void f() {} } }),
+            "camunda.t.I.f: function overload"));
+    assert(has(diff(q{ class C { void f() {} } }, q{ class C { final: void f() {} } }),
+            "camunda.t.C.f: function overload"));
+    // Overridability is tracked per overload: finalising one overload is a
+    // break even while another overload of the same name stays virtual.
+    assert(has(diff(q{ class C { void f() {} void f(int) {} } },
+            q{ class C { final void f() {} void f(int) {} } }), "camunda.t.C.f: function overload"));
+    assert(diff(q{ class C { final void f() {} } }, q{ class C { void f() {} } }) == []);
+    assert(diff(q{ class C { final void f() {} } }, q{ class C { final void f() {} } }) == []);
+    assert(diff(q{ struct S { void f() {} } }, q{ struct S { void f() {} } }) == []);
+}
+
+unittest // public and export are equally visible
+{
+    assert(diff(q{ public int x; }, q{ export int x; }) == []);
+    assert(diff(q{ export int x; }, q{ public int x; }) == []);
+    assert(diff(q{ public struct S {} }, q{ export struct S {} }) == []);
+    assert(has(diff(q{ class C { public int x; } }, q{ class C { protected int x; } }),
+            "visibility narrowed from public to protected"));
 }
 
 unittest // suppressions approve listed breaks only, against their baseline, on any target if untagged
