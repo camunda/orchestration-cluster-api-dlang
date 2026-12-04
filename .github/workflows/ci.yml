@@ -37,6 +37,8 @@ jobs:
         with:
           compiler: ldc-1.43.0
       - run: ./scripts/check-safe.sh
+      - name: API compatibility checker unittests
+        run: dub run -q --build=unittest --single scripts/api-compat.d -- --DRT-testmode=test-only
       - run: dub run -q dscanner@0.16.0-beta.5 -- --styleCheck --config dscanner.ini source runtime/source
 
   generate:
@@ -58,3 +60,21 @@ jobs:
         run: python3 scripts/check-example-coverage.py
       - name: Docusaurus markdown
         run: python3 scripts/generate-docusaurus-md.py --validate-links
+
+  commitlint:
+    name: Commit messages
+    # The commit-range linter is meaningful on pull requests; on direct pushes the
+    # before/after range is degenerate, so scope it to PRs. The shared workflow
+    # loads no config itself, so commitlint.config.cjs at the repo root supplies one.
+    if: github.event_name == 'pull_request'
+    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@v1
+
+  # A `BREAKING CHANGE:` footer makes semantic-release cut a new major, which would
+  # break the 10.x (stable/10) mapping to Camunda 8.10.
+  # Bypass with the `breaking-change-approved` label.
+  breaking-change-guard:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: camunda/sdk-infra/.github/workflows/sdk-breaking-change-guard.yml@v1

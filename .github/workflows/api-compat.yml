@@ -1,0 +1,140 @@
+name: API compatibility
+
+# Fails a PR whose public D API, after regenerating from the freshly bundled
+# upstream spec, stops customer code that compiled against the last published
+# release of the major from compiling (see scripts/api-compat.d and README "API
+# compatibility"). The baseline is the newest vN.x.y tag, not a committed
+# snapshot this PR could edit. A major with no N.x release yet (main during
+# alphas, a freshly cut stable/N) passes with a notice, so the same job lives on
+# main and turns itself on with the first release.
+#
+# Intended breaks are recorded in api-compat-suppressions.txt (which the
+# release gate reads too). A PR that changes its entries (comment-only
+# changes do not count) needs the `breaking-change-approved` label.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - "stable/**"
+    # labeled/unlabeled: re-evaluate when breaking-change-approved is added or
+    # removed. edited: re-evaluate when the PR is retargeted. The job must run
+    # for every such event: a skipped run would replace a failed one and the
+    # required check would count as passing.
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-compat-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  api-compat:
+    name: API compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Tags find the last published release; history diffs the
+          # suppressions file against the base.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Suppressions changes need breaking-change-approved
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'breaking-change-approved') }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet "$BASE_SHA" HEAD -- api-compat-suppressions.txt; then
+            exit 0
+          fi
+          # Only entries approve breaks; the checker ignores blank and `#` lines
+          # (parseSuppressions in scripts/api-compat.d), so a comment-only change
+          # (or adding the file with no entries) needs no label.
+          entries() {
+            { git show "$1:api-compat-suppressions.txt" 2>/dev/null || true; } |
+              sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | { grep -v -e '^#' -e '^$' || true; }
+          }
+          if [ "$(entries "$BASE_SHA")" = "$(entries HEAD)" ]; then
+            echo "api-compat-suppressions.txt changed in comments only; no approval needed."
+            exit 0
+          fi
+          git diff "$BASE_SHA" HEAD -- api-compat-suppressions.txt
+          if [ "$APPROVED" != "true" ]; then
+            echo "::error::This PR changes api-compat-suppressions.txt (approved API breaks). A maintainer must apply the breaking-change-approved label."
+            exit 1
+          fi
+          echo "::warning::api-compat-suppressions.txt changed; approved with the breaking-change-approved label."
+
+      - name: Find baseline release
+        id: baseline
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          case "$BASE_REF" in
+            stable/*) major="${BASE_REF#stable/}" ;;
+            # main: the major it develops, from the base branch's stamped
+            # version (not from tags reachable in PR-controlled history).
+            *) major=$(git show "$BASE_SHA:runtime/source/camunda/version_.d" | sed -nE 's/^enum sdkVersion = "([0-9]+)\..*/\1/p') ;;
+          esac
+          tag=""
+          if [ -n "$major" ]; then
+            v=$(git tag --list "v${major}.*" | grep -E "^v${major}\.[0-9]+\.[0-9]+$" | sort -V | tail -n1 || true)
+            tag="$v"
+          fi
+          if [ -z "$tag" ]; then
+            echo "::notice::No published ${major:-?}.x release yet; nothing to protect. Skipping the API comparison."
+          else
+            echo "Baseline: $tag"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.baseline.outputs.tag != ''
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/codegen-setup
+        if: steps.baseline.outputs.tag != ''
+
+      # Regenerate from the spec bundled now (package.json default ref), so
+      # upstream drift that no PR reviewed is caught as well as this PR's own
+      # changes. The release gate checks the same thing before publishing.
+      - name: Bundle spec from upstream and regenerate
+        if: steps.baseline.outputs.tag != ''
+        # No SPEC_REF: publish.yml on stable/10 bundles the package.json default
+        # (stable/8.10) and has no SPEC_REF_OVERRIDE, so the PR check and the
+        # release gate compare the same generated API.
+        run: |
+          npm install --no-audit --no-fund
+          npm run bundle:spec
+          python3 scripts/generate.py
+          git diff --stat -- external-spec/bundled source/camunda/generated docs examples
+
+      - name: Check API compatibility
+        if: steps.baseline.outputs.tag != ''
+        env:
+          TAG: ${{ steps.baseline.outputs.tag }}
+        run: |
+          set -uo pipefail
+          dub build -q --single scripts/api-compat.d || exit 2
+          git worktree add -q --detach "$RUNNER_TEMP/api-compat-baseline" "$TAG" || exit 2
+          pipeline_status=(0 0)
+          scripts/.dub/bin/api-compat --baseline-dir "$RUNNER_TEMP/api-compat-baseline" --baseline-tag "$TAG" | tee "$RUNNER_TEMP/api-compat.txt" || pipeline_status=("${PIPESTATUS[@]}")
+          [ "${pipeline_status[1]}" -eq 0 ] || exit 2
+          rc="${pipeline_status[0]}"
+          {
+            echo "## API compatibility (vs ${TAG}, after regenerating)"
+            echo '```'
+            cat "$RUNNER_TEMP/api-compat.txt" || exit 2
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || exit 2
+          if [ "$rc" -eq 1 ]; then
+            echo "::error::Breaking API changes compared with ${TAG}. Make the change backward compatible, or, if the break is intended, copy the \"<baseline tag> BREAK ...\" lines (e.g. \"${TAG} BREAK ...\") into api-compat-suppressions.txt and ask a maintainer for the breaking-change-approved label."
+          fi
+          exit "$rc"

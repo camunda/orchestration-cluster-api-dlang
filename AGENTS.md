@@ -35,6 +35,7 @@ around them here:
 | `scripts/generate.py` | Numbered generation hooks (01 keys … 06 markdown docs). **Primary edit surface** for generated output. |
 | `scripts/sync-readme-snippets.py` | Injects `examples/*.d` region snippets into `README.md`. `--check` is the CI gate. |
 | `docs/` | **Generated.** `api-reference.md` and `semantic-types.md`. Never hand-edit. |
+| `scripts/api-compat.d` | Public-API compatibility checker (`ldc2 -X` based). `scripts/api-compat-release.sh` is its release gate. |
 | `scripts/check-safe.sh` | `@safe` / `@trusted` / isolation ratchet. Runs as a dub `preBuildCommands` hook. |
 | `external-spec/bundled/` | Bundled OpenAPI spec + `spec-metadata.json`, written by `npm run bundle:spec`. Committed generator inputs. |
 | `examples/` | Compilable usage examples. `examples/readme.d` hosts region-tagged snippets for the README. |
@@ -79,7 +80,25 @@ make config-reference-check
 make example-coverage
 make docs-md
 make check       # full local CI gate
+make api-compat BASE=<ref>  # public-API breaks vs a git ref
 ```
+
+### API compatibility
+
+The `API compatibility` job (`.github/workflows/api-compat.yml`) runs on PRs
+to `main` and `stable/**`. It re-bundles the spec, regenerates, and compares
+the public API with the newest published `vN.x.y` tag of the major
+(`scripts/api-compat.d`, `ldc2 -X` based). With no `N.x` release yet (`main`
+during alphas) it passes with a notice. Releases from `stable/**` run the same
+comparison before publishing (`publish.yml`, `scripts/api-compat-release.sh`).
+README "API compatibility" lists what counts as a break.
+
+An intended break is recorded by copying its `<baseline tag> BREAK ...` lines into
+`api-compat-suppressions.txt`; a PR that changes its entries (not just
+comments) needs the `breaking-change-approved` label. Do not apply the label
+yourself: ask the maintainer. Run `make api-compat BASE=v<N>.<x>.<y>` (the last release of the
+major) before pushing to a stable branch. The job is meant to be a required
+check in the stable-branch ruleset.
 
 All code is `@safe`. Every module starts with `@safe:`. Calls the compiler
 cannot check live in small `@trusted` functions (shared ones in `safeio.d`).
@@ -109,6 +128,12 @@ When a change modifies `scripts/generate.py` **and** that change alters
 
 Conventional Commits. Use `fix` only for user-facing bug fixes; use `chore`
 for review-comment fix-ups and regeneration commits.
+
+## Shared CI (camunda/sdk-infra)
+
+- `ci.yml` runs `sdk-commitlint.yml` (rules from the root `commitlint.config.cjs`) and
+  `sdk-breaking-change-guard.yml` on PRs. A `BREAKING CHANGE:` marker fails the
+  PR unless it carries the `breaking-change-approved` label.
 
 ## Releases
 
