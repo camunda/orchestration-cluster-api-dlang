@@ -110,6 +110,12 @@ When a change modifies `scripts/generate.py` **and** that change alters
 Conventional Commits. Use `fix` only for user-facing bug fixes; use `chore`
 for review-comment fix-ups and regeneration commits.
 
+## Shared CI (camunda/sdk-infra)
+
+- `ci.yml` runs `sdk-commitlint.yml` (rules from the root `commitlint.config.cjs`) and
+  `sdk-breaking-change-guard.yml` on PRs. A `BREAKING CHANGE:` marker fails the
+  PR unless it carries the `breaking-change-approved` label.
+
 ## Releases
 
 `main` publishes **11.x-alpha** via semantic-release (Camunda 8.11 / next).
