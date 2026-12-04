@@ -65,8 +65,9 @@ fi
 # Post-quantum TLS: the SDK never pins TLS versions, key-exchange groups,
 # curves or cipher suites. The TLS library's defaults are what negotiate the
 # hybrid X25519MLKEM768 key exchange; a pinned list silently turns it off.
+# OpenSSL version caps (SSL_*set_{min,max}_proto_version, TLS1_x_VERSION, SSL_OP_NO_TLSv1_x) are matched too.
 # See README "Post-quantum TLS".
-tlspin='CurlOption\.(proxy_)?(ssl_cipher_list|tls13_ciphers|ssl_ec_curves|sslversion)\b|CURLOPT_(PROXY_)?(SSL_CIPHER_LIST|TLS13_CIPHERS|SSL_EC_CURVES|SSLVERSION)\b|\bCURL_SSLVERSION_[A-Za-z0-9_]+\b|\b(2_*6_*2_*1_*4_*4|3_*2_*7_*6_*8_*0|3_*9_*3_*2_*1_*6)\b|\b(WINHTTP_OPTION_SECURE_PROTOCOLS|WINHTTP_FLAG_SECURE_PROTOCOL_[A-Z0-9_]+|SCH_CREDENTIALS|TLS_PARAMETERS|SSL_(CTX_)?set1_(groups|curves)(_list)?|SSL_(CTX_)?set_(cipher_list|ciphersuites))\b|\b(1_*0_*0_*8_*3|1_*0_*2_*7_*6|1_*0_*2_*9_*8|1_*0_*2_*5_*9|1_*0_*2_*7_*7)\b'
+tlspin='CurlOption\.(proxy_)?(ssl_cipher_list|tls13_ciphers|ssl_ec_curves|sslversion)\b|CURLOPT_(PROXY_)?(SSL_CIPHER_LIST|TLS13_CIPHERS|SSL_EC_CURVES|SSLVERSION)\b|\bCURL_SSLVERSION_[A-Za-z0-9_]+\b|\b(2_*6_*2_*1_*4_*4|3_*2_*7_*6_*8_*0|3_*9_*3_*2_*1_*6)\b|\b(WINHTTP_OPTION_SECURE_PROTOCOLS|WINHTTP_FLAG_SECURE_PROTOCOL_[A-Z0-9_]+|SCH_CREDENTIALS|TLS_PARAMETERS|SSL_(CTX_)?set1_(groups|curves)(_list)?|SSL_(CTX_)?set_(cipher_list|ciphersuites|min_proto_version|max_proto_version)|SSL_OP_NO_TLSv1(_[0-3])?|TLS1(_[0-3])?_VERSION)\b|\b(1_*0_*0_*8_*3|1_*0_*2_*7_*6|1_*0_*2_*9_*8|1_*0_*2_*5_*9|1_*0_*2_*7_*7)\b'
 # (numeric CURLOPT values incl. PROXY_ siblings, also with D digit separators
 # such as 10_298, and the CURL_SSLVERSION_MAX_TLSv1_0..1_2 caps 262144/327680/
 # 393216 (hex spellings collide with unrelated flags). The bare option numbers of SSLVERSION (32),
