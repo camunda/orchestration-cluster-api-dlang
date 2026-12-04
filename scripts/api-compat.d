@@ -820,9 +820,11 @@ private string label(string sig, const string[string] display)
 private string nowList(Sym)(Sym n)
 {
     import std.algorithm : uniq;
-    // `final` is not part of the signature, so name it here: an approval for
-    // an overridable replacement must not cover a later non-overridable one.
+    // Visibility and `final` are not part of the signature, so name them
+    // here: an approval for a public or overridable replacement must not cover
+    // a later protected or final one (see labelKeepsDefaults).
     auto ls = n.overloads.map!(nv => "`"
+            ~ (visRank(n.overloadProtection.get(nv, n.protection)) < 2 ? "protected " : "")
             ~ (!n.overloadOverridable.get(nv, true) && !nv.startsWith("static:") ? "final " : "")
             ~ label(nv, n.display) ~ "`").array;
     ls.sort();
@@ -1031,6 +1033,9 @@ string[] parseSuppressions(string text)
 ///   overload the entry names must still exist;
 /// - adding default arguments to an approved overload: a `(defaults MASK)`
 ///   label matches when it keeps every default the entry recorded;
+/// - relaxing an approved overload: a `protected` or `final` the entry
+///   recorded may be dropped (but a newly protected or final overload does
+///   not match);
 /// - appending fields after an approved layout change: the current layout
 ///   must start with the approved one.
 /// Replacing the approved overload again, removing one of its defaults, or
@@ -1092,9 +1097,23 @@ private string[] backticked(string s)
 }
 
 /// Whether overload label `have` is the approved label `want`, possibly with
-/// more default arguments (never fewer).
+/// more default arguments (never fewer), and possibly relaxed: a `protected` or
+/// `final` prefix the approval recorded may be gone, but none may be added.
 private bool labelKeepsDefaults(string want, string have)
 {
+    if (want == have)
+        return true;
+    static bool take(ref string l, string prefix)
+    {
+        if (!l.startsWith(prefix))
+            return false;
+        l = l[prefix.length .. $];
+        return true;
+    }
+    const wantProtected = take(want, "protected "), haveProtected = take(have, "protected ");
+    const wantFinal = take(want, "final "), haveFinal = take(have, "final ");
+    if ((haveProtected && !wantProtected) || (haveFinal && !wantFinal))
+        return false;
     if (want == have)
         return true;
     static void split(string l, out string base, out string mask)
@@ -1695,6 +1714,29 @@ unittest // an approval for a virtual replacement does not cover a final one
     // Static members already read as `static`, not `final static`.
     assert(!diff(q{ class C { void f(int x = 0) {} } }, q{ class C { static void f(int x) {} } })
             .join.canFind("final static"));
+}
+
+unittest // approvals survive relaxed visibility or overridability, not narrowed
+{
+    static string[] covered(string base, string approved, string now)
+    {
+        auto a = diff(base, approved), b = diff(base, now);
+        assert(a.length == 1 && b.length == 1, a.join("\n") ~ "\n--\n" ~ b.join("\n"));
+        string[] rem, ok;
+        applySuppressions(b, ["v11.0.0 " ~ a[0]], "v11.0.0", rem, ok);
+        return ok;
+    }
+    // A final replacement made virtual again keeps its approval ...
+    assert(covered(q{ class C { void f(int x = 0) {} } }, q{ class C { final void f(int x) {} } },
+            q{ class C { void f(int x) {} } }).length == 1);
+    // ... and a protected one made public.
+    assert(covered(q{ class C { void f(int) {} } }, q{ class C { protected void f(string) {} } },
+            q{ class C { void f(string) {} } }).length == 1);
+    // Narrowing the approved replacement needs a fresh approval.
+    assert(covered(q{ class C { void f(int) {} } }, q{ class C { void f(string) {} } },
+            q{ class C { protected void f(string) {} } }).length == 0);
+    assert(covered(q{ class C { void f(int) {} } }, q{ class C { void f(string) {} } },
+            q{ class C { final void f(string) {} } }).length == 0);
 }
 
 unittest // an approval survives compatible overload additions and reordering
