@@ -94,9 +94,9 @@ comparison before publishing (`publish.yml`, `scripts/api-compat-release.sh`).
 README "API compatibility" lists what counts as a break.
 
 An intended break is recorded by copying its `<baseline tag> BREAK ...` lines into
-`api-compat-suppressions.txt`; a PR that changes that file needs the
-`breaking-change-approved` label. Do not apply the label yourself: ask the
-maintainer. Run `make api-compat BASE=v<N>.<x>.<y>` (the last release of the
+`api-compat-suppressions.txt`; a PR that changes its entries (not just
+comments) needs the `breaking-change-approved` label. Do not apply the label
+yourself: ask the maintainer. Run `make api-compat BASE=v<N>.<x>.<y>` (the last release of the
 major) before pushing to a stable branch. The job is meant to be a required
 check in the stable-branch ruleset.
 

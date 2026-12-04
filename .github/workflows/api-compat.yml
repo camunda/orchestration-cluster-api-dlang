@@ -9,8 +9,8 @@ name: API compatibility
 # main and turns itself on with the first release.
 #
 # Intended breaks are recorded in api-compat-suppressions.txt (which the
-# release gate reads too). A PR that changes that file needs the
-# `breaking-change-approved` label.
+# release gate reads too). A PR that changes its entries (comment-only
+# changes do not count) needs the `breaking-change-approved` label.
 
 on:
   pull_request:
@@ -48,7 +48,19 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'breaking-change-approved') }}
         run: |
+          set -euo pipefail
           if git diff --quiet "$BASE_SHA" HEAD -- api-compat-suppressions.txt; then
+            exit 0
+          fi
+          # Only entries approve breaks; the checker ignores blank and `#` lines
+          # (parseSuppressions in scripts/api-compat.d), so a comment-only change
+          # (or adding the file with no entries) needs no label.
+          entries() {
+            { git show "$1:api-compat-suppressions.txt" 2>/dev/null || true; } |
+              sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | { grep -v -e '^#' -e '^$' || true; }
+          }
+          if [ "$(entries "$BASE_SHA")" = "$(entries HEAD)" ]; then
+            echo "api-compat-suppressions.txt changed in comments only; no approval needed."
             exit 0
           fi
           git diff "$BASE_SHA" HEAD -- api-compat-suppressions.txt
@@ -101,7 +113,7 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npm run bundle:spec
-          dub run -q --single scripts/generate.d
+          python3 scripts/generate.py
           git diff --stat -- external-spec/bundled source/camunda/generated docs examples
 
       - name: Check API compatibility

@@ -17,7 +17,7 @@ help:
 	@echo "  make config-reference         Inject CAMUNDA_* table into README.md"
 	@echo "  make config-reference-check   CI: fail if the table drifted"
 	@echo "  make example-coverage         Every spec operation has a region in examples/"
-	@echo "  make api-compat [BASE=ref]    Public-API breaks vs a git ref (default origin/main; e.g. BASE=v11.0.0)"
+	@echo "  make api-compat [BASE=ref]    Public-API breaks vs a git ref (default origin/stable/10; e.g. BASE=v10.9.1)"
 	@echo "  make docs-md                  Generate docs-md/d-sdk/ for camunda-docs"
 	@echo "  make check                    Full local CI gate"
 
@@ -67,7 +67,7 @@ example-coverage:
 # Public-API compatibility (see README "API compatibility"). Compares the
 # working tree with BASE checked out into a temporary git worktree.
 # Exit 1 means breaking changes; 2 means the check itself failed.
-BASE ?= origin/main
+BASE ?= origin/stable/10
 API_COMPAT_BIN = scripts/.dub/bin/api-compat
 api-compat:
 	dub build -q --single scripts/api-compat.d

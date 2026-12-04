@@ -486,7 +486,7 @@ that compiled against an earlier `N.x`. `main` publishes `-alpha` prereleases
 and makes no compatibility promise.
 
 `scripts/api-compat.d` extracts the public API of the `camunda` packages
-(root, `:runtime`, `:openapi`) with `ldc2 -X` and compares it with a baseline.
+(the root package and `:runtime`) with `ldc2 -X` and compares it with a baseline.
 These count as breaks:
 
 - a public, protected or export symbol removed, renamed or made less visible
@@ -524,16 +524,15 @@ parameter defaults), are not breaks.
   covers every target; the tag limits the approval to that baseline release,
   and a changed signature names its new overloads, so a later different
   change needs a new entry). Both the PR check and the release gate skip listed
-  breaks and print them as `APPROVED`. A PR that changes the file needs the
-  `breaking-change-approved` label. As a last resort, run the Publish
-  workflow manually with `api_break_approved`.
+  breaks and print them as `APPROVED`. A PR that changes the file's entries
+  (comments do not count) needs the `breaking-change-approved` label. As a
+  last resort, run the Publish workflow manually with `api_break_approved`.
 
 Run it locally against any git ref (exit 1 means breaking changes):
 
 ```sh
-make api-compat                      # against origin/main
-make api-compat BASE=v11.0.0         # against a release
-make api-compat BASE=origin/stable/11
+make api-compat                      # against origin/stable/10
+make api-compat BASE=v10.9.1         # against a release (what CI compares with)
 ```
 
 ## License
