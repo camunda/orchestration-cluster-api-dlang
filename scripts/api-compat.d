@@ -820,7 +820,11 @@ private string label(string sig, const string[string] display)
 private string nowList(Sym)(Sym n)
 {
     import std.algorithm : uniq;
-    auto ls = n.overloads.map!(nv => "`" ~ label(nv, n.display) ~ "`").array;
+    // `final` is not part of the signature, so name it here: an approval for
+    // an overridable replacement must not cover a later non-overridable one.
+    auto ls = n.overloads.map!(nv => "`"
+            ~ (!n.overloadOverridable.get(nv, true) && !nv.startsWith("static:") ? "final " : "")
+            ~ label(nv, n.display) ~ "`").array;
     ls.sort();
     return ls.length ? ls.uniq.join(", ") : "none";
 }
@@ -1678,6 +1682,19 @@ unittest // successive default removals and template replacements need fresh app
     string[] rem2, ok2;
     applySuppressions(t2, ["v11.0.0 " ~ t1[0]], "v11.0.0", rem2, ok2);
     assert(ok2.length == 0 && rem2.length == 1, t1[0] ~ "\n" ~ t2[0]);
+}
+
+unittest // an approval for a virtual replacement does not cover a final one
+{
+    auto a = diff(q{ class C { void f(int x = 0) {} } }, q{ class C { void f(int x) {} } });
+    auto b = diff(q{ class C { void f(int x = 0) {} } }, q{ class C { final void f(int x) {} } });
+    assert(a.length == 1 && b.length == 1, a.join("\n") ~ b.join("\n"));
+    string[] rem, ok;
+    applySuppressions(b, ["v11.0.0 " ~ a[0]], "v11.0.0", rem, ok);
+    assert(ok.length == 0 && rem.length == 1, a[0] ~ "\n" ~ b[0]);
+    // Static members already read as `static`, not `final static`.
+    assert(!diff(q{ class C { void f(int x = 0) {} } }, q{ class C { static void f(int x) {} } })
+            .join.canFind("final static"));
 }
 
 unittest // an approval survives compatible overload additions and reordering
