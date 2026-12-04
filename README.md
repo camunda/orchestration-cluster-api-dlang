@@ -520,6 +520,37 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 
 <!-- END_CONFIG_REFERENCE -->
 
+## Post-quantum TLS
+
+The SDK sets no TLS version, key-exchange group, curve or cipher suite: the
+platform's TLS library picks them. So whether a connection uses the hybrid
+post-quantum key exchange `X25519MLKEM768` depends on that library, and on the
+server offering it.
+
+| Platform | TLS stack | Hybrid `X25519MLKEM768` |
+| --- | --- | --- |
+| Linux, BSD | libcurl + OpenSSL | OpenSSL 3.5 or later (on by default) |
+| Linux, BSD | libcurl + GnuTLS | GnuTLS 3.8.9 or later |
+| Linux, BSD | libcurl + other backends (wolfSSL, mbedTLS, rustls) | depends on the backend's version and defaults |
+| macOS, system `/usr/bin/curl` libcurl | LibreSSL (3.3.x on current macOS) | not supported: that LibreSSL has no ML-KEM. Link a libcurl built on OpenSSL 3.5+ (e.g. Homebrew `curl`) |
+| Windows | WinHTTP / SChannel | only on Windows releases whose SChannel offers ML-KEM hybrids; older releases negotiate classical X25519/ECDHE |
+
+To check what your runtime uses:
+
+- libcurl backend: `curl -V` (the TLS library and version are on the first
+  line) for the libcurl the program loads.
+- Negotiated group: `openssl s_client -connect <host>:443 -groups X25519MLKEM768`
+  (OpenSSL 3.5+) shows `Negotiated TLS1.3 group: X25519MLKEM768` when the
+  server supports it, or capture the handshake with Wireshark and look at the
+  `key_share` extension.
+
+`scripts/check-safe.sh` fails the build if SDK code pins TLS versions, groups,
+curves or cipher suites, since a pinned list would silently disable the hybrid.
+If you configure TLS yourself (for example a custom OpenSSL configuration file
+with `Groups` / `CipherSuites`, a libcurl built with restricted defaults, or a
+Windows TLS cipher-suite / curve policy), you can disable post-quantum key
+exchange the same way: keep `X25519MLKEM768` in any group list you set.
+
 ## Safety
 
 Every module is `@safe`. Escapes live in `runtime/source/camunda/safeio.d` (and three
