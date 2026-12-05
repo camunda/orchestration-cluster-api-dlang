@@ -14,6 +14,9 @@ enum AuthStrategy
     none = "NONE",
     oauth = "OAUTH",
     basic = "BASIC",
+    /// A static `Authorization: Bearer <token>` (no refresh), e.g. for a
+    /// remote Nano (>= 0.16.0) started with `NANOBPM_API_TOKEN`.
+    bearer = "BEARER",
 }
 
 enum LogLevel
@@ -125,6 +128,9 @@ struct CamundaConfig
     string oauthCacheDir;
     string basicAuthUsername;
     string basicAuthPassword;
+    /// Static bearer token for `AuthStrategy.bearer`
+    /// (`CAMUNDA_BEARER_TOKEN`). A secret: never log it.
+    string bearerToken;
     string defaultTenantId;
     string[] tenantIds;
     BackpressureProfile backpressureProfile = BackpressureProfile.balanced;
@@ -207,10 +213,11 @@ struct CamundaConfig
         c.oauthCacheDir = get("CAMUNDA_OAUTH_CACHE_DIR");
         c.basicAuthUsername = get("CAMUNDA_BASIC_AUTH_USERNAME");
         c.basicAuthPassword = get("CAMUNDA_BASIC_AUTH_PASSWORD");
+        c.bearerToken = get("CAMUNDA_BEARER_TOKEN");
 
         auto explicit = get("CAMUNDA_AUTH_STRATEGY");
         c.authStrategy = resolveStrategy(explicit, c.clientId, c.clientSecret,
-            c.basicAuthUsername, c.basicAuthPassword);
+            c.basicAuthUsername, c.basicAuthPassword, c.bearerToken);
 
         c.defaultTenantId = first(["CAMUNDA_DEFAULT_TENANT_ID", "CAMUNDA_TENANT_ID"]);
         c.tenantIds = parseTenantIds(get("CAMUNDA_TENANT_IDS"), c.defaultTenantId);
@@ -272,6 +279,8 @@ struct CamundaConfig
                 throw new ConfigException(
                     "BASIC strategy requires CAMUNDA_BASIC_AUTH_USERNAME and CAMUNDA_BASIC_AUTH_PASSWORD");
         }
+        if (authStrategy == AuthStrategy.bearer && !bearerToken.length)
+            throw new ConfigException("BEARER strategy requires CAMUNDA_BEARER_TOKEN");
         // Pairing is about presence, never length: a PEM certificate and its
         // private key are different documents, so their lengths differ.
         // Each side may come inline or from a file (mixed-source pairs are
@@ -304,7 +313,7 @@ string normalizeRestAddress(string raw, bool exact = false)
 }
 
 private AuthStrategy resolveStrategy(string explicit, string clientId, string clientSecret,
-    string basicUser, string basicPass)
+    string basicUser, string basicPass, string bearerToken)
 {
     if (explicit.length)
     {
@@ -312,10 +321,11 @@ private AuthStrategy resolveStrategy(string explicit, string clientId, string cl
         {
         case "OAUTH": return AuthStrategy.oauth;
         case "BASIC": return AuthStrategy.basic;
+        case "BEARER": return AuthStrategy.bearer;
         case "NONE": return AuthStrategy.none;
         default:
             throw new ConfigException(
-                format("unknown CAMUNDA_AUTH_STRATEGY %s (expected OAUTH, BASIC or NONE)", explicit));
+                format("unknown CAMUNDA_AUTH_STRATEGY %s (expected OAUTH, BASIC, BEARER or NONE)", explicit));
         }
     }
     const hasOauth = clientId.length && clientSecret.length;
@@ -325,6 +335,8 @@ private AuthStrategy resolveStrategy(string explicit, string clientId, string cl
             "Both OAuth and Basic credentials are set, but CAMUNDA_AUTH_STRATEGY is not configured");
     if (hasOauth) return AuthStrategy.oauth;
     if (hasBasic) return AuthStrategy.basic;
+    // Only after OAuth and Basic, so their detection is unchanged.
+    if (bearerToken.length) return AuthStrategy.bearer;
     return AuthStrategy.none;
 }
 
@@ -701,4 +713,42 @@ unittest
         assert(false);
     }
     catch (ConfigException) {}
+}
+
+// BEARER: explicit, implicit (only the token set), and missing token.
+unittest
+{
+    import std.algorithm.searching : canFind;
+    auto explicit = CamundaConfig.fromMap([
+        "CAMUNDA_AUTH_STRATEGY": "bearer",
+        "CAMUNDA_BEARER_TOKEN": "tok",
+    ]);
+    assert(explicit.authStrategy == AuthStrategy.bearer);
+    assert(explicit.bearerToken == "tok");
+
+    auto implicit = CamundaConfig.fromMap(["CAMUNDA_BEARER_TOKEN": "tok"]);
+    assert(implicit.authStrategy == AuthStrategy.bearer);
+
+    // Existing detection keeps precedence over a bearer token.
+    auto basic = CamundaConfig.fromMap([
+        "CAMUNDA_BEARER_TOKEN": "tok",
+        "CAMUNDA_BASIC_AUTH_USERNAME": "demo",
+        "CAMUNDA_BASIC_AUTH_PASSWORD": "demo",
+    ]);
+    assert(basic.authStrategy == AuthStrategy.basic);
+    auto oauth = CamundaConfig.fromMap([
+        "CAMUNDA_BEARER_TOKEN": "tok",
+        "CAMUNDA_CLIENT_ID": "id",
+        "CAMUNDA_CLIENT_SECRET": "secret",
+    ]);
+    assert(oauth.authStrategy == AuthStrategy.oauth);
+
+    bool threw;
+    try CamundaConfig.fromMap(["CAMUNDA_AUTH_STRATEGY": "BEARER"]);
+    catch (ConfigException e)
+    {
+        threw = true;
+        assert(e.msg.canFind("CAMUNDA_BEARER_TOKEN"), e.msg);
+    }
+    assert(threw);
 }

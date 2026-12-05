@@ -2146,3 +2146,70 @@ unittest
         assert(sent == (sendDeadlineEnforceable ? 1 : 0), "the late request reached the server");
     }
 }
+
+version (unittest)
+{
+    /// Answers `count` requests with 200 `{}` and puts each request's
+    /// `Authorization` header value (empty when absent) on `auths`.
+    private void authCaptureServer(int count, Chan!int port, Chan!string auths)
+    {
+        import std.socket : TcpSocket, InternetAddress, SocketOption, SocketOptionLevel;
+        import std.string : indexOf, lineSplitter, toLower, strip;
+        import std.algorithm.searching : startsWith;
+        auto listener = new TcpSocket();
+        scope (exit) listener.close();
+        listener.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(16);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        foreach (i; 0 .. count)
+        {
+            auto c = listener.accept();
+            scope (exit) c.close();
+            string got;
+            ubyte[4096] chunk;
+            while (got.indexOf("\r\n\r\n") < 0)
+            {
+                const n = c.receive(chunk[]);
+                if (n <= 0) break;
+                got ~= cast(const(char)[]) chunk[0 .. n];
+            }
+            string auth;
+            foreach (line; got.lineSplitter)
+                if (line.toLower.startsWith("authorization:"))
+                    auth = line["authorization:".length .. $].strip.idup;
+            auths.put(auth);
+            c.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+                ~ "Connection: close\r\n\r\n{}");
+        }
+    }
+}
+
+// BEARER sends the static token on the topology probe and on a REST
+// operation, against a local server.
+unittest
+{
+    import std.conv : to;
+    auto port = Chan!int.make;
+    auto auths = Chan!string.make;
+    auto server = spawnBackground(&authCaptureServer, 2, port, auths);
+    scope (exit) server.join();
+    int p;
+    port.take(p);
+    CamundaOptions o;
+    o.config = [
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_BEARER_TOKEN": "nano-token",
+    ];
+    auto t = new Transport(o);
+    scope (exit) t.close();
+    assert(t.config.authStrategy == AuthStrategy.bearer);
+    t.requestJson("GET", "/topology", JSONValue.init, null);
+    t.requestJson("POST", "/process-instances/search", JSONValue.emptyObject, null);
+    foreach (i; 0 .. 2)
+    {
+        string a;
+        auths.take(a);
+        assert(a == "Bearer nano-token", a);
+    }
+}
