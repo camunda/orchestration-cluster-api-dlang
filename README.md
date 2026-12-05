@@ -179,11 +179,32 @@ credentials that are present):
 | --- | --- |
 | `OAUTH` | `CAMUNDA_CLIENT_ID`, `CAMUNDA_CLIENT_SECRET`, `CAMUNDA_OAUTH_URL`, optional `CAMUNDA_TOKEN_AUDIENCE`, `CAMUNDA_OAUTH_SCOPE` |
 | `BASIC` | `CAMUNDA_BASIC_AUTH_USERNAME`, `CAMUNDA_BASIC_AUTH_PASSWORD` |
+| `BEARER` | `CAMUNDA_BEARER_TOKEN` (static, never refreshed) |
 | `NONE`  | — (local development) |
 
 OAuth uses the client-credentials grant. Tokens are cached in memory and
 refreshed 30 seconds before expiry. Set `CAMUNDA_OAUTH_CACHE_DIR` to persist
 them across process restarts.
+
+When `CAMUNDA_AUTH_STRATEGY` is unset, `BEARER` is chosen only if
+`CAMUNDA_BEARER_TOKEN` is the sole credential; OAuth and Basic credentials
+take precedence. `BEARER` without a token is a `ConfigException` when the
+client is created.
+
+### Connecting to a remote Nano (>= 0.16.0)
+
+Nano 0.16.0 and later listen on loopback only unless started with
+`NANOBPM_API_TOKEN`; remote peers must then send that token as a bearer
+token on every request (REST and the `/v2/topology` probe):
+
+```bash
+# server
+# start Nano with NANOBPM_API_TOKEN=s3cret in its environment
+# client
+export CAMUNDA_REST_ADDRESS=https://nano.example.com:8080
+export CAMUNDA_AUTH_STRATEGY=BEARER   # optional: inferred from the token
+export CAMUNDA_BEARER_TOKEN=s3cret
+```
 
 ## Custom HTTP headers
 
@@ -479,7 +500,7 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_REST_ADDRESS` | `http://localhost:8080` | Cluster REST endpoint. `/v2` is appended automatically when absent. |
 | `ZEEBE_REST_ADDRESS` | — | Legacy alias for `CAMUNDA_REST_ADDRESS` (used only when the latter is unset). |
 | `CAMUNDA_REST_ADDRESS_EXACT` | `false` | Disable the automatic `/v2` suffix so `CAMUNDA_REST_ADDRESS` is used as the base path. |
-| `CAMUNDA_AUTH_STRATEGY` | — | `NONE`, `BASIC`, or `OAUTH`. Auto-detected from the supplied credentials when unset. |
+| `CAMUNDA_AUTH_STRATEGY` | — | `NONE`, `BASIC`, `OAUTH`, or `BEARER`. Auto-detected from the supplied credentials when unset. |
 | `CAMUNDA_CLIENT_ID` | — | OAuth client id. |
 | `CAMUNDA_CLIENT_SECRET` | — | OAuth client secret. |
 | `CAMUNDA_CLIENT_AUTH_CLIENTID` | — | Legacy alias for `CAMUNDA_CLIENT_ID`. |
@@ -490,6 +511,7 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_OAUTH_CACHE_DIR` | — | Directory for the on-disk OAuth token cache. Unset disables disk caching. |
 | `CAMUNDA_BASIC_AUTH_USERNAME` | — | Basic-auth username. |
 | `CAMUNDA_BASIC_AUTH_PASSWORD` | — | Basic-auth password. |
+| `CAMUNDA_BEARER_TOKEN` | — | Static bearer token sent as `Authorization: Bearer <token>` (strategy `BEARER`). A secret. |
 | `CAMUNDA_DEFAULT_TENANT_ID` | — | Default tenant id applied to tenant-aware operations (alias `CAMUNDA_TENANT_ID`). |
 | `CAMUNDA_DEFAULT_HEADERS` | — | Custom headers sent with every API request, as a JSON object of header name to value (`{"X-Api-Key":"…"}`). Applied last, merged case-insensitively (may replace `Authorization` — and even `Content-Type`; for a multipart body you must then preserve the boundary parameter yourself); never sent to the OAuth token endpoint. Values may be secrets. |
 | `CAMUNDA_TENANT_ID` | — | Alias for `CAMUNDA_DEFAULT_TENANT_ID`. |

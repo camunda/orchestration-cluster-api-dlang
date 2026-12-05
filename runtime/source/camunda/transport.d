@@ -2146,3 +2146,83 @@ unittest
         assert(sent == (sendDeadlineEnforceable ? 1 : 0), "the late request reached the server");
     }
 }
+
+version (unittest)
+{
+    /// Answers `count` requests with 200 `{}` and puts each request's
+    /// `Authorization` header value (empty when absent) on `auths`.
+    private void authCaptureServer(int count, Chan!int port, Chan!string auths, Chan!int quit)
+    {
+        import std.socket : TcpSocket, InternetAddress, Socket, SocketSet, SocketOption, SocketOptionLevel;
+        import std.string : indexOf, lineSplitter, toLower, strip;
+        import std.algorithm.searching : startsWith;
+        import core.time : msecs, seconds;
+        auto listener = new TcpSocket();
+        scope (exit) listener.close();
+        listener.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(16);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        int served, q;
+        auto set = new SocketSet();
+        while (served < count && !quit.tryTake(q))
+        {
+            set.reset();
+            set.add(listener);
+            if (Socket.select(set, null, null, 20.msecs) <= 0) continue;
+            auto c = listener.accept();
+            scope (exit) c.close();
+            // Bounded reads: an incomplete request cannot block shutdown.
+            c.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 5.seconds);
+            string got;
+            ubyte[4096] chunk;
+            while (got.indexOf("\r\n\r\n") < 0)
+            {
+                const n = c.receive(chunk[]);
+                if (n <= 0) break;
+                got ~= cast(const(char)[]) chunk[0 .. n];
+            }
+            if (got.indexOf("\r\n\r\n") < 0) continue;
+            served++;
+            string auth;
+            foreach (line; got.lineSplitter)
+                if (line.toLower.startsWith("authorization:"))
+                    auth = line["authorization:".length .. $].strip.idup;
+            auths.put(auth);
+            c.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+                ~ "Connection: close\r\n\r\n{}");
+        }
+    }
+}
+
+// BEARER sends the static token on the topology probe and on a REST
+// operation, against a local server.
+unittest
+{
+    import std.conv : to;
+    auto port = Chan!int.make;
+    auto auths = Chan!string.make;
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&authCaptureServer, 2, port, auths, quit);
+    scope (exit) server.join();
+    scope (exit) quit.put(1); // runs first: lets the server exit even if the test fails early
+    int p;
+    port.take(p);
+    CamundaOptions o;
+    o.config = [
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "BEARER", // independent of the process environment
+        "CAMUNDA_BEARER_TOKEN": "nano-token",
+    ];
+    auto t = new Transport(o);
+    scope (exit) t.close();
+    assert(t.config.authStrategy == AuthStrategy.bearer);
+    t.requestJson("GET", "/topology", JSONValue.init, null);
+    t.requestJson("POST", "/process-instances/search", JSONValue.emptyObject, null);
+    foreach (i; 0 .. 2)
+    {
+        string a;
+        auths.take(a);
+        assert(a == "Bearer nano-token", a);
+    }
+}

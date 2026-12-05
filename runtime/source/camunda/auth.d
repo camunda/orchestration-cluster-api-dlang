@@ -1,6 +1,7 @@
 /// Authentication strategies and token management.
 ///
-/// OAUTH (client-credentials, in-memory + optional disk cache), BASIC, NONE.
+/// OAUTH (client-credentials, in-memory + optional disk cache), BASIC,
+/// BEARER (static token), NONE.
 module camunda.auth;
 
 @safe:
@@ -142,6 +143,7 @@ final class Authentication
     private string oauthScope;
     private string basicUsername;
     private string basicPassword;
+    private string bearerToken;
     private string oauthCacheDir;
     // Set once a cache operation overran `diskCacheTimeoutMs`: the cache is
     // then skipped for the life of this instance, so a hung filesystem
@@ -173,6 +175,7 @@ final class Authentication
         this.oauthScope = config.oauthScope;
         this.basicUsername = config.basicAuthUsername;
         this.basicPassword = config.basicAuthPassword;
+        this.bearerToken = config.bearerToken;
         this.oauthCacheDir = config.oauthCacheDir;
         this.clock = clock;
         this.fetchSlot = Chan!int.make;
@@ -240,6 +243,9 @@ final class Authentication
         case AuthStrategy.basic:
             h["Authorization"] = "Basic " ~ basicToken(basicUsername, basicPassword);
             break;
+        case AuthStrategy.bearer:
+            h["Authorization"] = "Bearer " ~ bearerToken;
+            break;
         case AuthStrategy.oauth:
             h["Authorization"] = "Bearer " ~ withFetchSlot(&accessToken);
             break;
@@ -248,7 +254,7 @@ final class Authentication
     }
 
     /// The headers when they are ready without blocking: always for `none`
-    /// and `basic`, and for OAuth while a valid token is cached in memory.
+    /// `basic` and `bearer`, and for OAuth while a valid token is cached in memory.
     /// Returns false when getting them would fetch (or read) a token; call
     /// `headers` off any latency-sensitive thread then.
     bool tryHeaders(out string[string] h)
@@ -518,4 +524,16 @@ unittest
     cfg.basicAuthPassword = "demo";
     auto auth = new Authentication(cfg, new TestClock);
     assert(auth.headers()["Authorization"] == "Basic ZGVtbzpkZW1v");
+}
+
+unittest
+{
+    import camunda.clock : TestClock;
+    CamundaConfig cfg;
+    cfg.authStrategy = AuthStrategy.bearer;
+    cfg.bearerToken = "static-tok";
+    auto auth = new Authentication(cfg, new TestClock);
+    assert(auth.headers()["Authorization"] == "Bearer static-tok");
+    string[string] h;
+    assert(auth.tryHeaders(h) && h["Authorization"] == "Bearer static-tok");
 }
