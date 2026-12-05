@@ -2151,21 +2151,29 @@ version (unittest)
 {
     /// Answers `count` requests with 200 `{}` and puts each request's
     /// `Authorization` header value (empty when absent) on `auths`.
-    private void authCaptureServer(int count, Chan!int port, Chan!string auths)
+    private void authCaptureServer(int count, Chan!int port, Chan!string auths, Chan!int quit)
     {
-        import std.socket : TcpSocket, InternetAddress, SocketOption, SocketOptionLevel;
+        import std.socket : TcpSocket, InternetAddress, Socket, SocketSet, SocketOption, SocketOptionLevel;
         import std.string : indexOf, lineSplitter, toLower, strip;
         import std.algorithm.searching : startsWith;
+        import core.time : msecs, seconds;
         auto listener = new TcpSocket();
         scope (exit) listener.close();
         listener.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
         listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
         listener.listen(16);
         port.put((cast(InternetAddress) listener.localAddress).port);
-        foreach (i; 0 .. count)
+        int served, q;
+        auto set = new SocketSet();
+        while (served < count && !quit.tryTake(q))
         {
+            set.reset();
+            set.add(listener);
+            if (Socket.select(set, null, null, 20.msecs) <= 0) continue;
             auto c = listener.accept();
             scope (exit) c.close();
+            // Bounded reads: an incomplete request cannot block shutdown.
+            c.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 5.seconds);
             string got;
             ubyte[4096] chunk;
             while (got.indexOf("\r\n\r\n") < 0)
@@ -2174,6 +2182,8 @@ version (unittest)
                 if (n <= 0) break;
                 got ~= cast(const(char)[]) chunk[0 .. n];
             }
+            if (got.indexOf("\r\n\r\n") < 0) continue;
+            served++;
             string auth;
             foreach (line; got.lineSplitter)
                 if (line.toLower.startsWith("authorization:"))
@@ -2192,13 +2202,16 @@ unittest
     import std.conv : to;
     auto port = Chan!int.make;
     auto auths = Chan!string.make;
-    auto server = spawnBackground(&authCaptureServer, 2, port, auths);
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&authCaptureServer, 2, port, auths, quit);
     scope (exit) server.join();
+    scope (exit) quit.put(1); // runs first: lets the server exit even if the test fails early
     int p;
     port.take(p);
     CamundaOptions o;
     o.config = [
         "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "BEARER", // independent of the process environment
         "CAMUNDA_BEARER_TOKEN": "nano-token",
     ];
     auto t = new Transport(o);

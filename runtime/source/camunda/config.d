@@ -281,6 +281,13 @@ struct CamundaConfig
         }
         if (authStrategy == AuthStrategy.bearer && !bearerToken.length)
             throw new ConfigException("BEARER strategy requires CAMUNDA_BEARER_TOKEN");
+        if (authStrategy == AuthStrategy.bearer)
+        {
+            // The token goes verbatim into the Authorization header: reject
+            // control characters (CRLF injection) without echoing the secret.
+            import camunda.transport : validateHeader;
+            validateHeader("Authorization", "Bearer " ~ bearerToken, "CAMUNDA_BEARER_TOKEN");
+        }
         // Pairing is about presence, never length: a PEM certificate and its
         // private key are different documents, so their lengths differ.
         // Each side may come inline or from a file (mixed-source pairs are
@@ -713,6 +720,26 @@ unittest
         assert(false);
     }
     catch (ConfigException) {}
+}
+
+// BEARER: a token with a control character (CR, LF, NUL, DEL) is rejected
+// at construction and the error does not leak the token.
+unittest
+{
+    import std.algorithm.searching : canFind;
+    foreach (bad; ["tok\r\nX-Injected: yes", "tok\nx", "tok\rx", "tok\0x", "tok\x7fx"])
+    {
+        try
+        {
+            CamundaConfig.fromMap(["CAMUNDA_AUTH_STRATEGY": "BEARER", "CAMUNDA_BEARER_TOKEN": bad]);
+            assert(false, "control character accepted");
+        }
+        catch (ConfigException e)
+        {
+            assert(e.msg.canFind("CAMUNDA_BEARER_TOKEN"), e.msg);
+            assert(!e.msg.canFind("tok"), e.msg);
+        }
+    }
 }
 
 // BEARER: explicit, implicit (only the token set), and missing token.
