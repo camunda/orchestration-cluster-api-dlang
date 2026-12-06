@@ -588,7 +588,8 @@ For mTLS client keys and for private CAs, use **ECDSA P-384 or RSA-3072 and up**
 from 2027-03-15, and P-256 is best treated as near end of life. To make one:
 
 ```bash
-openssl ecparam -name secp384r1 -genkey -noout -out client.key   # or: -newkey rsa:3072
+openssl ecparam -name secp384r1 -genkey -noout -out client.key   # ECDSA P-384
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out client.key   # or RSA-3072
 ```
 
 The SDK enforces none of this, so it keeps connecting to every Camunda 8
