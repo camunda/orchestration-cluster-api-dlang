@@ -43,6 +43,9 @@ struct HttpRequest
     /// PKCS#12 client certificate + key (CAMUNDA_TLS_KEYSTORE_PATH/_PASSWORD).
     string keystorePath;
     string keystorePassword;
+    /// Fail when the server certificate's revocation status is unknown or
+    /// offline (CAMUNDA_TLS_REVOCATION_HARD_FAIL). WinHTTP only; off by default.
+    bool revocationHardFail;
     /// A long poll (job activation): see `WireRequest.longPoll`.
     bool longPoll;
     /// Send on a new connection, never a reused one: see
@@ -345,6 +348,7 @@ struct WireRequest
     string certPath, keyPath, caPath, keyPassphrase;
     string certPem, keyPem, caPem;
     string keystorePath, keystorePassword;
+    bool revocationHardFail;
     /// A long poll (job activation): it may wait on the server for a long
     /// time, so it does not count against the engine's connection limit.
     bool longPoll;
@@ -378,6 +382,7 @@ struct WireRequest
         r.caPem = caPem;
         r.keystorePath = keystorePath;
         r.keystorePassword = keystorePassword;
+        r.revocationHardFail = revocationHardFail;
         r.longPoll = longPoll;
         r.freshConnection = freshConnection;
         r.sendBeforeMonoMs = sendBeforeMonoMs;
@@ -429,6 +434,7 @@ WireRequest toWire(const ref HttpRequest req)
     w.caPem = req.caPem;
     w.keystorePath = req.keystorePath;
     w.keystorePassword = req.keystorePassword;
+    w.revocationHardFail = req.revocationHardFail;
     w.longPoll = req.longPoll;
     w.freshConnection = req.freshConnection;
     w.sendBeforeMonoMs = req.sendBeforeMonoMs;

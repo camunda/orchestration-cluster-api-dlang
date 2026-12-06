@@ -158,6 +158,8 @@ final class Transport
         foreach (k, v; options.headers)
             validateHeader(k, v);
         _headers = mergeHeadersCaseInsensitive(_config.defaultHeaders, options.headers);
+        foreach (warning; tlsWarnings(_config.tls))
+            jobCommandLog(_config.logLevel, LogLevel.warn, warning);
     }
 
     static Transport fromEnv()
@@ -525,6 +527,7 @@ final class Transport
         req.caPem = _config.tls.ca;
         req.keystorePath = _config.tls.keystorePath;
         req.keystorePassword = _config.tls.keystorePassword;
+        req.revocationHardFail = _config.tls.revocationHardFail;
         return req;
     }
 
@@ -2225,4 +2228,61 @@ unittest
         auths.take(a);
         assert(a == "Bearer nano-token", a);
     }
+}
+
+/// Warnings (never errors) about the TLS settings, logged once when a
+/// transport is made: a client certificate key weaker than CNSA 1.0
+/// recommends (EC P-256, RSA under 3072 bits), and
+/// CAMUNDA_TLS_REVOCATION_HARD_FAIL where it has no effect (libcurl).
+/// The connection is made exactly as without the warning.
+string[] tlsWarnings(const ref TlsConfig tls) nothrow
+{
+    import camunda.pem : pemBlocks, weakPublicKey;
+    import std.file : readText;
+
+    string[] warnings;
+    string text = tls.cert;
+    string source = "CAMUNDA_MTLS_CERT";
+    if (!text.length && tls.certPath.length)
+    {
+        source = "CAMUNDA_MTLS_CERT_PATH";
+        try text = readText(tls.certPath);
+        catch (Exception) text = null; // the request reports an unreadable file
+    }
+    if (text.length)
+    {
+        try
+        {
+            const ders = pemBlocks(text, "CERTIFICATE");
+            if (ders.length)
+                if (const weak = weakPublicKey(ders[0]))
+                    warnings ~= "the mTLS client certificate (" ~ source ~ ") has an " ~ weak ~ " key; CNSA 1.0"
+                        ~ " recommends ECDSA P-384 or RSA-3072 and up for client keys and private CAs"
+                        ~ " (Chrome distrusts P-256 CA chains from 2027-03-15). The SDK still uses it.";
+        }
+        catch (Exception) {} // malformed PEM fails the request with the reason
+    }
+    bool curl = true;
+    version (Windows) curl = false;
+    if (curl && tls.revocationHardFail)
+        warnings ~= "CAMUNDA_TLS_REVOCATION_HARD_FAIL has no effect with libcurl, which does not fetch CRLs or"
+            ~ " OCSP; it applies to WinHTTP (Windows)";
+    return warnings;
+}
+
+unittest
+{
+    TlsConfig none;
+    assert(tlsWarnings(none) is null);
+    TlsConfig garbage;
+    garbage.cert = "not a pem";
+    assert(tlsWarnings(garbage) is null);
+    TlsConfig missing;
+    missing.certPath = "/nonexistent/camunda-client.pem";
+    assert(tlsWarnings(missing) is null);
+    TlsConfig hard;
+    hard.revocationHardFail = true;
+    bool curl = true;
+    version (Windows) curl = false;
+    assert(tlsWarnings(hard).length == (curl ? 1 : 0));
 }

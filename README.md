@@ -49,6 +49,8 @@ helps close that gap.
   - trust is the Windows certificate store, unless `CAMUNDA_MTLS_CA[_PATH]` is set,
     which replaces it;
   - revocation is checked, but soft-fails when the CRL/OCSP server can't be reached;
+    set `CAMUNDA_TLS_REVOCATION_HARD_FAIL=true` to refuse such a server instead (opt-in;
+    libcurl does not fetch CRLs or OCSP, so the setting only applies here);
   - client certificates take PKCS#8, PKCS#1 or SEC1 PEM keys, or a PKCS#12 keystore
     (`CAMUNDA_TLS_KEYSTORE_PATH`). Schannel needs a persisted key, so the key is
     imported into a CNG key named `camunda-sdk-<pid>-…` for the life of the
@@ -539,6 +541,7 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_MTLS_KEY_PASSPHRASE` | — | Passphrase protecting the mTLS client key, if any (encrypted PKCS#8). |
 | `CAMUNDA_TLS_KEYSTORE_PATH` | — | PKCS#12 (.p12/.pfx) file holding the client certificate and key; instead of CAMUNDA_MTLS_CERT/KEY. |
 | `CAMUNDA_TLS_KEYSTORE_PASSWORD` | — | Password of CAMUNDA_TLS_KEYSTORE_PATH. |
+| `CAMUNDA_TLS_REVOCATION_HARD_FAIL` | `false` | Opt-in: refuse a server certificate whose revocation status is unknown or offline (no reachable CRL/OCSP). Default is soft-fail; a revoked certificate always fails. Applies to WinHTTP (Windows); libcurl backends do not fetch CRLs/OCSP. |
 
 <!-- END_CONFIG_REFERENCE -->
 
@@ -577,6 +580,27 @@ If you configure TLS yourself (for example a custom OpenSSL configuration file
 with `Groups` / `CipherSuites`, a libcurl built with restricted defaults, or a
 Windows TLS cipher-suite / curve policy), a pinned list can disable post-quantum
 key exchange the same way; keep `X25519MLKEM768` in any group list you set.
+
+### Key and CA recommendations (CNSA 1.0)
+
+For mTLS client keys and for private CAs, use **ECDSA P-384 or RSA-3072 and up**
+(CNSA 1.0). Google Chrome stops trusting TLS chains with an ECDSA P-256 CA key
+from 2027-03-15, and P-256 is best treated as near end of life. To make one:
+
+```bash
+openssl ecparam -name secp384r1 -genkey -noout -out client.key   # or: -newkey rsa:3072
+```
+
+The SDK enforces none of this, so it keeps connecting to every Camunda 8
+cluster (SaaS and Self-Managed) whatever chain the server presents, P-256
+included:
+
+- it pins no TLS version, key-exchange group, signature algorithm or cipher
+  suite (see above), so the hybrid post-quantum key exchange `X25519MLKEM768`
+  is negotiated whenever both ends support it;
+- when the mTLS client certificate (`CAMUNDA_MTLS_CERT[_PATH]`) has an EC P-256
+  key or an RSA key under 3072 bits, it logs one warning naming the key type
+  and uses the certificate anyway. A PKCS#12 keystore is not inspected.
 
 ## Safety
 
