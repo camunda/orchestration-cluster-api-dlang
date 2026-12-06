@@ -678,10 +678,18 @@ unittest
     pki.ecChain("secp384r1");
     pki.openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", pki.path("rsa2048.key"),
         "-out", pki.path("rsa2048.pem"), "-days", "2", "-subj", "/CN=camunda test rsa2048"]);
+    pki.openssl(["req", "-x509", "-newkey", "rsa-pss", "-pkeyopt", "rsa_keygen_bits:2048", "-nodes",
+        "-keyout", pki.path("pss2048.key"), "-out", pki.path("pss2048.pem"), "-days", "2",
+        "-subj", "/CN=camunda test pss2048"]);
+    pki.openssl(["req", "-x509", "-newkey", "rsa-pss", "-pkeyopt", "rsa_keygen_bits:3072", "-nodes",
+        "-keyout", pki.path("pss3072.key"), "-out", pki.path("pss3072.pem"), "-days", "2",
+        "-subj", "/CN=camunda test pss3072"]);
 
     string weak(string pem) { return weakPublicKey(pemBlocks(pki.read(pem), "CERTIFICATE")[0]); }
     assert(weak("prime256v1-client.pem") == "EC P-256");
     assert(weak("rsa2048.pem") == "RSA-2048");
+    assert(weak("pss2048.pem") == "RSA-2048", "RSA-PSS keys are RSA keys");
+    assert(weak("pss3072.pem") is null);
     assert(weak("secp384r1-client.pem") is null);
     assert(weak("client.pem") is null, "RSA-3072 is not weak");
 

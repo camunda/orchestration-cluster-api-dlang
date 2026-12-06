@@ -219,6 +219,8 @@ string weakPublicKey(const(ubyte)[] certDer) nothrow
     static immutable ubyte[] ecPublicKey = [0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
     static immutable ubyte[] p256 = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
     static immutable ubyte[] rsaEncryption = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+    // id-RSASSA-PSS (RFC 4055): the same RSAPublicKey as rsaEncryption.
+    static immutable ubyte[] rsassaPss = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A];
     try
     {
         const cert = readTlv(certDer);
@@ -242,7 +244,7 @@ string weakPublicKey(const(ubyte)[] certDer) nothrow
             const params = alg.value[oid.size .. $];
             return params.length >= p256.length && params[0 .. readTlv(params).size] == p256 ? "EC P-256" : null;
         }
-        if (algOid != rsaEncryption) return null;
+        if (algOid != rsaEncryption && algOid != rsassaPss) return null;
         // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
         const key = readTlv(bits.value[1 .. $]);
         if (key.tag != 0x30) return null;
