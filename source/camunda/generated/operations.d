@@ -2152,7 +2152,7 @@ mixin template GeneratedOperations()
         return FormResult.fromJson(payload);
     }
 
-    /// Look up an active user task (alpha) (`POST /user-tasks/{userTaskKey}/lookup`).
+    /// Look up an active user task (`POST /user-tasks/{userTaskKey}/lookup`).
     UserTaskLookupResult lookupUserTask(UserTaskKey userTaskKey, UserTaskLookupRequest body_ = UserTaskLookupRequest.init)
     {
     const userTaskKeyPath = userTaskKey.value;

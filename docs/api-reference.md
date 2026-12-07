@@ -462,7 +462,7 @@ auto page = client.searchProcessInstances(ProcessInstanceSearchQuery.initEmpty()
 | `completeUserTask()` — Complete user task | `POST` | `/user-tasks/{userTaskKey}/completion` |
 | `searchUserTaskEffectiveVariables()` — Search user task effective variables | `POST` | `/user-tasks/{userTaskKey}/effective-variables/search` |
 | `getUserTaskForm()` — Get user task form | `GET` | `/user-tasks/{userTaskKey}/form` |
-| `lookupUserTask()` — Look up an active user task (alpha) | `POST` | `/user-tasks/{userTaskKey}/lookup` |
+| `lookupUserTask()` — Look up an active user task | `POST` | `/user-tasks/{userTaskKey}/lookup` |
 | `searchUserTaskVariables()` — Search user task variables | `POST` | `/user-tasks/{userTaskKey}/variables/search` |
 
 ## Variable

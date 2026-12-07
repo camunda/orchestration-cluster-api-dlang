@@ -87,7 +87,7 @@ void get_user_task_form(CamundaClient client, UserTaskKey userTaskKey)
 // endregion GetUserTaskForm
 
 // region LookupUserTask
-/// Look up an active user task (alpha) (`POST /user-tasks/{userTaskKey}/lookup`).
+/// Look up an active user task (`POST /user-tasks/{userTaskKey}/lookup`).
 void lookup_user_task(CamundaClient client, UserTaskKey userTaskKey, UserTaskLookupRequest body_)
 {
     auto result = client.lookupUserTask(userTaskKey, body_);

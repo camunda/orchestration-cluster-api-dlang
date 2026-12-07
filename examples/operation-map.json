@@ -1017,7 +1017,7 @@
   "lookupUserTask": [
     {
       "file": "user_task.d",
-      "label": "Look up an active user task (alpha)",
+      "label": "Look up an active user task",
       "region": "LookupUserTask"
     }
   ],
