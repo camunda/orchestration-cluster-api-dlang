@@ -210,6 +210,20 @@ If regenerating fails, the bot comments on the backport PR. If the change depend
 stable branch doesn't have, it can't be backported as-is: close the backport PR, or reduce it
 to what applies to the stable spec.
 
+## Dependabot alerts in npm-bundled release tooling (accepted risk)
+
+Standing operator decision (2026-12-07, https://github.com/jwulf/friction/issues/18):
+
+- Alerts whose only path is a development-scope dependency of release tooling
+  (semantic-release → npm's bundled deps such as `tar`, `glob`, `minimatch`) are
+  **accepted residual risk**. They live in `package-lock.json`, are used only in CI, and
+  never ship in the SDK artifact. Do **not** escalate them. Mention them in one line in
+  the PR body if relevant, and move on.
+- Still fix (or escalate) any alert in a **runtime / shipped** dependency, or in
+  development tooling that processes untrusted input.
+- If an update that removes the alert is available as a normal non-major bump, take it;
+  do not force overrides into npm's bundled tree.
+
 ## Commit messages
 
 Conventional Commits. Use `fix` only for user-facing bug fixes; use `chore`
