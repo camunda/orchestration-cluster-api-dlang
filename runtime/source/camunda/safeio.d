@@ -802,16 +802,22 @@ private size_t exitStopRegistry(void delegate() nothrow @safe stop, size_t id,
 /// starts such a thread registers its `close` here, so the threads of a
 /// client the program never closed are stopped and joined while the
 /// runtime is still intact. The registration keeps the owner reachable
-/// until it is closed. Returns the registration id (never 0).
-size_t stopAtExit(void delegate() nothrow @safe stop) nothrow
+/// until it is closed. Returns the registration id, or 0 for a null
+/// `stop` (ignored, so it never clears other registrations).
+///
+/// `stop` runs on whichever thread shuts the runtime down, so it must be
+/// thread-safe: package-only, for owners whose `close` is (`HttpEngine`,
+/// `Transport`: idempotent and lock-protected).
+package(camunda) size_t stopAtExit(void delegate() nothrow @safe stop) nothrow
 {
     void delegate() nothrow @safe[] none;
+    if (stop is null) return 0;
     return exitStopRegistry(stop, 0, none);
 }
 
 /// Forget registration `id` of `stopAtExit` (0 is ignored): the owner was
 /// closed.
-void cancelStopAtExit(size_t id) nothrow
+package(camunda) void cancelStopAtExit(size_t id) nothrow
 {
     void delegate() nothrow @safe[] none;
     if (id != 0) exitStopRegistry(null, id, none);
@@ -820,7 +826,7 @@ void cancelStopAtExit(size_t id) nothrow
 /// Run registration `id` of `stopAtExit` now, if it is still registered
 /// (for tests: closes one owner without touching the others). Returns
 /// whether it ran.
-bool runStopAtExit(size_t id) nothrow
+package(camunda) bool runStopAtExit(size_t id) nothrow
 {
     void delegate() nothrow @safe[] taken;
     if (id != 0) exitStopRegistry(null, id, taken);
@@ -830,7 +836,7 @@ bool runStopAtExit(size_t id) nothrow
 
 /// Run every `stopAtExit` registration now, once each (the runtime's
 /// module destructor does this; exposed for tests). Returns how many ran.
-size_t runStopsAtExit() nothrow
+package(camunda) size_t runStopsAtExit() nothrow
 {
     void delegate() nothrow @safe[] taken;
     exitStopRegistry(null, 0, taken);
@@ -853,6 +859,7 @@ unittest // a registration runs once; a cancelled one never
     assert(keep != 0 && drop != 0 && keep != drop);
     cancelStopAtExit(drop);
     cancelStopAtExit(0);
+    assert(stopAtExit(null) == 0, "a null stop is registered");
     // One registration at a time: `runStopsAtExit` would also close the
     // engines other tests still use.
     assert(runStopAtExit(keep));

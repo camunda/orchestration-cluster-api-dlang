@@ -795,7 +795,9 @@ final class HttpEngine
     void close()
     {
         closeLock.run({
-            cancelStopAtExit(lock.run({ const id = exitStop; exitStop = 0; return id; }));
+            // Clear the registration and mark closed together, so no thread
+            // started after this point can register a new one.
+            cancelStopAtExit(lock.run({ const id = exitStop; exitStop = 0; closed = true; return id; }));
             version (Windows)
             {
                 JoinHandle[] hs;
