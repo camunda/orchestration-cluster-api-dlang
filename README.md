@@ -600,7 +600,8 @@ included:
 
 - it pins no TLS version, key-exchange group, signature algorithm or cipher
   suite (see above), so the hybrid post-quantum key exchange `X25519MLKEM768`
-  is negotiated whenever both ends support it;
+  can be negotiated when both ends support it (the peers' group preferences
+  still decide; check the negotiated group as described above);
 - when the mTLS client certificate (`CAMUNDA_MTLS_CERT[_PATH]`) has an EC P-256
   key or an RSA key under 3072 bits, it logs one warning naming the key type
   and uses the certificate anyway. A PKCS#12 keystore is not inspected.
