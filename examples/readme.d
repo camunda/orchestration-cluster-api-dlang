@@ -101,6 +101,26 @@ void jobWorkerWithContext()
     // endregion JobWorkerContext
 }
 
+void jobWorkerOutcomes()
+{
+    auto client = CamundaClient.fromEnv();
+    // region JobWorkerOutcomes
+    import camunda;
+
+    auto worker = client.createJobWorker(JobWorkerConfig.create("payment-service"));
+    worker.run((Job job) {
+        const amount = job.variables["amount"].integer;
+        if (amount < 0) // a BPMN error, with variables for the catching event
+            throw new JobBpmnErrorException("INVALID_AMOUNT", "negative amount",
+                JSONValue(["rejectedAmount": JSONValue(amount)]));
+        if (amount > 10_000) // fail with explicit retries, backoff and variables
+            return JobAction.fail("limit exceeded", 0, 0, JSONValue(["needsReview": JSONValue(true)]));
+        return JobAction.completeWith(JSONValue(["paid": JSONValue(true)]))
+            .withBusinessId(BusinessId.assumeExists("payment-" ~ job.key));
+    });
+    // endregion JobWorkerOutcomes
+}
+
 void eventualConsistency()
 {
     auto client = CamundaClient.fromEnv();

@@ -284,7 +284,8 @@ job still with its handler as `unaccounted`. No `failJob` follows any of them.
 
 **Settling a job from inside the handler (behaviour change).** A handler can
 send the job's terminal command itself with `job.complete(vars)`,
-`job.fail(message, retries, backoffMs)`, `job.throwError(code, message)` or
+`job.complete(vars, result, businessId)`,
+`job.fail(message, retries, backoffMs, vars)`, `job.throwError(code, message, vars)` or
 `job.settle(action)`. Each records the command in the job's per-activation
 command ledger before sending it. When the ledger holds a terminal command,
 whatever its outcome (applied, rejected or unknown), the worker sends **no**
@@ -316,6 +317,34 @@ worker.run((Job job) {
     import std.stdio : writeln;
     writeln("handling job ", job.key);
     return JobAction.completeWith(JSONValue(["paid": JSONValue(true)]));
+});
+```
+
+Every job command carries the full request: `failJob` takes variables
+(`JobAction.fail(message, retries, backoffMs, vars)`, `job.fail(...)`, or
+throw `JobFailureException(message, retries, backoffMs, vars)`), a BPMN error
+takes variables (`JobAction.bpmnError(code, message, vars)`,
+`job.throwError(...)`, or throw `JobBpmnErrorException(code, message, vars)`),
+and a completion takes a job result and a business id
+(`.withResult(JobResult)`, `.withBusinessId(BusinessId)`). The worker only adds
+the `jobLeaseToken`. Any other exception fails the job with its message and
+`retries - 1`.
+
+<!-- snippet-source: examples/readme.d | regions: JobWorkerOutcomes -->
+
+```d
+import camunda;
+
+auto worker = client.createJobWorker(JobWorkerConfig.create("payment-service"));
+worker.run((Job job) {
+    const amount = job.variables["amount"].integer;
+    if (amount < 0) // a BPMN error, with variables for the catching event
+        throw new JobBpmnErrorException("INVALID_AMOUNT", "negative amount",
+            JSONValue(["rejectedAmount": JSONValue(amount)]));
+    if (amount > 10_000) // fail with explicit retries, backoff and variables
+        return JobAction.fail("limit exceeded", 0, 0, JSONValue(["needsReview": JSONValue(true)]));
+    return JobAction.completeWith(JSONValue(["paid": JSONValue(true)]))
+        .withBusinessId(BusinessId.assumeExists("payment-" ~ job.key));
 });
 ```
 
