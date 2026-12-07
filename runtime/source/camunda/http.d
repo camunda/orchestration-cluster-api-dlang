@@ -795,9 +795,13 @@ final class HttpEngine
     void close()
     {
         closeLock.run({
-            // Clear the registration and mark closed together, so no thread
-            // started after this point can register a new one.
-            cancelStopAtExit(lock.run({ const id = exitStop; exitStop = 0; closed = true; return id; }));
+            // Take the registration and mark closed together, so no thread
+            // started after this point can register a new one. Cancel it
+            // only once every thread is joined and the queues are drained
+            // (as `Transport.close` does), so a runtime exit racing this
+            // close still waits for the engine threads.
+            const exitId = lock.run({ const id = exitStop; exitStop = 0; closed = true; return id; });
+            scope (exit) cancelStopAtExit(exitId);
             version (Windows)
             {
                 JoinHandle[] hs;
