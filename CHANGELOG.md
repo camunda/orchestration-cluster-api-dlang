@@ -1,3 +1,11 @@
+# [11.0.0-alpha.33](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.32...v11.0.0-alpha.33) (2026-12-07)
+
+
+### Bug Fixes
+
+* **gen:** regenerate artifacts ([2ef1361](https://github.com/camunda/orchestration-cluster-api-dlang/commit/2ef1361cd409b4ce202b59a585a389c3316d665c))
+* **worker:** send variables, result and businessId from job surfaces ([#128](https://github.com/camunda/orchestration-cluster-api-dlang/issues/128)) ([06aef96](https://github.com/camunda/orchestration-cluster-api-dlang/commit/06aef966ce6be60d0af876c2cd037395a90b3754)), closes [#127](https://github.com/camunda/orchestration-cluster-api-dlang/issues/127)
+
 # [11.0.0-alpha.32](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.31...v11.0.0-alpha.32) (2026-12-07)
 
 
