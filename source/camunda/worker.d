@@ -2732,6 +2732,30 @@ unittest
     }
 }
 
+version (unittest)
+{
+    /// Whether `commands` sent attempts fit `sleeps` retry delays on a
+    /// TestClock: one attempt, then one after each sleep. With a send
+    /// deadline (`mayDropLast`), the attempt after the last sleep may be
+    /// dropped before it is sent: the fake-time budget left is converted to a
+    /// real monotonic budget, and when only a few ms are left (say 1 ms) a
+    /// slow runner passes it before the engine starts the send. Only the last
+    /// one: a dropped send ends the retries.
+    bool attemptsFollowSleeps(long commands, size_t sleeps, bool mayDropLast) pure nothrow @nogc
+    {
+        return commands == sleeps + 1 || (mayDropLast && sleeps > 0 && commands == sleeps);
+    }
+}
+
+unittest
+{
+    assert(attemptsFollowSleeps(42, 41, true));
+    assert(attemptsFollowSleeps(41, 41, true)); // the last send was dropped (CI, Windows)
+    assert(!attemptsFollowSleeps(41, 41, false));
+    assert(!attemptsFollowSleeps(40, 41, true));
+    assert(!attemptsFollowSleeps(0, 0, true));
+}
+
 // #95: the engine-deadline cutoff on the blocking path, on a TestClock. The
 // lease deadline is derived from an engine deadline earlier than the local
 // bound; no attempt is sent at or after `deadline - margin`.
@@ -2793,7 +2817,8 @@ unittest
         auto rest = summary;
         rest.formattedRead!"%d"(commands);
         const sleeps = clock.sleeps;
-        assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && commands == sleeps.length + 1, format("%s %s", summary, sleeps));
+        assert((sendDeadlineEnforceable ? commands > 1 : commands == 1) && attemptsFollowSleeps(commands, sleeps.length, true),
+            format("%s %s", summary, sleeps));
         long at = 10_000;
         foreach (d; sleeps) at += d;
         assert(at < bound, format("an attempt was sent at %s, at or past %s", at, bound));
@@ -4040,7 +4065,7 @@ unittest
             assert(others == 0, "a follow-up command was sent: " ~ summary);
             const sleeps = clock.sleeps;
             // One sleep before each retry: attempt i is sent at 10_000 + sum(sleeps[0 .. i]).
-            assert(commands == sleeps.length + 1, format("%s %s", summary, sleeps));
+            assert(attemptsFollowSleeps(commands, sleeps.length, !fenced), format("%s %s", summary, sleeps));
             long at = 10_000;
             foreach (d; sleeps) at += d;
             if (fenced)

@@ -660,6 +660,43 @@ version (Windows) unittest
     assert(msg.canFind("unknown or offline"), msg);
 }
 
+// camunda/orchestration-cluster-api-dlang#122: the WinHTTP certificate check
+// fails closed. A verification error (here: revocation status offline under
+// hard-fail) aborts the request before any byte of it is written: the server
+// never sees it, nor its credentials. A soft-fail control request to the same
+// server proves the log works.
+version (Windows) unittest
+{
+    import std.algorithm.searching : canFind;
+    import core.thread : Thread;
+    import core.time : msecs;
+    import std.file : write;
+
+    auto pki = Pki.make();
+    scope (exit) pki.remove();
+    write(pki.path("control-arrives"), "ok");
+    write(pki.path("must-not-arrive"), "secret");
+    auto srv = TlsServer.start(pki, Mode.files, "offline");
+    scope (exit) srv.stop();
+
+    auto refused = get(srv, "/must-not-arrive");
+    refused.caPath = pki.path("ca.pem");
+    refused.revocationHardFail = true;
+    refused.headers["Authorization"] = "Bearer must-not-leak";
+    const msg = failure(refused);
+    assert(msg !is null, "a failed certificate check let the request through");
+    assert(msg.canFind("unknown or offline"), msg);
+
+    auto control = get(srv, "/control-arrives");
+    control.caPath = pki.path("ca.pem");
+    assert(perform(control).status == 200);
+
+    Thread.sleep(300.msecs);
+    const log = pki.read("access.log");
+    assert(log.canFind("FILE:control-arrives"), "the server logged no request; log: " ~ log);
+    assert(!log.canFind("must-not-arrive"), "the request was sent despite a failed certificate check: " ~ log);
+}
+
 // camunda/orchestration-cluster-api-dlang#122: a client certificate with an
 // EC P-256 or RSA-2048 key logs one warning naming the key type and still
 // connects; P-384 and RSA-3072 log none.

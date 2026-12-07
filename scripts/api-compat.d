@@ -463,6 +463,26 @@ private string anonymousEnumBase(string src, JSONValue m)
     return c[2].replaceAll(regex(`\s+`), " ").strip;
 }
 
+/// `ldc2 -X` kinds of module/class static constructors and destructors.
+bool isStaticInitKind(string kind)
+{
+    return kind == "static constructor" || kind == "static destructor"
+        || kind == "shared static constructor" || kind == "shared static destructor";
+}
+
+unittest // a static constructor that moved to another line is not a removed symbol
+{
+    import std.json : parseJSON;
+    auto j = parseJSON(`[{"name":"m","members":[
+        {"kind":"shared static constructor","name":"_sharedStaticCtor_L480_C5"},
+        {"kind":"static destructor","name":"_staticDtor_L9_C1"},
+        {"kind":"function","name":"f","type":"void()"}]}]`);
+    auto api = normalise(j);
+    foreach (k, _; api)
+        assert(!k.canFind("Static"), k);
+    assert(keyOf("function", "m.f") in api);
+}
+
 private void walk(ref Api api, string parent, JSONValue members, string parentKind, string src)
 {
     string[] fieldOrder;
@@ -505,6 +525,12 @@ private void walk(ref Api api, string parent, JSONValue members, string parentKi
             continue;
         }
         if (name.length == 0 || name.startsWith("__"))
+            continue;
+        // Static constructors/destructors run on their own and cannot be
+        // called or named: not API. Their names are compiler-made from the
+        // source line (`_sharedStaticCtor_L480_C5`), so any edit above one
+        // would otherwise read as a removal.
+        if (isStaticInitKind(kind))
             continue;
         const path = parent ~ "." ~ name;
         Sym s = Sym(kind, path, prot.length ? prot : "public");
