@@ -623,8 +623,10 @@ final class Transport
             // (it runs on this engine), so the join below does not wait
             // for it.
             _engine.close();
+            // Stay registered until the queue is drained: runtime shutdown
+            // must not finish while this closer still touches `_prep`.
+            scope (exit) cancelStopAtExit(exitStop);
             h.join(false);
-            cancelStopAtExit(exitStop);
             Prepared p;
             while (_prep.tryTake(p)) if (p.method.length) refuse(p);
         });
