@@ -32790,6 +32790,15 @@ struct UserTaskFilter
         return this;
     }
 
+    /// The display name of the user task. User tasks without a display name, because the model defines none or its evaluation failed, and user tasks created before version 8.11 have no value to match and cannot be found.
+    bool has_displayName() const { return jsonHas(raw, "displayName"); }
+    StringFilterProperty displayName() const { return StringFilterProperty.fromJson(jsonGet(raw, "displayName")); }
+    ref UserTaskFilter displayName(StringFilterProperty value) return
+    {
+        jsonSet(raw, "displayName", value.toJson());
+        return this;
+    }
+
     /// The candidate group for this user task.
     bool has_candidateGroup() const { return jsonHas(raw, "candidateGroup"); }
     StringFilterProperty candidateGroup() const { return StringFilterProperty.fromJson(jsonGet(raw, "candidateGroup")); }
@@ -33022,6 +33031,15 @@ struct UserTaskFilterFields
     ref UserTaskFilterFields name(StringFilterProperty value) return
     {
         jsonSet(raw, "name", value.toJson());
+        return this;
+    }
+
+    /// The display name of the user task. User tasks without a display name, because the model defines none or its evaluation failed, and user tasks created before version 8.11 have no value to match and cannot be found.
+    bool has_displayName() const { return jsonHas(raw, "displayName"); }
+    StringFilterProperty displayName() const { return StringFilterProperty.fromJson(jsonGet(raw, "displayName")); }
+    ref UserTaskFilterFields displayName(StringFilterProperty value) return
+    {
+        jsonSet(raw, "displayName", value.toJson());
         return this;
     }
 
@@ -33403,6 +33421,15 @@ struct UserTaskLookupResult
         return this;
     }
 
+    /// The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name or when its evaluation fails. An empty or failed evaluation leaves the field empty.
+    bool has_displayName() const { return jsonHas(raw, "displayName"); }
+    string displayName() const { return jsonGetString(raw, "displayName"); }
+    ref UserTaskLookupResult displayName(string value) return
+    {
+        jsonSet(raw, "displayName", JSONValue(value));
+        return this;
+    }
+
     /// The creation date of the user task.
     bool has_creationDate() const { return jsonHas(raw, "creationDate"); }
     string creationDate() const { return jsonGetString(raw, "creationDate"); }
@@ -33557,6 +33584,15 @@ struct UserTaskResult
     ref UserTaskResult name(string value) return
     {
         jsonSet(raw, "name", JSONValue(value));
+        return this;
+    }
+
+    /// The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name, when its evaluation fails, and for user tasks created before version 8.11. An empty or failed evaluation leaves the field empty.
+    bool has_displayName() const { return jsonHas(raw, "displayName"); }
+    string displayName() const { return jsonGetString(raw, "displayName"); }
+    ref UserTaskResult displayName(string value) return
+    {
+        jsonSet(raw, "displayName", JSONValue(value));
         return this;
     }
 
