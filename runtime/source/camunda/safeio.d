@@ -760,3 +760,104 @@ version (linux) @safe unittest // daemons that start and end again and again kee
     }
     assert(atomicLoad(reapedDaemons) - before >= 1_600);
 }
+
+/// Owners of background threads (an `HttpEngine`'s I/O thread, a
+/// `Transport`'s preparation thread) that were never closed, keyed by the
+/// id `stopAtExit` returned, each with the `close` that joins its threads.
+private __gshared void delegate() nothrow @safe[size_t] exitStops;
+private __gshared size_t lastExitStop;
+
+/// The one `synchronized` section for `exitStops`: with `stop`, register it
+/// and return its id; with `id`, take that registration out (into `taken`);
+/// with neither, take every registration out.
+/// `@trusted`: `exitStops` and `lastExitStop` are only touched inside this
+/// `synchronized` section.
+private size_t exitStopRegistry(void delegate() nothrow @safe stop, size_t id,
+    ref void delegate() nothrow @safe[] taken) @trusted nothrow
+{
+    try synchronized
+    {
+        if (stop !is null)
+        {
+            exitStops[++lastExitStop] = stop;
+            return lastExitStop;
+        }
+        if (id != 0)
+        {
+            if (auto s = id in exitStops) taken ~= *s;
+            exitStops.remove(id);
+            return 0;
+        }
+        foreach (s; exitStops.byValue) taken ~= s;
+        exitStops = null;
+    }
+    catch (Exception) {}
+    return 0;
+}
+
+/// Run `stop` when the D runtime shuts down, unless `cancelStopAtExit` is
+/// called first. Background threads are daemons (they do not keep the
+/// process alive), but one still running at runtime teardown touches the
+/// GC heap after `gc_term` has unmapped it (SIGSEGV at exit). An owner that
+/// starts such a thread registers its `close` here, so the threads of a
+/// client the program never closed are stopped and joined while the
+/// runtime is still intact. The registration keeps the owner reachable
+/// until it is closed. Returns the registration id (never 0).
+size_t stopAtExit(void delegate() nothrow @safe stop) nothrow
+{
+    void delegate() nothrow @safe[] none;
+    return exitStopRegistry(stop, 0, none);
+}
+
+/// Forget registration `id` of `stopAtExit` (0 is ignored): the owner was
+/// closed.
+void cancelStopAtExit(size_t id) nothrow
+{
+    void delegate() nothrow @safe[] none;
+    if (id != 0) exitStopRegistry(null, id, none);
+}
+
+/// Run registration `id` of `stopAtExit` now, if it is still registered
+/// (for tests: closes one owner without touching the others). Returns
+/// whether it ran.
+bool runStopAtExit(size_t id) nothrow
+{
+    void delegate() nothrow @safe[] taken;
+    if (id != 0) exitStopRegistry(null, id, taken);
+    foreach (stop; taken) stop();
+    return taken.length != 0;
+}
+
+/// Run every `stopAtExit` registration now, once each (the runtime's
+/// module destructor does this; exposed for tests). Returns how many ran.
+size_t runStopsAtExit() nothrow
+{
+    void delegate() nothrow @safe[] taken;
+    exitStopRegistry(null, 0, taken);
+    foreach (stop; taken) stop();
+    return taken.length;
+}
+
+// Module destructors run after `thread_joinAll` and before `gc_term`.
+shared static ~this()
+{
+    runStopsAtExit();
+}
+
+unittest // a registration runs once; a cancelled one never
+{
+    import core.atomic : atomicOp, atomicLoad;
+    static shared int ran, cancelled;
+    const keep = stopAtExit(() nothrow @safe { ran.atomicOp!"+="(1); });
+    const drop = stopAtExit(() nothrow @safe { cancelled.atomicOp!"+="(1); });
+    assert(keep != 0 && drop != 0 && keep != drop);
+    cancelStopAtExit(drop);
+    cancelStopAtExit(0);
+    // One registration at a time: `runStopsAtExit` would also close the
+    // engines other tests still use.
+    assert(runStopAtExit(keep));
+    assert(!runStopAtExit(keep));
+    assert(!runStopAtExit(drop));
+    assert(!runStopAtExit(0));
+    assert(ran.atomicLoad == 1 && cancelled.atomicLoad == 0);
+}

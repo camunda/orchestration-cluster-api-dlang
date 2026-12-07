@@ -16,7 +16,7 @@ import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
 import camunda.retry;
-import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, monoNowMs, spawnBackground;
+import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, cancelStopAtExit, monoNowMs, spawnBackground, stopAtExit;
 import camunda.version_ : sdkUserAgent;
 import std.json;
 
@@ -119,6 +119,9 @@ final class Transport
     // The preparation thread (running, or the last one); joined by the next
     // start and by `close`.
     private JoinHandle _prepThread;
+    /// The `stopAtExit` registration (0 until the preparation thread first
+    /// starts, and after `close`).
+    private size_t _exitStop;
     private Lock _closeLock;
     // Job leases registered by this client's job workers, by job key.
     private Lock _leaseLock;
@@ -575,6 +578,17 @@ final class Transport
                 // no lock after that, so this only waits for it to return.
                 _prepThread.join(false);
                 _prepThread = spawnBackground(&prepLoop, threadSafe);
+                if (_exitStop == 0)
+                {
+                    // Close this transport at runtime exit unless it is
+                    // closed first, so its threads never outlive the
+                    // runtime (see `stopAtExit`).
+                    auto self = this;
+                    _exitStop = stopAtExit(() nothrow @safe {
+                        try self.close();
+                        catch (Exception) {}
+                    });
+                }
             }
             return false;
         });
@@ -591,7 +605,10 @@ final class Transport
     {
         _closeLock.run({
             JoinHandle h;
+            size_t exitStop;
             _prepLock.run({
+                exitStop = _exitStop;
+                _exitStop = 0;
                 _closed = true;
                 h = _prepThread;
                 _prepThread = JoinHandle.init;
@@ -607,6 +624,7 @@ final class Transport
             // for it.
             _engine.close();
             h.join(false);
+            cancelStopAtExit(exitStop);
             Prepared p;
             while (_prep.tryTake(p)) if (p.method.length) refuse(p);
         });
