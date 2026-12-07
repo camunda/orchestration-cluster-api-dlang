@@ -678,18 +678,66 @@ unittest
     pki.ecChain("secp384r1");
     pki.openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", pki.path("rsa2048.key"),
         "-out", pki.path("rsa2048.pem"), "-days", "2", "-subj", "/CN=camunda test rsa2048"]);
-    pki.openssl(["req", "-x509", "-newkey", "rsa-pss", "-pkeyopt", "rsa_keygen_bits:2048", "-nodes",
-        "-keyout", pki.path("pss2048.key"), "-out", pki.path("pss2048.pem"), "-days", "2",
-        "-subj", "/CN=camunda test pss2048"]);
-    pki.openssl(["req", "-x509", "-newkey", "rsa-pss", "-pkeyopt", "rsa_keygen_bits:3072", "-nodes",
-        "-keyout", pki.path("pss3072.key"), "-out", pki.path("pss3072.pem"), "-days", "2",
-        "-subj", "/CN=camunda test pss3072"]);
+    // Fixed RSA-PSS certificates: macOS system LibreSSL cannot generate
+    // RSA-PSS keys (`-newkey rsa-pss`), so the fixtures are embedded.
+    enum pss2048 = `
+-----BEGIN CERTIFICATE-----
+MIIDhzCCAjugAwIBAgIURgXhOlRjS4jBPVi/fVNYCk4LJQ8wQQYJKoZIhvcNAQEK
+MDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEF
+AKIDAgEgMB8xHTAbBgNVBAMMFGNhbXVuZGEtdGVzdC1wc3MyMDQ4MCAXDTI2MTIw
+NzAwMTExMFoYDzIxMjYxMTEzMDAxMTEwWjAfMR0wGwYDVQQDDBRjYW11bmRhLXRl
+c3QtcHNzMjA0ODCCASAwCwYJKoZIhvcNAQEKA4IBDwAwggEKAoIBAQClpo1tfC1v
+EUnkniuM99UYpoBv6gnmMOPCuHTwyu9GUwTosYvPv1dqy6vtYfFlf4se7H87a1iw
+PtuJ5Uq3i77efdcLQpMS1kIPYvkKZA61W77RL7f54+deb/oy/qwmQ1Ct40R71buu
+Rc/E+atzVhWYY7v5XYg71926jar8KlZvffyY5i8e1CdsVGYDwiYmTc0D7lpJT+3W
+wBj+zuYcojwEjR8Ablz4rZJpy4EA51iAYnb/OjbpPku6HNcP3ZgHqhzHo08QvQjG
+vsrAtNSrB65LK6z/JeygdKKXkEvk2ptYE/0Lxj2Iwd6ip4IOV16zV2w2Muji62/p
+DlePyXkjNxMDAgMBAAGjUzBRMB0GA1UdDgQWBBQiVRlbpqFoYQS/0KHPPFwegomO
+PTAfBgNVHSMEGDAWgBQiVRlbpqFoYQS/0KHPPFwegomOPTAPBgNVHRMBAf8EBTAD
+AQH/MEEGCSqGSIb3DQEBCjA0oA8wDQYJYIZIAWUDBAIBBQChHDAaBgkqhkiG9w0B
+AQgwDQYJYIZIAWUDBAIBBQCiAwIBIAOCAQEAJ3IcTJMxhWV/JbBuIQsE7tWDLTQ9
+5ovApDmXWjlfvM6n4lU4W832Me4yjdWtlFy6vBPwV/CqLTYTBan+rgSediHFCS/H
+UHmndx75GP3ygrCOw3bdE0nk6DCuQLe7v0jQOvYD8TYjWKU7g+KYvkldCNWwkRgw
+sqvhz1KkUAlHa4fCSXosSifhu/5jtO1uUhbCZW07caVjfeljXd+UmL75zx0dy1Dy
+PDBj+1qDat7iS53yxWfHJ6LPcUvDTs36ul9yc+no/MET5sL9nITPKz3kvGX1uas0
+SxDk7YLFRjnXspfGyMQTTPOJszTIVt6mYyw6EPHzauRYmUQ+plyqc7mTTw==
+-----END CERTIFICATE-----
+`;
+    enum pss3072 = `
+-----BEGIN CERTIFICATE-----
+MIIEhzCCArugAwIBAgIUIzWfAAbnsYn4sjVCRrVw073CKOEwQQYJKoZIhvcNAQEK
+MDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEF
+AKIDAgEgMB8xHTAbBgNVBAMMFGNhbXVuZGEtdGVzdC1wc3MzMDcyMCAXDTI2MTIw
+NzAwMTExMFoYDzIxMjYxMTEzMDAxMTEwWjAfMR0wGwYDVQQDDBRjYW11bmRhLXRl
+c3QtcHNzMzA3MjCCAaAwCwYJKoZIhvcNAQEKA4IBjwAwggGKAoIBgQCLUmMS2RyX
+AIJRMUKGhYVqiqcgpfdKx+ID+3RIy1CQo83zUmdPsYp4dAo5TmWyuOEZ589QGf6b
+0+/d/ZbHG9oNnQLsHk8oq5L6l++G5cRkWHKIFNO0HOJwgRFHZ8l6Qj1wL6d1cLNI
+tcTJfGji/27bWzShu6h8t2O3/ICKpprD5NfQJK5uEQ+kYV2wJbPSLKDs3we2HvCS
+P2J9OrKfupk5YHxm0HcmHGprt+v/3boJ2oPpwJzuc/KvMGDdUwgvruNEIe9pqdN1
+svBcMPiRyQcmU6cjtw5jr3kY8EP5ZJo14lc9yWXwsGvoLQ49Q8GWVOR3zSG725Cr
+wn2dqEHxSMiFsa9BVdekwoPouZPRKxP1i00D0XR3ne67IfTqsSeI7qvg4TaeKAja
+ClMv+9eUCR4UgKNGQwyihXoImTr4i2SjV4Q5yRiQ1fq0sb212/ei1OJbc7MYwlnL
+EHD01aYCJ6g0S+MzUJcej5no/uNidDgZbxAOJzCm2SboLxoemUUqcZcCAwEAAaNT
+MFEwHQYDVR0OBBYEFPIj7ItAGgwF9Io4vQgeqMnTkb5HMB8GA1UdIwQYMBaAFPIj
+7ItAGgwF9Io4vQgeqMnTkb5HMA8GA1UdEwEB/wQFMAMBAf8wQQYJKoZIhvcNAQEK
+MDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEF
+AKIDAgEgA4IBgQBudyRgK8iHCaq7NkoYBoeOT9istbJFd5iqITxJPwabzmrDpb24
+wUVEbSYJ2cND42zPkul3UjCA0muqWIJZKwm6L0SBfabDbQDyJxzaqeelt3+eLtrW
+mwlHiLvTz/CPkBI9limTYB5jSU07YMM09BKjT9TydrpCVofR1iW/5Xc3tpSy+NC6
++HVhUnXg6gmVSbRVO8Ksk2vX8nlwa79bidqrv7haYN2nrkgkb6BsRGjiM5sOzrQz
+ncSrMuDfmoPrPjeXkA/V/9TcEg3bLsU3rDwlhUL5rjIjNfsSCbVowaX+cBFRLpq/
+J89B+uakZN4lBi7Cxg/SFzTqGU8uAKl/zesksKnrYNvCf4N7VMVe/koYDgnio87w
+WUkYFVVB7lLZ3JYusAM2JVyS+2FPJww9iHGust5hwKhI/cpfVgcAWGh/9uopQ7Z6
+hm1NohFjl8bJasjlv6J9MqiBB6C3EgMhUx0k/gffFWAMmZTnJ9CfW2uslk/ilW4C
+CHTn5ltXOLrwDR0=
+-----END CERTIFICATE-----
+`;
 
     string weak(string pem) { return weakPublicKey(pemBlocks(pki.read(pem), "CERTIFICATE")[0]); }
     assert(weak("prime256v1-client.pem") == "EC P-256");
     assert(weak("rsa2048.pem") == "RSA-2048");
-    assert(weak("pss2048.pem") == "RSA-2048", "RSA-PSS keys are RSA keys");
-    assert(weak("pss3072.pem") is null);
+    assert(weakPublicKey(pemBlocks(pss2048, "CERTIFICATE")[0]) == "RSA-2048", "RSA-PSS keys are RSA keys");
+    assert(weakPublicKey(pemBlocks(pss3072, "CERTIFICATE")[0]) is null);
     assert(weak("secp384r1-client.pem") is null);
     assert(weak("client.pem") is null, "RSA-3072 is not weak");
 
