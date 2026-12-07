@@ -1,3 +1,17 @@
+# [11.0.0-alpha.32](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.31...v11.0.0-alpha.32) (2026-12-07)
+
+
+### Bug Fixes
+
+* **gen:** regenerate artifacts ([d216975](https://github.com/camunda/orchestration-cluster-api-dlang/commit/d216975ecae5cdb95e4c4dc11dbaa47952bd4848))
+* Windows keystore CSPRNG and TLS hardening (CNSA 1.0 guidance) ([#123](https://github.com/camunda/orchestration-cluster-api-dlang/issues/123)) ([cd22dee](https://github.com/camunda/orchestration-cluster-api-dlang/commit/cd22deee1c09ce3a8e6278a30ac6fa2bcde8b723)), closes [#122](https://github.com/camunda/orchestration-cluster-api-dlang/issues/122)
+
+
+### Features
+
+* document post-quantum TLS and guard against pinned TLS groups ([#119](https://github.com/camunda/orchestration-cluster-api-dlang/issues/119)) ([c38bf28](https://github.com/camunda/orchestration-cluster-api-dlang/commit/c38bf28cca0a31dad5dbc07dfc44c488e364334d)), closes [#118](https://github.com/camunda/orchestration-cluster-api-dlang/issues/118)
+* static bearer token auth (CAMUNDA_AUTH_STRATEGY=BEARER) ([#121](https://github.com/camunda/orchestration-cluster-api-dlang/issues/121)) ([487397c](https://github.com/camunda/orchestration-cluster-api-dlang/commit/487397cec80fd398715ddc8b529d3be1de0ed3e9)), closes [#120](https://github.com/camunda/orchestration-cluster-api-dlang/issues/120)
+
 # [11.0.0-alpha.31](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.30...v11.0.0-alpha.31) (2026-12-03)
 
 
