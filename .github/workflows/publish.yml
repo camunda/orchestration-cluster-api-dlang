@@ -98,9 +98,6 @@ jobs:
       id-token: write   # Vault login in the gate's read-only collect job
     uses: camunda/sdk-infra/.github/workflows/sdk-security-gate.yml@v1
     with:
-      # Report-only during rollout: findings and gate errors are warnings.
-      # Switch to enforce (remove this line) once existing alerts are triaged.
-      mode: report
       # CodeQL cannot analyse D and the repo has no other code scanning tool, so
       # there is never an analysis to check. Add code-scanning back here if one
       # is set up.
