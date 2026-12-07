@@ -10,7 +10,7 @@ version (Windows):
 import core.sys.windows.windef : BOOL, BYTE, DWORD;
 import core.sys.windows.wincrypt : CRYPT_DATA_BLOB, HCERTCHAINENGINE, HCERTSTORE, PCCERT_CONTEXT;
 
-// Linked through "libs-windows" in dub.json (crypt32, ncrypt): a
+// Linked through "libs-windows" in dub.json (crypt32, ncrypt, bcrypt): a
 // pragma(lib) here would sit in an object nothing pulls from the library.
 
 /// CERT_CHAIN_ENGINE_CONFIG (Windows 8+ layout, with the exclusive root).
@@ -80,6 +80,7 @@ enum : DWORD
     CRYPT_ACQUIRE_SILENT_FLAG = 0x40,
     CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG = 0x40000,
     PKCS12_ALWAYS_CNG_KSP = 0x200,
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x2,
 }
 
 /// The per-user CNG software key storage provider.
@@ -105,4 +106,8 @@ extern (Windows) @system nothrow @nogc
     int NCryptFreeObject(NCRYPT_HANDLE hObject);
     int NCryptExportKey(NCRYPT_HANDLE hKey, NCRYPT_HANDLE hExportKey, const(wchar)* pszBlobType, NCryptBufferDesc* pParameterList, BYTE* pbOutput, DWORD cbOutput, DWORD* pcbResult, DWORD dwFlags);
     BOOL CryptAcquireCertificatePrivateKey(PCCERT_CONTEXT pCert, DWORD dwFlags, void* pvParameters, NCRYPT_HANDLE* phCryptProvOrNCryptKey, DWORD* pdwKeySpec, int* pfCallerFreeProvOrNCryptKey);
+
+    /// CNG's CSPRNG (bcrypt.dll); with BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    /// `hAlgorithm` is null.
+    int BCryptGenRandom(void* hAlgorithm, BYTE* pbBuffer, uint cbBuffer, uint dwFlags);
 }

@@ -385,6 +385,71 @@ package uint bodyLengthDword(ulong n, string url)
     return cast(uint) n;
 }
 
+/// The chain status bits for revocation "unknown" (0x40,
+/// CERT_TRUST_REVOCATION_STATUS_UNKNOWN) and "offline" (0x1000000,
+/// CERT_TRUST_IS_OFFLINE_REVOCATION).
+enum uint revocationUnknownBits = 0x40u | 0x1000000u;
+
+/// The chain status bits that fail a server certificate. By default
+/// (`hardFail` false) unknown and offline revocation status are tolerated
+/// (soft-fail, as browsers do); CAMUNDA_TLS_REVOCATION_HARD_FAIL turns them
+/// into failures. A revoked certificate (0x4) fails either way.
+uint failingChainStatus(uint chainStatus, bool hardFail) pure nothrow @nogc
+{
+    return hardFail ? chainStatus : chainStatus & ~revocationUnknownBits;
+}
+
+/// The CERT_CHAIN_POLICY_PARA flags for the SSL policy check: soft-fail
+/// ignores every "revocation unknown" policy error, hard-fail none.
+uint sslPolicyFlags(bool hardFail) pure nothrow @nogc
+{
+    return hardFail ? 0 : 0x00000F00; // CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS
+}
+
+/// Why the WinHTTP send callback refuses a request before checking its
+/// chain, or null to go on and check it. WinHTTP's own trust, host name
+/// and date checks are switched off for HTTPS, so the callback's check is
+/// the only one: an HTTPS request without a chain engine (`haveEngine`
+/// false) is refused rather than sent unchecked. Plain HTTP has no
+/// certificate (null, and nothing to check).
+string uncheckedFailure(bool https, bool haveEngine) pure nothrow @nogc
+{
+    return https && !haveEngine ? "the server certificate was not checked (no certificate chain engine)" : null;
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    // Soft-fail (default): unknown / offline revocation pass, revoked fails.
+    assert(failingChainStatus(0x40, false) == 0);
+    assert(failingChainStatus(0x1000000, false) == 0);
+    assert(failingChainStatus(0x40 | 0x4, false) == 0x4);
+    assert(sslPolicyFlags(false) == 0xF00);
+    // Hard-fail (opt-in): they fail.
+    assert(failingChainStatus(0x40, true) == 0x40);
+    assert(failingChainStatus(0x1000000, true) == 0x1000000);
+    assert(sslPolicyFlags(true) == 0);
+    assert(trustFailure(0, failingChainStatus(0x40, true), "h", "ca").canFind("unknown or offline"));
+    assert(trustFailure(0x80092013, 0, "h", "ca").canFind("unknown or offline"));
+}
+
+// The send callback's verdict rejects on every path: an untrusted chain, a
+// host name mismatch, an expired certificate, a failing check, and an
+// HTTPS request with no chain engine (it must not pass unchecked).
+unittest
+{
+    // What the chain check reports for each rejected path.
+    assert(trustFailure(0x800B0109, 0x10000, "h", "the CA") == "the server certificate is not signed by the CA");
+    assert(trustFailure(0x800B010A, 0x20, "h", "the CA") == "the server certificate is not signed by the CA");
+    assert(trustFailure(0x800B010F, 0, "h", "the CA") == "the server certificate is not issued for h");
+    assert(trustFailure(0x800B0101, 0x1, "h", "the CA") == "the server certificate has expired or is not yet valid");
+    assert(trustFailure(0x800B0101, 0, "h", "the CA") == "the server certificate has expired or is not yet valid");
+    // A null engine on HTTPS fails closed; plain HTTP has nothing to check.
+    assert(uncheckedFailure(true, false) !is null, "a null engine must fail closed");
+    assert(uncheckedFailure(true, true) is null);
+    assert(uncheckedFailure(false, false) is null);
+}
+
 /// Why a server certificate was rejected, from the CertVerifyCertificateChainPolicy
 /// error and the chain's TrustStatus.dwErrorStatus. `trust` names what the
 /// chain was checked against ("the CA in CAMUNDA_MTLS_CA_PATH", ...).
@@ -395,11 +460,15 @@ string trustFailure(uint policyError, uint chainStatus, string host, string trus
     if (chainStatus & 0x1) return "the server certificate has expired or is not yet valid";
     if (chainStatus & 0x8) return "the server certificate signature is invalid";
     if (chainStatus & 0x10) return "the server certificate is not valid for TLS server authentication";
+    if (chainStatus & revocationUnknownBits)
+        return "the revocation status of the server certificate is unknown or offline (CAMUNDA_TLS_REVOCATION_HARD_FAIL is set)";
     switch (policyError)
     {
     case 0x800B010F: return "the server certificate is not issued for " ~ host;
     case 0x800B0101: return "the server certificate has expired or is not yet valid";
     case 0x80092010: return "the server certificate has been revoked";
+    case 0x80092012, 0x80092013:
+        return "the revocation status of the server certificate is unknown or offline (CAMUNDA_TLS_REVOCATION_HARD_FAIL is set)";
     case 0x800B0110: return "the server certificate is not valid for TLS server authentication";
     case 0x800B0109, 0x800B010A: return "the server certificate is not signed by " ~ trust;
     default:
@@ -504,10 +573,14 @@ version (Windows)
 
     // `@trusted`: runs once, after every thread has ended (so no handshake
     // can still be using a key), and deletes only the keys this process
-    // created.
+    // created. This module imports `camunda.safeio`, so this destructor runs
+    // before safeio's: stop the `stopAtExit` background threads here first,
+    // or one could persist a key after the snapshot below.
     shared static ~this() @trusted
     {
         import core.atomic : atomicLoad;
+        import camunda.safeio : runStopsAtExit;
+        runStopsAtExit();
         deleteCngKeys(atomicLoad(importedKeys).get);
     }
 
@@ -517,7 +590,9 @@ version (Windows)
     /// it alive.
     private final class TlsCheck
     {
-        HCERTCHAINENGINE engine; // null: no certificate check (plain HTTP)
+        HCERTCHAINENGINE engine; // the chain engine for HTTPS; never null then
+        bool https;              // the server certificate must be checked
+        bool revocationHardFail; // CAMUNDA_TLS_REVOCATION_HARD_FAIL
         long sendBeforeMonoMs = long.max; // see `HttpRequest.sendBeforeMonoMs`
         bool sendDeadlineHit;    // the callback stopped a send that was too late
         const(wchar)* host; // NUL-terminated, for the SSL policy
@@ -581,23 +656,27 @@ version (Windows)
             ssl.pwszServerName = cast(wchar*) check.host;
             CERT_CHAIN_POLICY_PARA policy;
             policy.cbSize = CERT_CHAIN_POLICY_PARA.sizeof;
-            // Revocation soft-fail: "unknown" / "offline" pass, revoked fails.
-            policy.dwFlags = CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS;
+            // Revocation soft-fail by default: "unknown" / "offline" pass,
+            // revoked fails. CAMUNDA_TLS_REVOCATION_HARD_FAIL fails them too.
+            policy.dwFlags = sslPolicyFlags(check.revocationHardFail);
             policy.pvExtraPolicyPara = &ssl;
             CERT_CHAIN_POLICY_STATUS result;
             result.cbSize = CERT_CHAIN_POLICY_STATUS.sizeof;
             if (!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &policy, &result))
                 return format("cannot check the server certificate (Windows error %s)", GetLastError());
-            // Unknown and offline revocation status are tolerated.
-            const chainStatus = chain.TrustStatus.dwErrorStatus & ~(0x40u | 0x1000000u);
-            if (result.dwError == 0 && !(chainStatus & 0x4)) return null;
+            // Unknown and offline revocation status are tolerated unless
+            // hard-fail is on.
+            const chainStatus = failingChainStatus(chain.TrustStatus.dwErrorStatus, check.revocationHardFail);
+            if (result.dwError == 0 && !(chainStatus & (0x4 | revocationUnknownBits))) return null;
             return trustFailure(result.dwError, chainStatus, check.hostName, check.trust);
         }
 
-        if (check.engine !is null)
+        // Fails closed: an HTTPS request without a chain engine is refused.
+        check.failure = uncheckedFailure(check.https, check.engine !is null);
+        if (check.https && !check.failure.length)
         {
             try check.failure = verify();
-            catch (Exception e) check.failure = e.msg;
+            catch (Exception e) check.failure = e.msg.length ? e.msg : "the server certificate check failed";
         }
         // Checked last, after connection setup and certificate validation,
         // right before the first request byte is written.
@@ -834,7 +913,6 @@ version (Windows)
             import std.file : read;
             import std.format : format;
             import std.process : thisProcessID;
-            import std.random : Mt19937_64, unpredictableSeed;
             import std.utf : toUTF16;
 
             const cacheKey = "p12:" ~ req.keystorePath ~ "\0" ~ req.keystorePassword;
@@ -897,15 +975,24 @@ version (Windows)
                 throw new CamundaException(format("the keystore %s holds no certificate with a private key (Windows error %s)",
                     req.keystorePath, GetLastError()));
 
-            // Encrypted PKCS#8 is the only export CRYPT_EXPORTABLE allows:
-            // PBE-SHA1-3DES with an 8-byte salt under a one-off secret, which
-            // only lives until persistKey has imported the key again.
-            auto rng = Mt19937_64(unpredictableSeed);
-            ubyte[8] salt;
-            foreach (ref b; salt) { b = cast(ubyte) rng.front; rng.popFront(); }
-            const hi = rng.front;
-            rng.popFront();
-            const wsecret = toUTF16(format("%016x%016x", hi, rng.front)) ~ "\0"w;
+            // Encrypted PKCS#8 is the only export CRYPT_EXPORTABLE allows,
+            // under a one-off secret that only lives (in memory) until
+            // persistKey has imported the key again. The salt and secret come
+            // from CNG's CSPRNG (#122). The wrap stays PBE-SHA1-3DES:
+            // NCryptExportKey documents only the PKCS#12 PBE schemes for
+            // PKCS8_PRIVATEKEY, not PBES2 (.NET's CngPkcs8 hits the same
+            // limit and re-encrypts in managed code). The wrap is transient:
+            // neither it nor its secret is written to disk or leaves the
+            // process; it only spans the export and the re-import below.
+            ubyte[8 + 32] random;
+            const rngStatus = BCryptGenRandom(null, random.ptr, cast(uint) random.length,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+            if (rngStatus != 0)
+                throw new CamundaException(format("cannot generate random bytes (BCryptGenRandom 0x%08X)", rngStatus));
+            const salt = random[0 .. 8];
+            import std.digest : toHexString, LetterCase;
+            const wsecret = toUTF16(toHexString!(LetterCase.lower)(random[8 .. $])) ~ "\0"w;
+            scope (exit) random[] = 0;
             auto pbe = pkcs12PbeParams(2000, salt[]);
             static immutable char[] oid = "1.2.840.113549.1.12.1.3\0";
             NCryptBuffer[3] params;
@@ -1015,6 +1102,8 @@ version (Windows)
             // byte goes out: against the custom CA if one is set, else
             // against the Windows store, with revocation soft-fail either
             // way (#28).
+            check.https = true;
+            check.revocationHardFail = req.revocationHardFail;
             check.host = u.host.toUTF16z;
             check.hostName = u.host;
             string key;

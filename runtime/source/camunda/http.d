@@ -8,7 +8,8 @@ module camunda.http;
 
 import camunda.errors;
 import camunda.jsonx;
-import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, ownText, readBytes, spawn, spawnBackground;
+import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, cancelStopAtExit, ownText, readBytes, spawn, spawnBackground,
+    stopAtExit;
 import camunda.transport : hasHeaderNamed, mergeHeadersCaseInsensitive;
 import std.json;
 import std.string : toLower;
@@ -51,6 +52,10 @@ struct HttpRequest
     /// Do not send at or after this `monoNowMs` instant: see
     /// `WireRequest.sendBeforeMonoMs`.
     long sendBeforeMonoMs = long.max;
+    /// Fail when the server certificate's revocation status is unknown or
+    /// offline (CAMUNDA_TLS_REVOCATION_HARD_FAIL). WinHTTP only; off by default.
+    /// Last, so the public field layout only grows.
+    bool revocationHardFail;
 }
 
 struct HttpResponse
@@ -357,6 +362,7 @@ struct WireRequest
     /// transfer would start, after any wait for a connection: a request
     /// still unsent then is delivered as `HttpResult.notSent`.
     long sendBeforeMonoMs = long.max;
+    bool revocationHardFail; // last: the public field layout only grows
 
     /// The request this was made from.
     HttpRequest toRequest() const
@@ -378,6 +384,7 @@ struct WireRequest
         r.caPem = caPem;
         r.keystorePath = keystorePath;
         r.keystorePassword = keystorePassword;
+        r.revocationHardFail = revocationHardFail;
         r.longPoll = longPoll;
         r.freshConnection = freshConnection;
         r.sendBeforeMonoMs = sendBeforeMonoMs;
@@ -429,6 +436,7 @@ WireRequest toWire(const ref HttpRequest req)
     w.caPem = req.caPem;
     w.keystorePath = req.keystorePath;
     w.keystorePassword = req.keystorePassword;
+    w.revocationHardFail = req.revocationHardFail;
     w.longPoll = req.longPoll;
     w.freshConnection = req.freshConnection;
     w.sendBeforeMonoMs = req.sendBeforeMonoMs;
@@ -650,6 +658,10 @@ final class HttpEngine
         private void* multi;
     }
 
+    /// The `stopAtExit` registration made when the first thread started
+    /// (0 before that, and after `close`).
+    private size_t exitStop;
+
     /// Idle time after which the I/O thread exits.
     enum long idleExitMs = 5_000;
 
@@ -760,6 +772,7 @@ final class HttpEngine
                     // join only waits for it to return.
                     io.join(false);
                     io = spawnBackground(&ioLoop, threadSafe);
+                    stopThreadsAtExit();
                 }
                 else if (multi !is null)
                 {
@@ -782,6 +795,13 @@ final class HttpEngine
     void close()
     {
         closeLock.run({
+            // Take the registration and mark closed together, so no thread
+            // started after this point can register a new one. Cancel it
+            // only once every thread is joined and the queues are drained
+            // (as `Transport.close` does), so a runtime exit racing this
+            // close still waits for the engine threads.
+            const exitId = lock.run({ const id = exitStop; exitStop = 0; closed = true; return id; });
+            scope (exit) cancelStopAtExit(exitId);
             version (Windows)
             {
                 JoinHandle[] hs;
@@ -827,6 +847,19 @@ final class HttpEngine
 
     /// Whether `close` was called.
     bool isClosed() { return lock.run({ return closed; }); }
+
+    /// Under `lock`, once a thread has started: have the runtime `close`
+    /// this engine at exit unless it is closed first, so no engine thread
+    /// outlives the runtime (see `stopAtExit`).
+    private void stopThreadsAtExit()
+    {
+        if (exitStop != 0) return;
+        auto self = this;
+        exitStop = stopAtExit(() nothrow @safe {
+            try self.close();
+            catch (Exception) {}
+        });
+    }
 
     /// Engine threads alive now (for tests and diagnostics).
     int threadsAlive()
@@ -907,6 +940,7 @@ final class HttpEngine
                 else h.join(false);
             started = keep;
             started ~= spawnBackground(fn, threadSafe, args);
+            stopThreadsAtExit();
         }
 
         private static void poolLoop(ThreadSafe!HttpEngine self, bool polls)
@@ -1600,4 +1634,46 @@ unittest
     assert(first.tag == 1 && first.error == "", first.error);
     assert(second.tag == 2 && second.notSent, second.error);
     assert(collectException!SendDeadlineException(second.get) !is null);
+}
+
+// An engine the program never closes: its threads are daemons, so they do
+// not keep the process alive, and one still running at runtime teardown
+// touched the unmapped GC heap (SIGSEGV after "N modules passed
+// unittests"). Starting a thread registers the engine with the runtime's
+// exit stops, which close it (joining every thread); a closed engine is
+// unregistered.
+unittest
+{
+    import std.conv : to;
+    import camunda.safeio : runStopAtExit;
+
+    auto port = Chan!int.make;
+    auto received = Chan!int.make;
+    auto server = spawn(&slowServer, port, received, 1_500);
+    scope (exit) server.join();
+    int p;
+    port.take(p);
+    auto engine = new HttpEngine;
+    assert(engine.lock.run({ return engine.exitStop == 0; }), "an engine without threads is registered");
+    HttpRequest req;
+    req.method = "GET";
+    req.url = "http://127.0.0.1:" ~ p.to!string ~ "/v2/slow";
+    req.timeoutMs = 10_000;
+    auto results = Chan!HttpResult.make;
+    engine.submit(req, ChanSink.of(results), 7);
+    int got;
+    assert(received.takeFor(got, 10_000), "the server never received the request");
+    assert(engine.lock.run({ return engine.exitStop != 0; }), "a running engine is not stopped at exit");
+    // Only this engine's registration: running every one would also close
+    // the process-wide `defaultEngine` the other tests use.
+    assert(runStopAtExit(engine.lock.run({ return engine.exitStop; })));
+    assert(engine.isClosed, "the exit stops did not close the engine");
+    assert(engine.threadsAlive == 0, "an engine thread outlived the exit stops");
+    HttpResult r;
+    assert(results.takeFor(r, 1_000), "the request in flight was never ended");
+
+    auto closed = new HttpEngine;
+    closed.submit(req, ChanSink.of(results), 8);
+    closed.close();
+    assert(closed.lock.run({ return closed.exitStop == 0; }), "a closed engine is still registered");
 }

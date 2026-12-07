@@ -16,7 +16,7 @@ import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
 import camunda.retry;
-import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, monoNowMs, spawnBackground;
+import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, cancelStopAtExit, monoNowMs, spawnBackground, stopAtExit;
 import camunda.version_ : sdkUserAgent;
 import std.json;
 
@@ -119,6 +119,9 @@ final class Transport
     // The preparation thread (running, or the last one); joined by the next
     // start and by `close`.
     private JoinHandle _prepThread;
+    /// The `stopAtExit` registration (0 until the preparation thread first
+    /// starts, and after `close`).
+    private size_t _exitStop;
     private Lock _closeLock;
     // Job leases registered by this client's job workers, by job key.
     private Lock _leaseLock;
@@ -158,6 +161,8 @@ final class Transport
         foreach (k, v; options.headers)
             validateHeader(k, v);
         _headers = mergeHeadersCaseInsensitive(_config.defaultHeaders, options.headers);
+        foreach (warning; tlsWarnings(_config.tls))
+            jobCommandLog(_config.logLevel, LogLevel.warn, warning);
     }
 
     static Transport fromEnv()
@@ -525,6 +530,7 @@ final class Transport
         req.caPem = _config.tls.ca;
         req.keystorePath = _config.tls.keystorePath;
         req.keystorePassword = _config.tls.keystorePassword;
+        req.revocationHardFail = _config.tls.revocationHardFail;
         return req;
     }
 
@@ -572,6 +578,17 @@ final class Transport
                 // no lock after that, so this only waits for it to return.
                 _prepThread.join(false);
                 _prepThread = spawnBackground(&prepLoop, threadSafe);
+                if (_exitStop == 0)
+                {
+                    // Close this transport at runtime exit unless it is
+                    // closed first, so its threads never outlive the
+                    // runtime (see `stopAtExit`).
+                    auto self = this;
+                    _exitStop = stopAtExit(() nothrow @safe {
+                        try self.close();
+                        catch (Exception) {}
+                    });
+                }
             }
             return false;
         });
@@ -588,7 +605,10 @@ final class Transport
     {
         _closeLock.run({
             JoinHandle h;
+            size_t exitStop;
             _prepLock.run({
+                exitStop = _exitStop;
+                _exitStop = 0;
                 _closed = true;
                 h = _prepThread;
                 _prepThread = JoinHandle.init;
@@ -603,6 +623,9 @@ final class Transport
             // (it runs on this engine), so the join below does not wait
             // for it.
             _engine.close();
+            // Stay registered until the queue is drained: runtime shutdown
+            // must not finish while this closer still touches `_prep`.
+            scope (exit) cancelStopAtExit(exitStop);
             h.join(false);
             Prepared p;
             while (_prep.tryTake(p)) if (p.method.length) refuse(p);
@@ -2225,4 +2248,61 @@ unittest
         auths.take(a);
         assert(a == "Bearer nano-token", a);
     }
+}
+
+/// Warnings (never errors) about the TLS settings, logged once when a
+/// transport is made: a client certificate key weaker than CNSA 1.0
+/// recommends (EC P-256, RSA under 3072 bits), and
+/// CAMUNDA_TLS_REVOCATION_HARD_FAIL where it has no effect (libcurl).
+/// The connection is made exactly as without the warning.
+string[] tlsWarnings(const ref TlsConfig tls) nothrow
+{
+    import camunda.pem : pemBlocks, weakPublicKey;
+    import std.file : readText;
+
+    string[] warnings;
+    string text = tls.cert;
+    string source = "CAMUNDA_MTLS_CERT";
+    if (!text.length && tls.certPath.length)
+    {
+        source = "CAMUNDA_MTLS_CERT_PATH";
+        try text = readText(tls.certPath);
+        catch (Exception) text = null; // the request reports an unreadable file
+    }
+    if (text.length)
+    {
+        try
+        {
+            const ders = pemBlocks(text, "CERTIFICATE");
+            if (ders.length)
+                if (const weak = weakPublicKey(ders[0]))
+                    warnings ~= "the mTLS client certificate (" ~ source ~ ") has an " ~ weak ~ " key; CNSA 1.0"
+                        ~ " recommends ECDSA P-384 or RSA-3072 and up for client keys and private CAs"
+                        ~ " (Chrome distrusts P-256 CA chains from 2027-03-15). The SDK still uses it.";
+        }
+        catch (Exception) {} // malformed PEM fails the request with the reason
+    }
+    bool curl = true;
+    version (Windows) curl = false;
+    if (curl && tls.revocationHardFail)
+        warnings ~= "CAMUNDA_TLS_REVOCATION_HARD_FAIL has no effect with libcurl, which does not fetch CRLs or"
+            ~ " OCSP; it applies to WinHTTP (Windows)";
+    return warnings;
+}
+
+unittest
+{
+    TlsConfig none;
+    assert(tlsWarnings(none) is null);
+    TlsConfig garbage;
+    garbage.cert = "not a pem";
+    assert(tlsWarnings(garbage) is null);
+    TlsConfig missing;
+    missing.certPath = "/nonexistent/camunda-client.pem";
+    assert(tlsWarnings(missing) is null);
+    TlsConfig hard;
+    hard.revocationHardFail = true;
+    bool curl = true;
+    version (Windows) curl = false;
+    assert(tlsWarnings(hard).length == (curl ? 1 : 0));
 }

@@ -207,3 +207,62 @@ unittest
     assert(collectException(toPkcs8(legacy)) !is null);
     assert(collectException(readTlv([0x30, 0x05, 0x00])) !is null);
 }
+
+/// The public key of X.509 certificate `certDer` when it is weaker than
+/// CNSA 1.0 recommends (ECDSA P-384, RSA-3072 and up): "EC P-256" or
+/// "RSA-<bits>"; null for anything else, including what does not parse.
+/// Only for a warning: the SDK never rejects such a key.
+string weakPublicKey(const(ubyte)[] certDer) nothrow
+{
+    import std.conv : to;
+
+    static immutable ubyte[] ecPublicKey = [0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+    static immutable ubyte[] p256 = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    static immutable ubyte[] rsaEncryption = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+    // id-RSASSA-PSS (RFC 4055): the same RSAPublicKey as rsaEncryption.
+    static immutable ubyte[] rsassaPss = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A];
+    try
+    {
+        const cert = readTlv(certDer);
+        if (cert.tag != 0x30) return null;
+        const tbs = readTlv(cert.value);
+        if (tbs.tag != 0x30) return null;
+        const(ubyte)[] rest = tbs.value;
+        // [0] version (optional), serial, signature, issuer, validity,
+        // subject, then subjectPublicKeyInfo.
+        if (rest.length && rest[0] == 0xA0) rest = rest[readTlv(rest).size .. $];
+        foreach (_; 0 .. 5) rest = rest[readTlv(rest).size .. $];
+        const spki = readTlv(rest);
+        if (spki.tag != 0x30) return null;
+        const alg = readTlv(spki.value);
+        const bits = readTlv(spki.value[alg.size .. $]);
+        if (alg.tag != 0x30 || bits.tag != 0x03 || !bits.value.length) return null;
+        const oid = readTlv(alg.value);
+        const algOid = alg.value[0 .. oid.size];
+        if (algOid == ecPublicKey)
+        {
+            const params = alg.value[oid.size .. $];
+            return params.length >= p256.length && params[0 .. readTlv(params).size] == p256 ? "EC P-256" : null;
+        }
+        if (algOid != rsaEncryption && algOid != rsassaPss) return null;
+        // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+        const key = readTlv(bits.value[1 .. $]);
+        if (key.tag != 0x30) return null;
+        const modulus = readTlv(key.value);
+        if (modulus.tag != 0x02) return null;
+        const(ubyte)[] m = modulus.value;
+        while (m.length && m[0] == 0) m = m[1 .. $];
+        if (!m.length) return null;
+        size_t n = (m.length - 1) * 8;
+        for (uint top = m[0]; top; top >>= 1) n++;
+        return n < 3072 ? "RSA-" ~ n.to!string : null;
+    }
+    catch (Exception) return null;
+}
+
+unittest
+{
+    assert(weakPublicKey(null) is null);
+    assert(weakPublicKey([0x30, 0x00]) is null);
+    assert(weakPublicKey([0x30, 0x05, 0x00]) is null);
+}

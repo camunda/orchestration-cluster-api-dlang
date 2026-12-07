@@ -103,6 +103,7 @@ immutable Var[] CONFIG_REFERENCE = [
     Var("CAMUNDA_MTLS_KEY_PASSPHRASE", "", "Passphrase protecting the mTLS client key, if any (encrypted PKCS#8)."),
     Var("CAMUNDA_TLS_KEYSTORE_PATH", "", "PKCS#12 (.p12/.pfx) file holding the client certificate and key; instead of CAMUNDA_MTLS_CERT/KEY."),
     Var("CAMUNDA_TLS_KEYSTORE_PASSWORD", "", "Password of CAMUNDA_TLS_KEYSTORE_PATH."),
+    Var("CAMUNDA_TLS_REVOCATION_HARD_FAIL", "false", "Opt-in: refuse a server certificate whose revocation status is unknown or offline (no reachable CRL/OCSP). Default is soft-fail; a revoked certificate always fails. Applies to WinHTTP (Windows); libcurl backends do not fetch CRLs/OCSP."),
 ];
 
 string buildTable()

@@ -57,7 +57,8 @@
       "libs-windows": [
         "winhttp",
         "crypt32",
-        "ncrypt"
+        "ncrypt",
+        "bcrypt"
       ],
       "libs-linux": [
         "z"

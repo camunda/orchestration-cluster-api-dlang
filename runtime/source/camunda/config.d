@@ -98,6 +98,9 @@ struct TlsConfig
     /// CAMUNDA_TLS_KEYSTORE_PATH); excludes the CERT/KEY settings.
     string keystorePath;
     string keystorePassword;
+    /// Fail when a server certificate's revocation status is unknown or
+    /// offline (CAMUNDA_TLS_REVOCATION_HARD_FAIL). Opt-in; WinHTTP only.
+    bool revocationHardFail;
 
     bool isConfigured() const
     {
@@ -128,9 +131,6 @@ struct CamundaConfig
     string oauthCacheDir;
     string basicAuthUsername;
     string basicAuthPassword;
-    /// Static bearer token for `AuthStrategy.bearer`
-    /// (`CAMUNDA_BEARER_TOKEN`). A secret: never log it.
-    string bearerToken;
     string defaultTenantId;
     string[] tenantIds;
     BackpressureProfile backpressureProfile = BackpressureProfile.balanced;
@@ -152,6 +152,10 @@ struct CamundaConfig
     /// Retry of job commands after an unknown outcome (see
     /// `JobCommandRetryConfig`).
     JobCommandRetryConfig jobCommandRetry;
+    /// Appended after the v11.0.0 fields to keep the layout compatible.
+    /// Static bearer token for `AuthStrategy.bearer`
+    /// (`CAMUNDA_BEARER_TOKEN`). A secret: never log it.
+    string bearerToken;
 
     /// Resolve from the process environment.
     static CamundaConfig fromEnv()
@@ -244,6 +248,7 @@ struct CamundaConfig
         c.tls.keyPassphrase = get("CAMUNDA_MTLS_KEY_PASSPHRASE");
         c.tls.keystorePath = get("CAMUNDA_TLS_KEYSTORE_PATH");
         c.tls.keystorePassword = get("CAMUNDA_TLS_KEYSTORE_PASSWORD");
+        c.tls.revocationHardFail = parseBool(get("CAMUNDA_TLS_REVOCATION_HARD_FAIL"), false);
 
         c.workerDefaults.timeoutMs = parseLong(get("CAMUNDA_WORKER_TIMEOUT"), 60_000);
         c.workerDefaults.maxConcurrentJobs = cast(int) parseLong(get("CAMUNDA_WORKER_MAX_CONCURRENT_JOBS"), 32);
@@ -778,4 +783,13 @@ unittest
         assert(e.msg.canFind("CAMUNDA_BEARER_TOKEN"), e.msg);
     }
     assert(threw);
+}
+
+// camunda/orchestration-cluster-api-dlang#122: revocation hard-fail is
+// opt-in; the default stays soft-fail.
+unittest
+{
+    assert(!CamundaConfig.fromMap(null).tls.revocationHardFail);
+    assert(CamundaConfig.fromMap(["CAMUNDA_TLS_REVOCATION_HARD_FAIL": "true"]).tls.revocationHardFail);
+    assert(!CamundaConfig.fromMap(["CAMUNDA_TLS_REVOCATION_HARD_FAIL": "false"]).tls.revocationHardFail);
 }

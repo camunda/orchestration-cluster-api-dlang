@@ -162,6 +162,9 @@ final class Authentication
     // The engine token requests run on; null means `defaultEngine`. A
     // `Transport` sets its own so that closing it also joins OAuth I/O.
     private HttpEngine tokenEngine;
+    // CAMUNDA_TLS_REVOCATION_HARD_FAIL: the token request carries the client
+    // secret, so it gets the same revocation policy as API requests.
+    private bool revocationHardFail;
     // Tests only: replaces the token request.
     package HttpResponse delegate(HttpRequest) @safe tokenPerformOverride;
 
@@ -177,6 +180,7 @@ final class Authentication
         this.basicPassword = config.basicAuthPassword;
         this.bearerToken = config.bearerToken;
         this.oauthCacheDir = config.oauthCacheDir;
+        this.revocationHardFail = config.tls.revocationHardFail;
         this.clock = clock;
         this.fetchSlot = Chan!int.make;
         this.fetchSlot.put(1);
@@ -419,6 +423,7 @@ final class Authentication
         req.body_ = form;
         req.contentType = "application/x-www-form-urlencoded";
         req.headers["Accept"] = "application/json";
+        req.revocationHardFail = revocationHardFail;
         auto engine = tokenEngine is null ? defaultEngine() : tokenEngine;
         auto res = performTokenRequest(() => tokenPerformOverride !is null
             ? tokenPerformOverride(req) : engine.perform(req));
@@ -536,4 +541,37 @@ unittest
     assert(auth.headers()["Authorization"] == "Bearer static-tok");
     string[string] h;
     assert(auth.tryHeaders(h) && h["Authorization"] == "Bearer static-tok");
+}
+
+// camunda/orchestration-cluster-api-dlang#122: the OAuth token request carries
+// the client secret, so it follows CAMUNDA_TLS_REVOCATION_HARD_FAIL too.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.conv : to;
+    foreach (hard; [false, true])
+    {
+        const dir = buildPath(tempDir, "camunda-auth-revocation-" ~ thisProcessID.to!string ~ "-" ~ hard.to!string);
+        mkdirRecurse(dir);
+        scope (exit) rmdirRecurse(dir);
+        auto cfg = CamundaConfig.fromMap([
+            "CAMUNDA_AUTH_STRATEGY": "OAUTH", "CAMUNDA_OAUTH_URL": "https://idp.example/token",
+            "CAMUNDA_CLIENT_ID": "id", "CAMUNDA_CLIENT_SECRET": "secret",
+            "CAMUNDA_OAUTH_CACHE_DIR": dir,
+            "CAMUNDA_TLS_REVOCATION_HARD_FAIL": hard ? "true" : "false"]);
+        auto auth = new Authentication(cfg, new TestClock);
+        bool seen;
+        auth.tokenPerformOverride = (HttpRequest req) {
+            seen = req.revocationHardFail;
+            HttpResponse r;
+            r.status = 200;
+            r.body_ = `{"access_token":"tok","expires_in":3600}`;
+            return r;
+        };
+        auth.headers();
+        assert(seen == hard);
+    }
 }
