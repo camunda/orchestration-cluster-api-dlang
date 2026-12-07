@@ -131,9 +131,6 @@ struct CamundaConfig
     string oauthCacheDir;
     string basicAuthUsername;
     string basicAuthPassword;
-    /// Static bearer token for `AuthStrategy.bearer`
-    /// (`CAMUNDA_BEARER_TOKEN`). A secret: never log it.
-    string bearerToken;
     string defaultTenantId;
     string[] tenantIds;
     BackpressureProfile backpressureProfile = BackpressureProfile.balanced;
@@ -155,6 +152,10 @@ struct CamundaConfig
     /// Retry of job commands after an unknown outcome (see
     /// `JobCommandRetryConfig`).
     JobCommandRetryConfig jobCommandRetry;
+    /// Appended after the v11.0.0 fields to keep the layout compatible.
+    /// Static bearer token for `AuthStrategy.bearer`
+    /// (`CAMUNDA_BEARER_TOKEN`). A secret: never log it.
+    string bearerToken;
 
     /// Resolve from the process environment.
     static CamundaConfig fromEnv()
