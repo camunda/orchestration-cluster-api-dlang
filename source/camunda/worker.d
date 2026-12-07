@@ -371,6 +371,7 @@ struct Job
 
     // Fields added after v11.0.0 go below, at the end.
     private CommandLedger _ledger;
+    version (unittest) private static JobAction lastSettled;
 
     /// Complete this job now, from inside the handler. The worker records
     /// the command, and sends no automatic complete (or `failJob`) for this
@@ -378,6 +379,22 @@ struct Job
     void complete(JSONValue variables = JSONValue.init)
     {
         settle(variables.type == JSONType.null_ ? JobAction.complete() : JobAction.completeWith(variables));
+    }
+
+    /// Complete this job now with `variables` and a job `result` (user task
+    /// corrections or denial, ad-hoc sub-process elements to activate).
+    void complete(JSONValue variables, JobResult result)
+    {
+        settle(JobAction.completeWith(variables).withResult(result));
+    }
+
+    /// Complete this job now with `variables`, a job `result` and a business
+    /// id for its (root) process instance. Pass `JobResult.init` for no result.
+    void complete(JSONValue variables, JobResult result, BusinessId businessId)
+    {
+        auto a = JobAction.completeWith(variables).withBusinessId(businessId);
+        if (result.raw.type != JSONType.null_) a = a.withResult(result);
+        settle(a);
     }
 
     /// Fail this job now, from inside the handler (`retries < 0`: the
@@ -390,11 +407,24 @@ struct Job
         settle(a);
     }
 
+    /// Fail this job now and set `variables` on the job's local scope.
+    void fail(string errorMessage, int retries, long retryBackoffMs, JSONValue variables)
+    {
+        settle(JobAction.fail(errorMessage, retries, retryBackoffMs, variables));
+    }
+
     /// Throw a BPMN error for this job now, from inside the handler. No
     /// automatic command follows for this job.
     void throwError(string errorCode, string errorMessage = null)
     {
         settle(JobAction.bpmnError(errorCode, errorMessage));
+    }
+
+    /// Throw a BPMN error for this job now, with `variables` for the
+    /// catching error event.
+    void throwError(string errorCode, string errorMessage, JSONValue variables)
+    {
+        settle(JobAction.bpmnError(errorCode, errorMessage, variables));
     }
 
     /// Send `action` for this job now (`leave` sends nothing). The command
@@ -403,6 +433,7 @@ struct Job
     /// an automatic command after the handler.
     void settle(JobAction action)
     {
+        version (unittest) lastSettled = action;
         if (action.kind == JobAction.Kind.leave) return;
         const c = command(this, action);
         if (_ledger !is null)
@@ -525,12 +556,110 @@ struct JobAction
         return a;
     }
 
+    /// Fail with `retries` (`< 0`: the engine's default), a retry backoff and
+    /// `variables` for the job's local scope.
+    static JobAction fail(string errorMessage, int retries, long retryBackoffMs, JSONValue variables)
+    {
+        auto a = fail(errorMessage);
+        a.retries = retries;
+        a.retryBackoffMs = retryBackoffMs;
+        a.variables = variables;
+        return a;
+    }
+
+    /// A BPMN error with `variables` for the catching error event.
+    static JobAction bpmnError(string errorCode, string errorMessage, JSONValue variables)
+    {
+        auto a = bpmnError(errorCode, errorMessage);
+        a.variables = variables;
+        return a;
+    }
+
+    /// This action with `variables` (complete, fail or BPMN error).
+    JobAction withVariables(JSONValue variables) const
+    {
+        JobAction a = this;
+        a.variables = variables;
+        return a;
+    }
+
+    /// This completion with a job `result` (`JobCompletionRequest.result`).
+    JobAction withResult(JobResult result) const
+    {
+        JobAction a = this;
+        a.result = result;
+        a.hasResult = true;
+        return a;
+    }
+
+    /// This completion with a business id (`JobCompletionRequest.businessId`).
+    JobAction withBusinessId(BusinessId businessId) const
+    {
+        JobAction a = this;
+        a.businessId = businessId.value;
+        return a;
+    }
+
+    // Fields added after v11.0.0 go below, at the end.
+    JobResult result;      /// completion only: sent when `hasResult`
+    bool hasResult;
+    string businessId;     /// completion only: sent when non-empty
+
     static JobAction leave()
     {
         JobAction a;
         a.kind = Kind.leave;
         return a;
     }
+}
+
+/// Thrown by a handler to fail its job with explicit retries, backoff and
+/// variables (the worker sends `failJob` with all of them). Any other
+/// exception fails the job with its message and `retries - 1`.
+class JobFailureException : CamundaException
+{
+    int retries = -1;      /// `< 0`: the job's retries minus one
+    long retryBackoffMs;   /// `<= 0`: no backoff
+    JSONValue variables;   /// set on the job's local scope
+
+    this(string errorMessage, int retries = -1, long retryBackoffMs = 0,
+        JSONValue variables = JSONValue.init, string file = __FILE__, size_t line = __LINE__)
+    {
+        super(errorMessage, file, line);
+        this.retries = retries;
+        this.retryBackoffMs = retryBackoffMs;
+        this.variables = variables;
+    }
+}
+
+/// Thrown by a handler to throw a BPMN error for its job, with `variables`
+/// for the catching error event.
+class JobBpmnErrorException : CamundaException
+{
+    string errorCode;
+    JSONValue variables;
+
+    this(string errorCode, string errorMessage = null, JSONValue variables = JSONValue.init,
+        string file = __FILE__, size_t line = __LINE__)
+    {
+        super(errorMessage, file, line);
+        this.errorCode = errorCode;
+        this.variables = variables;
+    }
+}
+
+/// The automatic command for a handler that threw `e` (not a job-command failure).
+private JobAction actionForHandlerException(Exception e, int jobRetries)
+{
+    const fallbackRetries = jobRetries > 0 ? jobRetries - 1 : 0;
+    if (auto f = cast(JobFailureException) e)
+        return JobAction.fail(f.msg, f.retries >= 0 ? f.retries : fallbackRetries,
+            f.retryBackoffMs, f.variables);
+    if (auto b = cast(JobBpmnErrorException) e)
+        return JobAction.bpmnError(b.errorCode, b.msg, b.variables);
+    auto a = JobAction.fail(e.msg);
+    a.retries = fallbackRetries;
+    return a;
 }
 
 /// A job handler. It runs on the worker's handler threads, so it is a plain
@@ -1405,8 +1534,7 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             else
             {
                 ctl.count!"handlerExceptions";
-                action = JobAction.fail(e.msg);
-                action.retries = job.retries > 0 ? job.retries - 1 : 0;
+                action = actionForHandlerException(e, job.retries);
             }
         }
         done.kind = Event.Kind.handled;
@@ -1681,6 +1809,8 @@ private Command command(const ref Job job, JobAction action)
         auto req = JobCompletionRequest.initEmpty();
         if (action.variables.type != JSONType.null_)
             req.variables(action.variables);
+        if (action.hasResult) req.result(action.result);
+        if (action.businessId.length) req.businessId(BusinessId.assumeExists(action.businessId));
         if (job.leaseToken.length)
             req.jobLeaseToken(JobLeaseToken.assumeExists(job.leaseToken));
         c.path = base ~ "completion";
@@ -4084,4 +4214,70 @@ unittest
             }
         }
     }
+}
+
+// Every hand-written job surface (fail, BPMN error, complete; action,
+// exception and `Job` helper form) carries every property of its spec
+// request schema. The property lists come from the bundled spec, so a
+// property added there fails this test until the surfaces support it (#127).
+unittest
+{
+    import std.algorithm.sorting : sort;
+    import std.array : array;
+    import std.exception : assertThrown;
+    import std.file : readText;
+    import std.format : format;
+
+    auto spec = parseJSON(readText("external-spec/bundled/rest-api.bundle.json"));
+    string[] specProps(string schema)
+    {
+        return spec["components"]["schemas"][schema]["properties"].objectNoRef.keys.sort.array;
+    }
+
+    auto vars = JSONValue(["k": JSONValue("v")]);
+    auto result = JobResult.fromJobResultUserTask(JobResultUserTask.initEmpty().denied(true));
+    auto bid = BusinessId.assumeExists("order-42");
+
+    Job job;
+    job.raw = ActivatedJobResult.fromJson(parseJSON(`{"jobKey":"1","retries":3,"jobLeaseToken":"lt"}`));
+    assert(job.leaseToken == "lt", "test needs a leased job so jobLeaseToken is sent");
+
+    void check(JobAction a, string schema, string surface)
+    {
+        auto c = command(job, a);
+        auto sent = parseJSON(c.body_).objectNoRef.keys.sort.array;
+        assert(sent == specProps(schema), format("%s: sent %s, %s has %s", surface, sent, schema, specProps(schema)));
+    }
+
+    // Action form.
+    check(JobAction.fail("boom", 2, 1000, vars), "JobFailRequest", "JobAction.fail");
+    check(JobAction.bpmnError("E1", "msg", vars), "JobErrorRequest", "JobAction.bpmnError");
+    check(JobAction.completeWith(vars).withResult(result).withBusinessId(bid),
+        "JobCompletionRequest", "JobAction.complete");
+
+    // Exception form (the worker's catch path).
+    check(actionForHandlerException(new JobFailureException("boom", 2, 1000, vars), 3),
+        "JobFailRequest", "JobFailureException");
+    check(actionForHandlerException(new JobBpmnErrorException("E1", "msg", vars), 3),
+        "JobErrorRequest", "JobBpmnErrorException");
+    auto dflt = actionForHandlerException(new JobFailureException("boom"), 3);
+    assert(dflt.retries == 2, "JobFailureException without retries: retries - 1");
+    auto plain = actionForHandlerException(new Exception("x"), 3);
+    assert(plain.kind == JobAction.Kind.fail && plain.retries == 2);
+
+    // Helper form: record the action, then stop before sending (abandoned run).
+    auto ctl = new WorkerControl;
+    ctl.restart();
+    const gen = ctl.generation;
+    ctl.abandon();
+    job._control = ThreadSafe!WorkerControl.assumeThreadSafe(ctl);
+    job._ledger = new CommandLedger(gen);
+    assertThrown!CamundaException(job.fail("boom", 2, 1000, vars));
+    check(Job.lastSettled, "JobFailRequest", "Job.fail");
+    assertThrown!CamundaException(job.throwError("E1", "msg", vars));
+    check(Job.lastSettled, "JobErrorRequest", "Job.throwError");
+    assertThrown!CamundaException(job.complete(vars, result, bid));
+    check(Job.lastSettled, "JobCompletionRequest", "Job.complete");
+    assertThrown!CamundaException(job.complete(vars, result));
+    assert(Job.lastSettled.hasResult && Job.lastSettled.variables == vars);
 }
