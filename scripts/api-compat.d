@@ -476,11 +476,20 @@ unittest // a static constructor that moved to another line is not a removed sym
     auto j = parseJSON(`[{"name":"m","members":[
         {"kind":"shared static constructor","name":"_sharedStaticCtor_L480_C5"},
         {"kind":"static destructor","name":"_staticDtor_L9_C1"},
+        {"kind":"static constructor","name":"_staticCtor_L12_C1"},
+        {"kind":"shared static destructor","name":"_sharedStaticDtor_L15_C1"},
+        {"kind":"class","name":"C","members":[
+            {"kind":"static destructor","name":"_staticDtor_L20_C5"},
+            {"kind":"shared static constructor","name":"_sharedStaticCtor_L21_C5"}]},
         {"kind":"function","name":"f","type":"void()"}]}]`);
     auto api = normalise(j);
     foreach (k, _; api)
         assert(!k.canFind("Static"), k);
     assert(keyOf("function", "m.f") in api);
+    foreach (k; ["static constructor", "static destructor",
+            "shared static constructor", "shared static destructor"])
+        assert(isStaticInitKind(k), k);
+    assert(!isStaticInitKind("function") && !isStaticInitKind("static"));
 }
 
 private void walk(ref Api api, string parent, JSONValue members, string parentKind, string src)
