@@ -596,14 +596,14 @@ struct JobAction
     JobAction withBusinessId(BusinessId businessId) const
     {
         JobAction a = this;
-        a.businessId = businessId.value;
+        a.businessId = businessId;
         return a;
     }
 
     // Fields added after v11.0.0 go below, at the end.
     JobResult result;      /// completion only: sent when `hasResult`
     bool hasResult;
-    string businessId;     /// completion only: sent when non-empty
+    BusinessId businessId; /// completion only: sent when its value is non-empty
 
     static JobAction leave()
     {
@@ -1810,7 +1810,7 @@ private Command command(const ref Job job, JobAction action)
         if (action.variables.type != JSONType.null_)
             req.variables(action.variables);
         if (action.hasResult) req.result(action.result);
-        if (action.businessId.length) req.businessId(BusinessId.assumeExists(action.businessId));
+        if (action.businessId.value.length) req.businessId(action.businessId);
         if (job.leaseToken.length)
             req.jobLeaseToken(JobLeaseToken.assumeExists(job.leaseToken));
         c.path = base ~ "completion";
