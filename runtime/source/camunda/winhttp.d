@@ -573,10 +573,14 @@ version (Windows)
 
     // `@trusted`: runs once, after every thread has ended (so no handshake
     // can still be using a key), and deletes only the keys this process
-    // created.
+    // created. This module imports `camunda.safeio`, so this destructor runs
+    // before safeio's: stop the `stopAtExit` background threads here first,
+    // or one could persist a key after the snapshot below.
     shared static ~this() @trusted
     {
         import core.atomic : atomicLoad;
+        import camunda.safeio : runStopsAtExit;
+        runStopsAtExit();
         deleteCngKeys(atomicLoad(importedKeys).get);
     }
 
