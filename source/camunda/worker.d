@@ -4235,7 +4235,7 @@ unittest
     }
 
     auto vars = JSONValue(["k": JSONValue("v")]);
-    auto result = JobResult.fromJobResultUserTask(JobResultUserTask.initEmpty().denied(true));
+    auto result = JobResult.fromJobResultUserTask(JobResultUserTask.initEmpty().type("userTask").denied(true));
     auto bid = BusinessId.assumeExists("order-42");
 
     Job job;
@@ -4254,6 +4254,11 @@ unittest
     check(JobAction.bpmnError("E1", "msg", vars), "JobErrorRequest", "JobAction.bpmnError");
     check(JobAction.completeWith(vars).withResult(result).withBusinessId(bid),
         "JobCompletionRequest", "JobAction.complete");
+    {
+        auto sentResult = parseJSON(command(job, JobAction.completeWith(vars).withResult(result)).body_)["result"];
+        assert(sentResult["type"].str == "userTask" && sentResult["denied"].boolean,
+            "complete sends the result with its type discriminator");
+    }
 
     // Exception form (the worker's catch path).
     check(actionForHandlerException(new JobFailureException("boom", 2, 1000, vars), 3),
