@@ -9,7 +9,7 @@ public import camunda.generated.models;
 public import camunda.generated.operations;
 
 /// SHA-256 of the bundled OpenAPI spec this tree was generated from.
-enum generatedSpecHash = "sha256:b87a447ec424a6ae55f209c839c265702204c29088fa7a9bc2ce210f636e56ed";
+enum generatedSpecHash = "sha256:345aa85865fce02f073f0f8ef7f53be0ff46c54c7c5f9b25928a2680946961a7";
 
 /// Number of REST operations in the generated facade.
 enum generatedOperationCount = 244;
