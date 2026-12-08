@@ -12,14 +12,20 @@
 ///
 /// - `WorkerSlotState`: in-flight slot accounting. `inFlight` stays in
 ///   `0 .. capacity`, over-activation saturates, release never underflows.
-/// - `BackpressureState`: AIMD limit, halved on 429/503, raised by one
-///   every `recoveryWindow` healthy outcomes, kept in `[minLimit, maxLimit]`.
+/// - `BackpressureState`: AIMD limit, cut by about 10% (at least one) on
+///   429/503, raised by `ceil(maxLimit / 4)` every `recoveryWindow` healthy
+///   outcomes, kept in `[minLimit, maxLimit]`; `observeOnly` never lowers it.
 /// - `isRetryableStatus`, `isBackpressureStatus`, `retryDelayMs`:
 ///   overflow-free exponential backoff in `[baseMs, maxDelayMs]`.
 /// - `LeaseState`: a job may be settled only while its lease is held.
 /// - `usesBackpressureGate`: only activation is gated; complete, fail and
 ///   throw drain the broker and never wait on the gate (see
 ///   https://github.com/camunda/orchestration-cluster-api-dlang/issues/50).
+/// - `decideHandler`: which job command, if any, follows a handler's return
+///   or raise.
+/// - `CommandSettle`: one job command from send to confirmed outcome; it
+///   decides when the activation slot is freed and when the job counts as
+///   completed (no resend after an unknown outcome).
 module camunda.contract;
 
 @safe:
@@ -108,38 +114,56 @@ pure nothrow @nogc:
     int currentLimit = 32;
     int healthyStreak;
     int recoveryWindow = 16;
+    /// The LEGACY profile: backpressure is observed but never lowers
+    /// `currentLimit`, which stays at `maxLimit`.
+    bool observeOnly;
 
     /// Starts at `maxLimit`. Arguments are clamped to their ranges and
     /// `minLimit` to at most `maxLimit`.
-    static BackpressureState make(long minLimit = 1, long maxLimit = 32, long recoveryWindow = 16)
+    static BackpressureState make(long minLimit = 1, long maxLimit = 32, long recoveryWindow = 16,
+        bool observeOnly = false)
     {
         BackpressureState b;
         b.maxLimit = clampInt(maxLimit, 1, maxSlots);
         b.minLimit = clampInt(minLimit, 1, b.maxLimit);
         b.currentLimit = b.maxLimit;
         b.recoveryWindow = clampInt(recoveryWindow, 1, maxRecoveryWindow);
+        b.observeOnly = observeOnly;
         return b;
     }
 
-    /// A 429/503: halve the limit (not below `minLimit`), reset the streak.
+    /// A 429/503: `max(minLimit, min(currentLimit - 1, round(currentLimit * 0.9)))`.
+    /// Camunda emits 429/503 as a routine flow signal, so one signal sheds
+    /// about 10% (at least one slot), not half. The healthy streak is kept.
+    /// Does nothing with `observeOnly`.
     void onBackpressure()
     {
-        healthyStreak = 0;
-        const halved = currentLimit / 2;
-        currentLimit = halved < minLimit ? minLimit : halved;
+        if (observeOnly) return;
+        const ninety = (currentLimit * 9 + 5) / 10;
+        const reduced = currentLimit - 1 < ninety ? currentLimit - 1 : ninety;
+        currentLimit = reduced < minLimit ? minLimit : reduced;
     }
 
     /// A healthy outcome: every `recoveryWindow`-th in a row raises the
-    /// limit by one (up to `maxLimit`).
+    /// limit by `ceil(maxLimit / 4)` (up to `maxLimit`).
     void onHealthy()
     {
         if (healthyStreak + 1 >= recoveryWindow)
         {
             healthyStreak = 0;
-            if (currentLimit < maxLimit) currentLimit++;
+            const step_ = (maxLimit + 3) / 4;
+            currentLimit = currentLimit + step_ >= maxLimit ? maxLimit : currentLimit + step_;
         }
         else healthyStreak++;
     }
+}
+
+/// The default activation floor for a worker of `capacity` slots:
+/// `max(1, capacity / 4)`.
+int activationFloor(long capacity)
+{
+    const c = clampInt(capacity, 1, maxSlots);
+    return c / 4 < 1 ? 1 : c / 4;
 }
 
 // ─── 3. Retry and backoff ───────────────────────────────────────────────────
@@ -587,6 +611,269 @@ pure nothrow @nogc:
     }
 }
 
+// ─── 8. Handler settlement ──────────────────────────────────────────────────
+
+/// How the user handler ended, as the adapter classifies it.
+enum HandlerOutcome
+{
+    /// The handler returned a settlement kind.
+    returned,
+    /// The handler raised, and not a job-command error for this job.
+    raised,
+    /// The handler raised a job-command error for this same job.
+    commandError,
+}
+
+/// The settlement a handler returned.
+enum SettlementKind
+{
+    complete,
+    leave,
+    fail,
+    throwError,
+}
+
+/// The command the harness sends after the handler.
+enum HandlerCommand
+{
+    none,
+    complete,
+    fail,
+    throwError,
+}
+
+enum HandlerReason
+{
+    apply,
+    leave,
+    skipLedger,
+    commandError,
+}
+
+struct HandlerDecision
+{
+    HandlerCommand command = HandlerCommand.none;
+    /// `fail`'s retries; 0 for any other command.
+    int retries;
+    HandlerReason reason = HandlerReason.apply;
+    /// With `skipLedger`: the command that was not sent.
+    HandlerCommand suppressed = HandlerCommand.none;
+}
+
+private int failRetries(long asked, long jobRetries)
+{
+    if (asked >= 0) return clampInt(asked, 0, int.max);
+    return jobRetries > 0 ? clampInt(jobRetries - 1, 0, int.max) : 0;
+}
+
+/// One command, or none, after the user handler returns or raises.
+///
+/// A raise is `fail` with `max(0, jobRetries - 1)`, never `throw`. A
+/// returned `fail` uses `askedRetries` when it is `>= 0`, otherwise the
+/// same decrement. A returned `throw` carries no retry count.
+/// `ledgerTerminal` (a terminal command was recorded, or its outcome is
+/// unknown) suppresses the command (`skipLedger`, `suppressed` names it)
+/// except a returned `leave`, which sends nothing anyway. A
+/// `commandError` for this job sends nothing.
+HandlerDecision decideHandler(HandlerOutcome outcome, SettlementKind kind = SettlementKind.complete,
+    bool ledgerTerminal = false, long jobRetries = 1, long askedRetries = -1)
+{
+    HandlerDecision d;
+    const jr = jobRetries < 0 ? 0 : jobRetries;
+    if (ledgerTerminal && !(outcome == HandlerOutcome.returned && kind == SettlementKind.leave))
+    {
+        d.reason = HandlerReason.skipLedger;
+        if (outcome != HandlerOutcome.returned) d.suppressed = HandlerCommand.fail;
+        else final switch (kind)
+        {
+        case SettlementKind.complete: d.suppressed = HandlerCommand.complete; break;
+        case SettlementKind.leave: d.suppressed = HandlerCommand.fail; break;
+        case SettlementKind.fail: d.suppressed = HandlerCommand.fail; break;
+        case SettlementKind.throwError: d.suppressed = HandlerCommand.throwError; break;
+        }
+        return d;
+    }
+    final switch (outcome)
+    {
+    case HandlerOutcome.commandError:
+        d.reason = HandlerReason.commandError;
+        return d;
+    case HandlerOutcome.raised:
+        d.command = HandlerCommand.fail;
+        d.retries = failRetries(-1, jr);
+        return d;
+    case HandlerOutcome.returned:
+        final switch (kind)
+        {
+        case SettlementKind.complete: d.command = HandlerCommand.complete; break;
+        case SettlementKind.leave: d.reason = HandlerReason.leave; break;
+        case SettlementKind.throwError: d.command = HandlerCommand.throwError; break;
+        case SettlementKind.fail:
+            d.command = HandlerCommand.fail;
+            d.retries = failRetries(askedRetries, jr);
+            break;
+        }
+        return d;
+    }
+}
+
+// ─── 9. Command settlement (REST + Falcon) ──────────────────────────────────
+
+/// `pending -> sent -> confirmed | rejected | unknown`; the last three are
+/// final and absorbing.
+enum SettlePhase
+{
+    pending,
+    sent,
+    confirmed,
+    rejected,
+    unknown,
+}
+
+enum SettleTransport
+{
+    rest,
+    falcon,
+}
+
+/// What the adapter observed. REST: 2xx is `ackOk`; 404, 409 and other
+/// terminal 4xx are `ackRejected`; 429/503 are `ackNotApplied`; a failure
+/// before the write is `errorBeforeSend`; a timeout, 504 or a drop after
+/// the write is `errorAfterSend`; giving up before any write is `abandon`.
+enum SettleEvent
+{
+    send,
+    ackOk,
+    ackRejected,
+    ackNotApplied,
+    errorBeforeSend,
+    errorAfterSend,
+    duplicateAck,
+    ackForUnknownCommand,
+    fallbackToRest,
+    abandon,
+    tick,
+}
+
+struct SettleOutput
+{
+    /// Entering a final state: free the job's activation slot (exactly once).
+    bool releaseSlot;
+    /// Entering `confirmed`: count the job's command as done.
+    bool countCompleted;
+    /// The event changed nothing.
+    bool ignored;
+}
+
+/// One job command (complete / fail / throw) from send to its outcome.
+struct CommandSettle
+{
+pure nothrow @nogc:
+
+    SettlePhase phase = SettlePhase.pending;
+    SettleTransport transport = SettleTransport.rest;
+    bool attempted;
+    bool released;
+    bool completed;
+    int ackTimeoutMs = 30_000;
+
+    /// A pending command. `ackTimeoutMs` is clamped to `1 .. int.max`.
+    static CommandSettle make(SettleTransport transport, long ackTimeoutMs = 30_000)
+    {
+        CommandSettle c;
+        c.transport = transport;
+        c.ackTimeoutMs = clampInt(ackTimeoutMs, 1, int.max);
+        return c;
+    }
+
+    bool isFinal() const { return phase >= SettlePhase.confirmed; }
+    bool countsAsCompleted() const { return phase == SettlePhase.confirmed; }
+    bool mayReleaseSlot() const { return isFinal; }
+    bool maySend() const { return phase == SettlePhase.pending; }
+    bool mayRetry() const { return phase == SettlePhase.pending && attempted; }
+
+    /// One event. `elapsedMs` (time since `send`) is read by `tick` only.
+    SettleOutput step(SettleEvent event, long elapsedMs = 0)
+    {
+        SettleOutput o;
+        o.ignored = true;
+        if (isFinal) return o;
+
+        void finish(SettlePhase p)
+        {
+            phase = p;
+            released = true;
+            completed = p == SettlePhase.confirmed;
+            o.releaseSlot = true;
+            o.countCompleted = completed;
+            o.ignored = false;
+        }
+
+        final switch (event)
+        {
+        case SettleEvent.send:
+            if (phase == SettlePhase.pending)
+            {
+                phase = SettlePhase.sent;
+                o.ignored = false;
+            }
+            break;
+        case SettleEvent.ackOk:
+            if (phase == SettlePhase.sent) finish(SettlePhase.confirmed);
+            break;
+        case SettleEvent.ackRejected:
+            if (phase == SettlePhase.sent) finish(SettlePhase.rejected);
+            break;
+        case SettleEvent.ackNotApplied:
+            if (phase == SettlePhase.sent)
+            {
+                phase = SettlePhase.pending;
+                attempted = true;
+                o.ignored = false;
+            }
+            break;
+        case SettleEvent.errorBeforeSend:
+            if (phase == SettlePhase.pending)
+            {
+                attempted = true;
+                o.ignored = false;
+            }
+            break;
+        case SettleEvent.errorAfterSend:
+            if (phase == SettlePhase.sent) finish(SettlePhase.unknown);
+            break;
+        case SettleEvent.duplicateAck:
+        case SettleEvent.ackForUnknownCommand:
+            break;
+        case SettleEvent.fallbackToRest:
+            // The link dropped after the write: never resend.
+            if (phase == SettlePhase.sent) finish(SettlePhase.unknown);
+            else if (transport == SettleTransport.falcon)
+            {
+                transport = SettleTransport.rest;
+                o.ignored = false;
+            }
+            break;
+        case SettleEvent.abandon:
+            if (phase == SettlePhase.pending) finish(SettlePhase.rejected);
+            break;
+        case SettleEvent.tick:
+            if (phase == SettlePhase.sent && elapsedMs >= ackTimeoutMs) finish(SettlePhase.unknown);
+            break;
+        }
+        return o;
+    }
+
+    /// `step` composed with the worker's slot accounting: the slot is
+    /// released iff `releaseSlot`, by exactly one.
+    SettleOutput stepAndRelease(ref WorkerSlotState slots, SettleEvent event, long elapsedMs = 0)
+    {
+        auto o = step(event, elapsedMs);
+        if (o.releaseSlot) slots.releaseSlots(1);
+        return o;
+    }
+}
+
 // ─── Unit tests ─────────────────────────────────────────────────────────────
 
 unittest // wakePoller fires only when a running worker leaves full
@@ -625,4 +912,25 @@ unittest // leases and gating
     assert(!usesBackpressureGate(RpcKind.complete));
     assert(!usesBackpressureGate(RpcKind.fail));
     assert(!usesBackpressureGate(RpcKind.throwError));
+}
+
+unittest // settle: the slot is released exactly once; unknown is never resent
+{
+    auto c = CommandSettle.make(SettleTransport.rest);
+    assert(c.maySend && !c.mayRetry);
+    assert(!c.step(SettleEvent.send).ignored);
+    auto o = c.step(SettleEvent.errorAfterSend);
+    assert(o.releaseSlot && !o.countCompleted && c.phase == SettlePhase.unknown);
+    assert(!c.maySend && !c.mayRetry);
+    o = c.step(SettleEvent.ackOk);
+    assert(o.ignored && !o.releaseSlot && !o.countCompleted && !c.countsAsCompleted);
+}
+
+unittest // handler: a raise is a fail with retries - 1, never a throw
+{
+    auto d = decideHandler(HandlerOutcome.raised, SettlementKind.throwError, false, 3);
+    assert(d.command == HandlerCommand.fail && d.retries == 2);
+    d = decideHandler(HandlerOutcome.returned, SettlementKind.leave, true);
+    assert(d.command == HandlerCommand.none && d.reason == HandlerReason.leave);
+    assert(activationFloor(32) == 8 && activationFloor(3) == 1);
 }

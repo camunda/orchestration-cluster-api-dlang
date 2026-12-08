@@ -1,6 +1,6 @@
 /// Golden-trace replay of `camunda.contract` against the traces generated
 /// from the SPARK-proved `Camunda_Contract` package (vendored under
-/// `tests/contract-traces/`, see its README). Test-only.
+/// `tests/contract-traces/`, see its README): all eight machines. Test-only.
 module camunda.contract_traces;
 
 @safe:
@@ -23,6 +23,12 @@ private JSONValue[] casesOf(string text, string machine)
 
 private long num(const JSONValue v, string key) { return v[key].integer; }
 private bool flag(const JSONValue v, string key) { return v[key].boolean; }
+
+private bool optFlag(const JSONValue v, string key)
+{
+    if (auto p = key in v.objectNoRef) return p.boolean;
+    return false;
+}
 
 private void expectEmpty(const JSONValue output, string where)
 {
@@ -80,7 +86,8 @@ unittest // backpressure.json: AIMD parity for BackpressureState
     {
         const name = c["name"].str;
         auto init = c["initial"];
-        auto b = BackpressureState.make(num(init, "minLimit"), num(init, "maxLimit"), num(init, "recoveryWindow"));
+        auto b = BackpressureState.make(num(init, "minLimit"), num(init, "maxLimit"), num(init, "recoveryWindow"),
+            optFlag(init, "observeOnly"));
         foreach (i, evStep; c["steps"].arrayNoRef)
         {
             const where = name ~ "#" ~ i.to!string;
@@ -103,6 +110,7 @@ unittest // backpressure.json: AIMD parity for BackpressureState
             assert(b.currentLimit == num(st, "currentLimit"), where);
             assert(b.healthyStreak == num(st, "healthyStreak"), where);
             assert(b.recoveryWindow == num(st, "recoveryWindow"), where);
+            assert(b.observeOnly == flag(st, "observeOnly"), where);
             steps++;
         }
     }
@@ -276,7 +284,8 @@ unittest // rpc_gate.json: activation is the only RPC the AIMD gate can refuse
     {
         const name = c["name"].str;
         auto init = c["initial"];
-        auto b = BackpressureState.make(num(init, "minLimit"), num(init, "maxLimit"), num(init, "recoveryWindow"));
+        auto b = BackpressureState.make(num(init, "minLimit"), num(init, "maxLimit"), num(init, "recoveryWindow"),
+            optFlag(init, "observeOnly"));
         foreach (i, evStep; c["steps"].arrayNoRef)
         {
             const where = name ~ "#" ~ i.to!string;
@@ -310,6 +319,7 @@ unittest // rpc_gate.json: activation is the only RPC the AIMD gate can refuse
             assert(b.currentLimit == num(st, "currentLimit"), where);
             assert(b.healthyStreak == num(st, "healthyStreak"), where);
             assert(b.recoveryWindow == num(st, "recoveryWindow"), where);
+            assert(b.observeOnly == flag(st, "observeOnly"), where);
             steps++;
         }
     }
@@ -340,13 +350,14 @@ unittest // http_gate.json: permit acquire/release, including generation-tagged 
             case "acquire":
                 auto got = g.acquirePermit();
                 assert(got.acquired == flag(output, "acquired"), where);
+                expectToken(got.token, output["token"], where);
                 break;
             case "release":
                 PermitToken token;
                 token.counted = flag(ev, "counted");
                 token.generation = cast(int) num(ev, "generation");
                 g.releasePermit(token);
-                expectEmpty(output, where);
+                expectToken(token, output["token"], where);
                 break;
             case "backpressure":
                 g.onHttpBackpressure(num(ev, "nowMs"));
@@ -374,6 +385,157 @@ unittest // http_gate.json: permit acquire/release, including generation-tagged 
             assert(g.healthySinceMs == num(st, "healthySinceMs"), where);
             assert(g.hasHealthySince == flag(st, "hasHealthySince"), where);
             assert(g.generation == num(st, "generation"), where);
+            steps++;
+        }
+    }
+    assert(steps > 0);
+}
+
+private void expectToken(const PermitToken t, const JSONValue want, string where)
+{
+    assert(t.counted == flag(want, "counted"), where ~ ": token.counted");
+    assert(t.generation == num(want, "generation"), where ~ ": token.generation");
+}
+
+private HandlerOutcome handlerOutcomeOf(string name)
+{
+    switch (name)
+    {
+    case "returned": return HandlerOutcome.returned;
+    case "raised": return HandlerOutcome.raised;
+    case "commandError": return HandlerOutcome.commandError;
+    default: assert(false, "unknown outcome " ~ name);
+    }
+}
+
+private SettlementKind settlementKindOf(string name)
+{
+    switch (name)
+    {
+    case "complete": return SettlementKind.complete;
+    case "leave": return SettlementKind.leave;
+    case "fail": return SettlementKind.fail;
+    case "throw": return SettlementKind.throwError;
+    default: assert(false, "unknown kind " ~ name);
+    }
+}
+
+private string commandName(HandlerCommand c)
+{
+    final switch (c)
+    {
+    case HandlerCommand.none: return "none";
+    case HandlerCommand.complete: return "complete";
+    case HandlerCommand.fail: return "fail";
+    case HandlerCommand.throwError: return "throw";
+    }
+}
+
+private string handlerReasonName(HandlerReason r)
+{
+    final switch (r)
+    {
+    case HandlerReason.apply: return "apply";
+    case HandlerReason.leave: return "leave";
+    case HandlerReason.skipLedger: return "skipLedger";
+    case HandlerReason.commandError: return "commandError";
+    }
+}
+
+unittest // handler.json: Decide_Handler parity for decideHandler
+{
+    size_t steps;
+    foreach (c; casesOf(import("handler.json"), "handler"))
+    {
+        const name = c["name"].str;
+        foreach (i, evStep; c["steps"].arrayNoRef)
+        {
+            const where = name ~ "#" ~ i.to!string;
+            auto ev = evStep["event"];
+            auto output = evStep["output"];
+            assert(ev["type"].str == "decide", where ~ ": unknown event " ~ ev["type"].str);
+            const d = decideHandler(handlerOutcomeOf(ev["outcome"].str), settlementKindOf(ev["kind"].str),
+                flag(ev, "ledgerTerminal"), num(ev, "jobRetries"), num(ev, "askedRetries"));
+            assert(commandName(d.command) == output["command"].str, where);
+            assert(d.retries == num(output, "retries"), where);
+            assert(handlerReasonName(d.reason) == output["reason"].str, where);
+            assert(commandName(d.suppressed) == output["suppressed"].str, where);
+            expectEmpty(evStep["state"], where);
+            steps++;
+        }
+    }
+    assert(steps > 0);
+}
+
+private SettleTransport transportOf(string name)
+{
+    switch (name)
+    {
+    case "rest": return SettleTransport.rest;
+    case "falcon": return SettleTransport.falcon;
+    default: assert(false, "unknown transport " ~ name);
+    }
+}
+
+private SettleEvent settleEventOf(string name)
+{
+    switch (name)
+    {
+    case "send": return SettleEvent.send;
+    case "ackOk": return SettleEvent.ackOk;
+    case "ackRejected": return SettleEvent.ackRejected;
+    case "ackNotApplied": return SettleEvent.ackNotApplied;
+    case "errorBeforeSend": return SettleEvent.errorBeforeSend;
+    case "errorAfterSend": return SettleEvent.errorAfterSend;
+    case "duplicateAck": return SettleEvent.duplicateAck;
+    case "ackForUnknownCommand": return SettleEvent.ackForUnknownCommand;
+    case "fallbackToRest": return SettleEvent.fallbackToRest;
+    case "abandon": return SettleEvent.abandon;
+    case "tick": return SettleEvent.tick;
+    default: assert(false, "unknown settle event " ~ name);
+    }
+}
+
+private string phaseName(SettlePhase p)
+{
+    final switch (p)
+    {
+    case SettlePhase.pending: return "pending";
+    case SettlePhase.sent: return "sent";
+    case SettlePhase.confirmed: return "confirmed";
+    case SettlePhase.rejected: return "rejected";
+    case SettlePhase.unknown: return "unknown";
+    }
+}
+
+unittest // settle.json: Settle_Step parity for CommandSettle
+{
+    size_t steps;
+    foreach (c; casesOf(import("settle.json"), "settle"))
+    {
+        const name = c["name"].str;
+        auto init = c["initial"];
+        auto k = CommandSettle.make(transportOf(init["transport"].str), num(init, "ackTimeoutMs"));
+        foreach (i, evStep; c["steps"].arrayNoRef)
+        {
+            const where = name ~ "#" ~ i.to!string;
+            auto ev = evStep["event"];
+            auto output = evStep["output"];
+            const type = ev["type"].str;
+            const o = k.step(settleEventOf(type), type == "tick" ? num(ev, "elapsedMs") : 0);
+            assert(o.releaseSlot == flag(output, "releaseSlot"), where);
+            assert(o.countCompleted == flag(output, "countCompleted"), where);
+            assert(o.ignored == flag(output, "ignored"), where);
+            assert(k.countsAsCompleted == flag(output, "countsAsCompleted"), where);
+            assert(k.mayReleaseSlot == flag(output, "mayReleaseSlot"), where);
+            assert(k.maySend == flag(output, "maySend"), where);
+            assert(k.mayRetry == flag(output, "mayRetry"), where);
+            auto st = evStep["state"];
+            assert(phaseName(k.phase) == st["phase"].str, where);
+            assert(k.transport == transportOf(st["transport"].str), where);
+            assert(k.attempted == flag(st, "attempted"), where);
+            assert(k.released == flag(st, "released"), where);
+            assert(k.completed == flag(st, "completed"), where);
             steps++;
         }
     }
