@@ -1,3 +1,10 @@
+# [11.0.0-alpha.35](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.34...v11.0.0-alpha.35) (2026-12-08)
+
+
+### Features
+
+* **worker:** settle job commands through the contract settle kernel ([#132](https://github.com/camunda/orchestration-cluster-api-dlang/issues/132)) ([71bb152](https://github.com/camunda/orchestration-cluster-api-dlang/commit/71bb152f1fe290992d9811c457315ae757296fd3)), closes [#131](https://github.com/camunda/orchestration-cluster-api-dlang/issues/131)
+
 # [11.0.0-alpha.34](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.33...v11.0.0-alpha.34) (2026-12-08)
 
 
