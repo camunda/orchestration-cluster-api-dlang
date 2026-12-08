@@ -739,7 +739,7 @@ final class JobWorker
     void run(Ctx)(JobAction function(Job, Ctx) @safe handler, Ctx context)
         if (isSendable!Ctx)
     {
-        import camunda.contract : BackpressureState, RpcKind, WorkerSlotState,
+        import camunda.contract : BackpressureState, activationFloor, RpcKind, WorkerSlotState,
             admitsRpc, isBackpressureStatus, retryDelayMs, usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
             jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage, shouldRetryJobCommand,
@@ -794,11 +794,14 @@ final class JobWorker
         // is min(free slots, AIMD limit).
         auto slots = WorkerSlotState.make(max(1, config.maxJobsActive));
         const cap = slots.capacity;
-        auto aimd = BackpressureState.make(1, cap, 16);
         // LEGACY is observe-only (as in BackpressureManager): the batch
         // limit stays at the capacity; the activation backoff still applies.
         import camunda.config : BackpressureProfile;
         const adaptive = transport.config.backpressureProfile != BackpressureProfile.legacy;
+        // Floored at a quarter of the capacity: Camunda 8 answers 429/503
+        // as a routine flow signal, which must not pin the limit at one
+        // (https://github.com/camunda/orchestration-cluster-api-dlang/issues/133).
+        auto aimd = BackpressureState.make(activationFloor(cap), cap, 16, !adaptive);
         // Only activation is gated; job commands drain the broker.
         static assert(usesBackpressureGate(RpcKind.activate));
         static assert(!usesBackpressureGate(RpcKind.complete) && !usesBackpressureGate(RpcKind.fail)
@@ -3980,9 +3983,10 @@ version (unittest)
     }
 }
 
-// 429/503 on activation: each halves the batch asked for (AIMD) and backs
-// off exponentially; healthy activations raise it again by one per
-// recovery window, and a success resets the backoff.
+// 429/503 on activation: each lowers the batch asked for by ~10% (AIMD,
+// at least one slot) and backs off exponentially; every recovery window
+// of healthy activations raises it by a quarter of the capacity, and a
+// success resets the backoff.
 unittest
 {
     import std.format : format;
@@ -3993,24 +3997,55 @@ unittest
     auto log = scriptedRun(script, 0, 0, 8, 0, s);
     auto a = activations(log);
     assert(a.length >= script.length, format("%s", log));
-    // Asked for: 8, halved per throttle to 4, 2, then 1.
-    assert(a[0][0] == 8 && a[1][0] == 4 && a[2][0] == 2 && a[3][0] == 1, format("%s", log));
+    // Asked for: 8, lowered per throttle to 7, 6, then 5.
+    assert(a[0][0] == 8 && a[1][0] == 7 && a[2][0] == 6 && a[3][0] == 5, format("%s", log));
     // Exponential delays after each throttle: >= 50, 100, 200 ms.
     assert(a[1][1] - a[0][1] >= 50 && a[2][1] - a[1][1] >= 100 && a[3][1] - a[2][1] >= 200,
         format("%s", log));
-    // 16 healthy activations (a[3] .. a[18]) recover the limit by one.
-    foreach (i; 4 .. 19) assert(a[i][0] == 1, format("%d: %s", i, log));
-    assert(a[19][0] == 2, format("%s", log));
-    // The throttle at a[19] halves it again and backs off from the base
+    // 16 healthy activations (a[3] .. a[18]) recover the limit by
+    // ceil(8 / 4) = 2.
+    foreach (i; 4 .. 19) assert(a[i][0] == 5, format("%d: %s", i, log));
+    assert(a[19][0] == 7, format("%s", log));
+    // The throttle at a[19] lowers it again and backs off from the base
     // again: the earlier success reset the backoff (a 4th failure in a
     // row would wait 400 ms).
-    assert(a[19][2] == 429 && a[20][0] == 1, format("%s", log));
+    assert(a[19][2] == 429 && a[20][0] == 6, format("%s", log));
     // Compared with the 200 ms step measured in the same run rather than
     // an absolute wall-clock bound: without the reset this wait would be
     // 400 ms, twice that step.
     const gap = a[20][1] - a[19][1];
     assert(gap >= 50 && gap < a[3][1] - a[2][1], format("backoff not reset (%d ms): %s", gap, log));
     assert(s.activationFailures == 4, format("%s", s));
+}
+
+// Routine backpressure (one 503 in ten activations, as Camunda 8 sends
+// under load) keeps the batch asked for near the capacity instead of
+// pinning it at one: every request stays at or above half the capacity
+// and the mean within 25% of the no-AIMD path (LEGACY, always the
+// capacity). Regression test for
+// https://github.com/camunda/orchestration-cluster-api-dlang/issues/133.
+unittest
+{
+    import std.format : format;
+    enum cap = 16;
+    immutable(string)[] script;
+    foreach (i; 0 .. 60) script ~= i % 10 == 9 ? "503" : "0";
+    foreach (profile; ["BALANCED", "LEGACY"])
+    {
+        WorkerStats s;
+        auto log = scriptedRun(script, 0, 0, cap, 0, s, profile);
+        auto a = activations(log);
+        assert(a.length >= script.length, format("%s: %s", profile, log));
+        long sum;
+        foreach (x; a[0 .. script.length])
+        {
+            assert(x[0] >= cap / 2, format("%s: %s", profile, log));
+            if (profile == "LEGACY") assert(x[0] == cap, format("%s: %s", profile, log));
+            sum += x[0];
+        }
+        assert(sum * 4 >= cast(long) script.length * cap * 3, format("%s: mean too low: %s", profile, log));
+        assert(s.activationFailures == 6, format("%s: %s", profile, s));
+    }
 }
 
 // Activation backoff gates only activation: jobs already held complete

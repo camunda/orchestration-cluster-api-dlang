@@ -12,8 +12,9 @@
 ///
 /// - `WorkerSlotState`: in-flight slot accounting. `inFlight` stays in
 ///   `0 .. capacity`, over-activation saturates, release never underflows.
-/// - `BackpressureState`: AIMD limit, halved on 429/503, raised by one
-///   every `recoveryWindow` healthy outcomes, kept in `[minLimit, maxLimit]`.
+/// - `BackpressureState`: AIMD limit, lowered by ~10% on 429/503, raised
+///   by `ceil(maxLimit / 4)` every `recoveryWindow` healthy outcomes, kept
+///   in `[minLimit, maxLimit]`; `activationFloor` is its worker floor.
 /// - `isRetryableStatus`, `isBackpressureStatus`, `retryDelayMs`:
 ///   overflow-free exponential backoff in `[baseMs, maxDelayMs]`.
 /// - `LeaseState`: a job may be settled only while its lease is held.
@@ -103,43 +104,61 @@ struct BackpressureState
 {
 pure nothrow @nogc:
 
-    int minLimit = 1;
+    int minLimit = 8;
     int maxLimit = 32;
     int currentLimit = 32;
     int healthyStreak;
     int recoveryWindow = 16;
+    /// LEGACY: backpressure is observed but never lowers the limit.
+    bool observeOnly;
 
     /// Starts at `maxLimit`. Arguments are clamped to their ranges and
     /// `minLimit` to at most `maxLimit`.
-    static BackpressureState make(long minLimit = 1, long maxLimit = 32, long recoveryWindow = 16)
+    static BackpressureState make(long minLimit = 8, long maxLimit = 32, long recoveryWindow = 16,
+        bool observeOnly = false)
     {
         BackpressureState b;
         b.maxLimit = clampInt(maxLimit, 1, maxSlots);
         b.minLimit = clampInt(minLimit, 1, b.maxLimit);
         b.currentLimit = b.maxLimit;
         b.recoveryWindow = clampInt(recoveryWindow, 1, maxRecoveryWindow);
+        b.observeOnly = observeOnly;
         return b;
     }
 
-    /// A 429/503: halve the limit (not below `minLimit`), reset the streak.
+    /// A 429/503: lower the limit by ~10% (rounded to nearest, at least one
+    /// slot, not below `minLimit`). The healthy streak is kept: Camunda 8
+    /// sends 429/503 as a routine flow signal, so only sustained
+    /// backpressure drives the limit down (see
+    /// https://github.com/camunda/orchestration-cluster-api-ada/issues/32).
     void onBackpressure()
     {
-        healthyStreak = 0;
-        const halved = currentLimit / 2;
-        currentLimit = halved < minLimit ? minLimit : halved;
+        if (observeOnly) return;
+        const tenth = (currentLimit * 9 + 5) / 10;
+        const reduced = tenth < currentLimit - 1 ? tenth : currentLimit - 1;
+        currentLimit = reduced < minLimit ? minLimit : reduced;
     }
 
-    /// A healthy outcome: every `recoveryWindow`-th in a row raises the
-    /// limit by one (up to `maxLimit`).
+    /// A healthy outcome: every `recoveryWindow`-th raises the limit by
+    /// `ceil(maxLimit / 4)` (up to `maxLimit`).
     void onHealthy()
     {
         if (healthyStreak + 1 >= recoveryWindow)
         {
             healthyStreak = 0;
-            if (currentLimit < maxLimit) currentLimit++;
+            const step = (maxLimit + 3) / 4;
+            currentLimit = currentLimit + step >= maxLimit ? maxLimit : currentLimit + step;
         }
         else healthyStreak++;
     }
+}
+
+/// The activation AIMD floor for a worker of `capacity` slots:
+/// `max(1, capacity / 4)`.
+int activationFloor(long capacity)
+{
+    const c = clampInt(capacity, 1, maxSlots);
+    return c / 4 < 1 ? 1 : c / 4;
 }
 
 // ─── 3. Retry and backoff ───────────────────────────────────────────────────
@@ -625,4 +644,15 @@ unittest // leases and gating
     assert(!usesBackpressureGate(RpcKind.complete));
     assert(!usesBackpressureGate(RpcKind.fail));
     assert(!usesBackpressureGate(RpcKind.throwError));
+}
+
+unittest // activation floor and observe-only (issue 133)
+{
+    assert(activationFloor(32) == 8 && activationFloor(3) == 1 && activationFloor(0) == 1);
+    auto b = BackpressureState.make(activationFloor(32), 32, 16);
+    foreach (_; 0 .. 100) b.onBackpressure();
+    assert(b.currentLimit == 8);
+    auto l = BackpressureState.make(8, 32, 16, true);
+    foreach (_; 0 .. 100) l.onBackpressure();
+    assert(l.currentLimit == 32);
 }

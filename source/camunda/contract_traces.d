@@ -80,7 +80,8 @@ unittest // backpressure.json: AIMD parity for BackpressureState
     {
         const name = c["name"].str;
         auto init = c["initial"];
-        auto b = BackpressureState.make(num(init, "minLimit"), num(init, "maxLimit"), num(init, "recoveryWindow"));
+        auto b = BackpressureState.make(num(init, "minLimit"), num(init, "maxLimit"), num(init, "recoveryWindow"),
+            ("observeOnly" in init) !is null && flag(init, "observeOnly"));
         foreach (i, evStep; c["steps"].arrayNoRef)
         {
             const where = name ~ "#" ~ i.to!string;
@@ -103,6 +104,7 @@ unittest // backpressure.json: AIMD parity for BackpressureState
             assert(b.currentLimit == num(st, "currentLimit"), where);
             assert(b.healthyStreak == num(st, "healthyStreak"), where);
             assert(b.recoveryWindow == num(st, "recoveryWindow"), where);
+            assert(b.observeOnly == flag(st, "observeOnly"), where);
             steps++;
         }
     }
@@ -276,7 +278,8 @@ unittest // rpc_gate.json: activation is the only RPC the AIMD gate can refuse
     {
         const name = c["name"].str;
         auto init = c["initial"];
-        auto b = BackpressureState.make(num(init, "minLimit"), num(init, "maxLimit"), num(init, "recoveryWindow"));
+        auto b = BackpressureState.make(num(init, "minLimit"), num(init, "maxLimit"), num(init, "recoveryWindow"),
+            ("observeOnly" in init) !is null && flag(init, "observeOnly"));
         foreach (i, evStep; c["steps"].arrayNoRef)
         {
             const where = name ~ "#" ~ i.to!string;
@@ -310,6 +313,7 @@ unittest // rpc_gate.json: activation is the only RPC the AIMD gate can refuse
             assert(b.currentLimit == num(st, "currentLimit"), where);
             assert(b.healthyStreak == num(st, "healthyStreak"), where);
             assert(b.recoveryWindow == num(st, "recoveryWindow"), where);
+            assert(b.observeOnly == flag(st, "observeOnly"), where);
             steps++;
         }
     }

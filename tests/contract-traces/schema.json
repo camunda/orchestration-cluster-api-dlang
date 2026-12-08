@@ -321,6 +321,9 @@
                     },
                     "recoveryWindow": {
                       "$ref": "#/$defs/window"
+                    },
+                    "observeOnly": {
+                      "type": "boolean"
                     }
                   }
                 },
@@ -944,6 +947,9 @@
                     },
                     "recoveryWindow": {
                       "$ref": "#/$defs/window"
+                    },
+                    "observeOnly": {
+                      "type": "boolean"
                     }
                   }
                 },
@@ -1231,12 +1237,31 @@
                           "output": {
                             "type": "object",
                             "required": [
-                              "acquired"
+                              "acquired",
+                              "token"
                             ],
                             "additionalProperties": false,
                             "properties": {
                               "acquired": {
                                 "type": "boolean"
+                              },
+                              "token": {
+                                "type": "object",
+                                "required": [
+                                  "counted",
+                                  "generation"
+                                ],
+                                "additionalProperties": false,
+                                "properties": {
+                                  "counted": {
+                                    "type": "boolean"
+                                  },
+                                  "generation": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 1000000000
+                                  }
+                                }
                               }
                             }
                           },
@@ -1278,7 +1303,30 @@
                           },
                           "output": {
                             "type": "object",
-                            "maxProperties": 0
+                            "required": [
+                              "token"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                              "token": {
+                                "type": "object",
+                                "required": [
+                                  "counted",
+                                  "generation"
+                                ],
+                                "additionalProperties": false,
+                                "properties": {
+                                  "counted": {
+                                    "const": false
+                                  },
+                                  "generation": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 1000000000
+                                  }
+                                }
+                              }
+                            }
                           },
                           "state": {
                             "$ref": "#/$defs/httpGateState"
@@ -1411,6 +1459,7 @@
         "healthyStreak",
         "maxLimit",
         "minLimit",
+        "observeOnly",
         "recoveryWindow"
       ],
       "additionalProperties": false,
@@ -1430,6 +1479,9 @@
         },
         "recoveryWindow": {
           "$ref": "#/$defs/window"
+        },
+        "observeOnly": {
+          "type": "boolean"
         }
       }
     },
@@ -1481,8 +1533,7 @@
         "observeOnly",
         "permitsMax",
         "severity",
-        "unlimited",
-        "generation"
+        "unlimited"
       ],
       "additionalProperties": false,
       "properties": {
@@ -1527,9 +1578,11 @@
           "type": "boolean"
         },
         "generation": {
+          "description": "Gate epoch. Optional in fixtures; absent means 0 (the epoch of a fresh gate).",
           "type": "integer",
           "minimum": 0,
-          "maximum": 1000000000
+          "maximum": 1000000000,
+          "default": 0
         }
       }
     }
