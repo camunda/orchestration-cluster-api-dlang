@@ -266,8 +266,8 @@ Before publishing, the `security-gate` job (camunda/sdk-infra's
 `sdk-security-gate.yml`) checks the pushed commit that triggered the run (not
 the regeneration or version commits `release` adds on top) for open Dependabot
 (default branch only, so skipped on `stable/*`) and secret scanning alerts at or
-above `high`. `release` (including a `repair-tag` run) needs it. It runs in
-`mode: report` for now: findings and gate errors are warnings. It passes
+above `high`. `release` (including a `repair-tag` run) needs it. It enforces:
+findings and gate errors block, infrastructure errors only warn. It passes
 `alert-types: dependabot,secret-scanning` because the repo has no code scanning
 analysis to check (CodeQL does not support D); add `code-scanning` back if a
 tool is set up. A hotfix override is the repo
