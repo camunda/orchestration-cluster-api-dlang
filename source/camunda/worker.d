@@ -32,6 +32,7 @@ import camunda.http : HttpResult, HttpSink, sendDeadlineEnforceable;
 import camunda.transport : JobCommandStats;
 import camunda.jsonx;
 import camunda.retry : JobCommandKind, closingReason, unknownOutcomeMessage;
+import camunda.contract : CommandSettle, SettleTransport;
 import camunda.safeio : Chan, Isolated, JoinHandle, ThreadSafe, assumeIsolated, isSendable, spawn;
 import std.json;
 
@@ -739,8 +740,8 @@ final class JobWorker
     void run(Ctx)(JobAction function(Job, Ctx) @safe handler, Ctx context)
         if (isSendable!Ctx)
     {
-        import camunda.contract : BackpressureState, RpcKind, WorkerSlotState,
-            admitsRpc, isBackpressureStatus, retryDelayMs, usesBackpressureGate;
+        import camunda.contract : BackpressureState, CommandSettle, RpcKind, SettleEvent, SettleTransport,
+            WorkerSlotState, activationFloor, admitsRpc, isBackpressureStatus, retryDelayMs, usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
             jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage, shouldRetryJobCommand,
             unknownOutcomeMessage;
@@ -794,7 +795,7 @@ final class JobWorker
         // is min(free slots, AIMD limit).
         auto slots = WorkerSlotState.make(max(1, config.maxJobsActive));
         const cap = slots.capacity;
-        auto aimd = BackpressureState.make(1, cap, 16);
+        auto aimd = BackpressureState.make(activationFloor(cap), cap, 16);
         // LEGACY is observe-only (as in BackpressureManager): the batch
         // limit stays at the capacity; the activation backoff still applies.
         import camunda.config : BackpressureProfile;
@@ -875,6 +876,32 @@ final class JobWorker
             case JobAction.Kind.leave: ctl.count!"left"; break;
             }
         }
+        // A job command's outcome goes through the settle kernel
+        // (camunda.contract.CommandSettle): it alone frees the job's slot
+        // (exactly once) and counts the command as done (only on a 2xx).
+        // REST retries stay inside the retry rule; the kernel sees the
+        // command's final outcome, so after an unknown one nothing is resent.
+        void settleCommand(ref Pending p, scope const SettleEvent[] events...)
+        {
+            foreach (e; events)
+            {
+                const o = p.settle.step(e);
+                if (o.releaseSlot)
+                {
+                    forget(p.command.leaseId);
+                    freeSlots(1);
+                }
+                if (o.countCompleted)
+                    final switch (p.command.kind)
+                    {
+                    case JobAction.Kind.complete: ctl.count!"completed"; break;
+                    case JobAction.Kind.fail: ctl.count!"failed"; break;
+                    case JobAction.Kind.error: ctl.count!"errored"; break;
+                    case JobAction.Kind.leave: ctl.count!"left"; break;
+                    }
+            }
+            assert(p.settle.isFinal, "a job command left its settle kernel open");
+        }
         void send(long tag, Pending p)
         {
             p.attempts++;
@@ -900,10 +927,13 @@ final class JobWorker
                     jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
                         commandKind(p.command.kind), p.attempts - 1, retryNotSentReason(e)));
                     ctl.count!"outcomeUnknown";
+                    settleCommand(p, SettleEvent.send, SettleEvent.errorAfterSend);
                 }
-                else ctl.count!"actionFailures";
-                forget(p.command.leaseId);
-                freeSlots(1);
+                else
+                {
+                    ctl.count!"actionFailures";
+                    settleCommand(p, SettleEvent.errorBeforeSend, SettleEvent.abandon);
+                }
             }
         }
         void activationFailed(Exception e = null)
@@ -1085,7 +1115,7 @@ final class JobWorker
                 {
                     transport.checked(ev.http);
                     transport.recordOutcome(null);
-                    settled(pending.command.kind, pending.command.leaseId);
+                    settleCommand(pending, SettleEvent.send, SettleEvent.ackOk);
                 }
                 catch (Exception e)
                 {
@@ -1097,8 +1127,8 @@ final class JobWorker
                         transport.recordOutcome(null);
                         logDoneOnRetry(logLevel, key, kind, e);
                         ctl.count!"doneOnRetry";
-                        forget(pending.command.leaseId);
-                        freeSlots(1);
+                        // Final, but not a confirmed completion.
+                        settleCommand(pending, SettleEvent.send, SettleEvent.ackRejected);
                         return;
                     }
                     long delay = backoffDelayMs(retry, pending.attempts - 1);
@@ -1140,8 +1170,8 @@ final class JobWorker
                     else if (reportCommandFailure(pending.command.path, e, warnEnabled(logLevel)))
                         ctl.count!"outcomeUnknown";
                     else ctl.count!"actionFailures";
-                    forget(pending.command.leaseId);
-                    freeSlots(1);
+                    settleCommand(pending, SettleEvent.send,
+                        pending.unknownSeen || isUnknownOutcome(e) ? SettleEvent.errorAfterSend : SettleEvent.ackRejected);
                 }
                 return;
             }
@@ -1173,8 +1203,7 @@ final class JobWorker
                         jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
                             commandKind(p.command.kind), p.attempts));
                         ctl.count!"outcomeUnknown";
-                        forget(p.command.leaseId);
-                        freeSlots(1);
+                        settleCommand(p, SettleEvent.send, SettleEvent.errorAfterSend);
                         continue;
                     }
                     send(tag, p);
@@ -1429,6 +1458,8 @@ private struct Pending
     long dueMs; // when retrying: when to send it again
     long deadlineMs = long.max; // the job's deadline (monotonic), long.max if unknown
     bool unknownSeen; // an attempt's outcome was unknown
+    // The command's settle lifecycle: frees the slot and counts completion.
+    CommandSettle settle = CommandSettle.make(SettleTransport.rest);
 }
 
 /// Hands the engine's results to the dispatcher.
@@ -3980,9 +4011,10 @@ version (unittest)
     }
 }
 
-// 429/503 on activation: each halves the batch asked for (AIMD) and backs
-// off exponentially; healthy activations raise it again by one per
-// recovery window, and a success resets the backoff.
+// 429/503 on activation: each sheds about 10% (at least one) of the batch
+// asked for (AIMD) and backs off exponentially; healthy activations raise
+// it again by a quarter of the capacity per recovery window, and a success
+// resets the backoff.
 unittest
 {
     import std.format : format;
@@ -3993,18 +4025,19 @@ unittest
     auto log = scriptedRun(script, 0, 0, 8, 0, s);
     auto a = activations(log);
     assert(a.length >= script.length, format("%s", log));
-    // Asked for: 8, halved per throttle to 4, 2, then 1.
-    assert(a[0][0] == 8 && a[1][0] == 4 && a[2][0] == 2 && a[3][0] == 1, format("%s", log));
+    // Asked for: 8, one less per throttle: 7, 6, then 5.
+    assert(a[0][0] == 8 && a[1][0] == 7 && a[2][0] == 6 && a[3][0] == 5, format("%s", log));
     // Exponential delays after each throttle: >= 50, 100, 200 ms.
     assert(a[1][1] - a[0][1] >= 50 && a[2][1] - a[1][1] >= 100 && a[3][1] - a[2][1] >= 200,
         format("%s", log));
-    // 16 healthy activations (a[3] .. a[18]) recover the limit by one.
-    foreach (i; 4 .. 19) assert(a[i][0] == 1, format("%d: %s", i, log));
-    assert(a[19][0] == 2, format("%s", log));
-    // The throttle at a[19] halves it again and backs off from the base
+    // 16 healthy activations (a[3] .. a[18]) recover the limit by
+    // ceil(8 / 4) = 2.
+    foreach (i; 4 .. 19) assert(a[i][0] == 5, format("%d: %s", i, log));
+    assert(a[19][0] == 7, format("%s", log));
+    // The throttle at a[19] lowers it again and backs off from the base
     // again: the earlier success reset the backoff (a 4th failure in a
     // row would wait 400 ms).
-    assert(a[19][2] == 429 && a[20][0] == 1, format("%s", log));
+    assert(a[19][2] == 429 && a[20][0] == 6, format("%s", log));
     // Compared with the 200 ms step measured in the same run rather than
     // an absolute wall-clock bound: without the reset this wait would be
     // 400 ms, twice that step.
