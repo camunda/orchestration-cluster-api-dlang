@@ -14,6 +14,7 @@ Each identifier is a distinct D struct in `camunda.generated.keys`. Construct wi
 | `AuthorizationKey` | `^-?[0-9]+$` | 1–25 | System-generated key for an authorization. |
 | `BatchOperationKey` | — | — | System-generated key for an batch operation. |
 | `BusinessId` | — | 1–256 | An optional, user-defined string identifier that identifies the process instance within the scope of a process definition (scoped by tenant). If provided and uniqueness enforcement is enabled, the engine will reject creation if another root process instance with the same business id is already active for the same process definition. Note that any active child process instances with the same business id are not taken into account. |
+| `CaseKey` | `^-?[0-9]+$` | 1–25 | System-generated key for a case. |
 | `ClientId` | `^[a-zA-Z0-9_~@.+-]+$` | 1–256 | The unique identifier of an OAuth client. Minted outside the Camunda REST API: in SaaS by Console, in Self-Managed with OIDC by the external identity provider (e.g. EntraID, Keycloak, Okta). In Self-Managed with Basic authentication, machine-to-machine applications are modelled as users instead — see the user identifier. |
 | `ClusterVariableName` | `^[a-zA-Z0-9_~@.+-]+$` | 1–256 | The name of a cluster variable. Unique within its scope (global or tenant-specific). |
 | `ConditionalEvaluationKey` | `^-?[0-9]+$` | 1–25 | System-generated key for a conditional evaluation. |
