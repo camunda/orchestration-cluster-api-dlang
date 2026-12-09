@@ -1,6 +1,6 @@
 {
   "schemaVersion": "2.0.0",
-  "specHash": "sha256:69e14dbb0574f527dc2da8359b7c2e37e253295e54d98b08211e638bca6fbb29",
+  "specHash": "sha256:645b9492f3f3fc13fae3bbedea2b5bf2d66ba31c76583354744d290b7eeaa2e1",
   "semanticKeys": [
     {
       "name": "AgentDefinitionKey",
@@ -231,6 +231,36 @@
         "deprecated": false
       },
       "stableId": "business-id"
+    },
+    {
+      "name": "CaseKey",
+      "semanticType": "CaseKey",
+      "category": "system-key",
+      "description": "System-generated key for a case.",
+      "composition": {
+        "schemaKind": "allOf",
+        "refs": [
+          "LongKey"
+        ],
+        "inlineFragments": 0
+      },
+      "constraints": {
+        "pattern": "^-?[0-9]+$",
+        "minLength": 1,
+        "maxLength": 25
+      },
+      "examples": [
+        "2251799813690746"
+      ],
+      "extensions": {
+        "x-semantic-type": "CaseKey"
+      },
+      "flags": {
+        "semanticKey": true,
+        "includesLongKeyRef": true,
+        "deprecated": false
+      },
+      "stableId": "case-key"
     },
     {
       "name": "ClientId",
@@ -1652,6 +1682,54 @@
       "stableId": "batch-operation-type-filter-property"
     },
     {
+      "name": "CaseKeyFilterProperty",
+      "kind": "union-wrapper",
+      "description": "CaseKey property with full advanced search capabilities.",
+      "branches": [
+        {
+          "branchType": "ref",
+          "ref": "CaseKeyExactMatch"
+        },
+        {
+          "branchType": "ref",
+          "ref": "AdvancedCaseKeyFilter"
+        }
+      ],
+      "stableId": "case-key-filter-property"
+    },
+    {
+      "name": "CaseStageStateFilterProperty",
+      "kind": "union-wrapper",
+      "description": "CaseStageStateEnum property with full advanced search capabilities.",
+      "branches": [
+        {
+          "branchType": "ref",
+          "ref": "CaseStageStateExactMatch"
+        },
+        {
+          "branchType": "ref",
+          "ref": "AdvancedCaseStageStateFilter"
+        }
+      ],
+      "stableId": "case-stage-state-filter-property"
+    },
+    {
+      "name": "CaseStateFilterProperty",
+      "kind": "union-wrapper",
+      "description": "CaseStateEnum property with full advanced search capabilities.",
+      "branches": [
+        {
+          "branchType": "ref",
+          "ref": "CaseStateExactMatch"
+        },
+        {
+          "branchType": "ref",
+          "ref": "AdvancedCaseStateFilter"
+        }
+      ],
+      "stableId": "case-state-filter-property"
+    },
+    {
       "name": "CategoryFilterProperty",
       "kind": "union-wrapper",
       "description": "AuditLogCategoryEnum property with full advanced search capabilities.",
@@ -2773,6 +2851,14 @@
       "method": "get",
       "tags": [
         "Batch operation"
+      ]
+    },
+    {
+      "operationId": "searchCases",
+      "path": "/cases/search",
+      "method": "post",
+      "tags": [
+        "Case"
       ]
     },
     {
@@ -4100,7 +4186,7 @@
         "Backup"
       ],
       "summary": "Take a runtime backup",
-      "description": "Triggers a backup of runtime data on all partitions of the physical tenant.\n\nThe `backupId` must be omitted if continuous backups and/or a backup or checkpoint\nschedule is enabled for the physical tenant, as the id is generated automatically.\nOtherwise, `backupId` is required.\n",
+      "description": "Triggers a backup of runtime data on all partitions of the physical tenant.\n\nThe `backupId` must be omitted if continuous backups and/or a backup or checkpoint\nschedule is enabled for the physical tenant, as the id is generated automatically.\nOtherwise, `backupId` is required. Physical tenants with an Elasticsearch or OpenSearch\nsecondary storage always require a `backupId`, even with continuous backups enabled.\n",
       "eventuallyConsistent": false,
       "hasRequestBody": true,
       "requestBodyUnion": false,
@@ -4687,6 +4773,45 @@
           }
         ],
         "x-added-in-version": "8.8",
+        "x-scope": "physical-tenant"
+      }
+    },
+    {
+      "operationId": "searchCases",
+      "path": "/cases/search",
+      "method": "post",
+      "tags": [
+        "Case"
+      ],
+      "summary": "Search cases",
+      "description": "Search for cases based on given criteria. Each case is returned with its stages.\n",
+      "eventuallyConsistent": true,
+      "hasRequestBody": true,
+      "requestBodyUnion": false,
+      "bodyOnly": true,
+      "pathParams": [],
+      "queryParams": [],
+      "requestBodyUnionRefs": [],
+      "optionalTenantIdInBody": false,
+      "optionalTenantIdInBodyVariants": [],
+      "optionalTenantIdsInBody": false,
+      "sourceFile": "cases.yaml",
+      "requestBodyContentTypes": [
+        "application/json"
+      ],
+      "requestBodySchemaRef": "CaseSearchQuery",
+      "successResponseSchemaRef": "CaseSearchQueryResult",
+      "successStatus": 200,
+      "vendorExtensions": {
+        "x-eventually-consistent": true,
+        "x-permission-enforcement": "filter",
+        "x-required-permissions": [
+          {
+            "resourceType": "PROCESS_DEFINITION",
+            "permissionType": "READ_PROCESS_INSTANCE"
+          }
+        ],
+        "x-added-in-version": "8.11",
         "x-scope": "physical-tenant"
       }
     },
@@ -12581,7 +12706,7 @@
         "Backup"
       ],
       "summary": "Take a runtime backup on one or every physical tenant",
-      "description": "Triggers a runtime backup on every physical tenant of the cluster, or on the one named by `physicalTenantId`. A cluster-wide backup is a set of independent per-tenant backups, not an atomic snapshot of the cluster: they are neither coordinated nor rolled back together, and each tenant stores its own, so the same `backupId` can be used for all of them.\n\nEvery targeted physical tenant must be in the same backup-id mode. `backupId` must be omitted when every targeted tenant generates its own ids (because continuous backups and/or a backup or checkpoint schedule is enabled for it), and is required when none of them does. A cluster whose targeted tenants mix the two modes is rejected with 400 and has to be driven one tenant at a time through `POST /v2/backups/runtime`. In generated-id mode each tenant generates its own id, so the response reports an id per physical tenant rather than one for the cluster.\n\nThe trigger is all-or-error, and never silent about a partial trigger: if any targeted tenant cannot be triggered the response carries an error status, but its body still lists every targeted tenant — which ones were triggered, under which `backupId` to monitor or delete them, and why the others failed. Nothing is rolled back, so the backups that were triggered keep running and have to be deleted explicitly. A request rejected before any tenant was triggered answers with a problem detail instead, and nothing is running.\n\nRequires the cluster-admin security chain. Although this operation lists `bearerAuth` / `basicAuth` like the rest of the Orchestration Cluster API, it does not accept an Orchestration Cluster user's credentials — only the separate cluster-admin credentials are valid here. Use `POST /v2/backups/runtime` to act as a single physical tenant.",
+      "description": "Triggers a runtime backup on every physical tenant of the cluster, or on the one named by `physicalTenantId`. A cluster-wide backup is a set of independent per-tenant backups, not an atomic snapshot of the cluster: they are neither coordinated nor rolled back together, and each tenant stores its own, so the same `backupId` can be used for all of them.\n\nEvery targeted physical tenant must be in the same backup-id mode. `backupId` must be omitted when every targeted tenant generates its own ids (because continuous backups and/or a backup or checkpoint schedule is enabled for it), and is required when none of them does. Tenants with an Elasticsearch or OpenSearch secondary storage never generate their own ids, even with continuous backups enabled. A cluster whose targeted tenants mix the two modes is rejected with 400 and has to be driven one tenant at a time through `POST /v2/backups/runtime`. In generated-id mode each tenant generates its own id, so the response reports an id per physical tenant rather than one for the cluster.\n\nThe trigger is all-or-error, and never silent about a partial trigger: if any targeted tenant cannot be triggered the response carries an error status, but its body still lists every targeted tenant — which ones were triggered, under which `backupId` to monitor or delete them, and why the others failed. Nothing is rolled back, so the backups that were triggered keep running and have to be deleted explicitly. A request rejected before any tenant was triggered answers with a problem detail instead, and nothing is running.\n\nRequires the cluster-admin security chain. Although this operation lists `bearerAuth` / `basicAuth` like the rest of the Orchestration Cluster API, it does not accept an Orchestration Cluster user's credentials — only the separate cluster-admin credentials are valid here. Use `POST /v2/backups/runtime` to act as a single physical tenant.",
       "eventuallyConsistent": false,
       "hasRequestBody": true,
       "requestBodyUnion": false,
@@ -14335,10 +14460,10 @@
     }
   ],
   "integrity": {
-    "totalSemanticKeys": 47,
-    "totalUnions": 78,
-    "totalOperations": 254,
-    "totalEventuallyConsistent": 97,
+    "totalSemanticKeys": 48,
+    "totalUnions": 81,
+    "totalOperations": 255,
+    "totalEventuallyConsistent": 98,
     "totalDeprecatedEnumSchemas": 2,
     "totalSemanticProviders": 23
   }

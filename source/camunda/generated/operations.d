@@ -294,6 +294,14 @@ mixin template GeneratedOperations()
         this.requestVoid("POST", path_, body_, null);
     }
 
+    /// Search cases (`POST /cases/search`).
+    CaseSearchQueryResult searchCases(CaseSearchQuery body_ = CaseSearchQuery.init)
+    {
+        const path_ = "/cases/search";
+        auto payload = this.requestJson("POST", path_, body_.toJson(), null);
+        return CaseSearchQueryResult.fromJson(payload);
+    }
+
     /// Get internal clock (`GET /clock`).
     ClockResult getClock()
     {

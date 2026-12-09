@@ -1217,6 +1217,13 @@
       "region": "SearchBatchOperations"
     }
   ],
+  "searchCases": [
+    {
+      "file": "case.d",
+      "label": "Search cases",
+      "region": "SearchCases"
+    }
+  ],
   "searchClientsForGroup": [
     {
       "file": "group.d",

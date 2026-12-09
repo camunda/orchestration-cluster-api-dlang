@@ -1235,6 +1235,183 @@ struct AdvancedBatchOperationTypeFilter
     }
 
 }
+/// Advanced CaseKey filter.
+struct AdvancedCaseKeyFilter
+{
+    JSONValue raw;
+
+    static AdvancedCaseKeyFilter fromJson(JSONValue value)
+    {
+        AdvancedCaseKeyFilter m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static AdvancedCaseKeyFilter initEmpty()
+    {
+        AdvancedCaseKeyFilter m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// Checks for equality with the provided value.
+    bool has_eq() const { return jsonHas(raw, "$eq"); }
+    CaseKey eq() const { return CaseKey.fromJson(jsonGet(raw, "$eq")); }
+    ref AdvancedCaseKeyFilter eq(CaseKey value) return
+    {
+        jsonSet(raw, "$eq", value.toJson());
+        return this;
+    }
+
+    /// Checks for inequality with the provided value.
+    bool has_neq() const { return jsonHas(raw, "$neq"); }
+    CaseKey neq() const { return CaseKey.fromJson(jsonGet(raw, "$neq")); }
+    ref AdvancedCaseKeyFilter neq(CaseKey value) return
+    {
+        jsonSet(raw, "$neq", value.toJson());
+        return this;
+    }
+
+    /// Checks if the current property exists.
+    bool has_exists() const { return jsonHas(raw, "$exists"); }
+    bool exists() const { return jsonGetBool(raw, "$exists"); }
+    ref AdvancedCaseKeyFilter exists(bool value) return
+    {
+        jsonSet(raw, "$exists", JSONValue(value));
+        return this;
+    }
+
+    /// Checks if the property matches any of the provided values.
+    bool has_in_() const { return jsonHas(raw, "$in"); }
+    CaseKey[] in_() const { return jsonMapArray(raw, "$in", (JSONValue v) => CaseKey.fromJson(v)); }
+    ref AdvancedCaseKeyFilter in_(CaseKey[] value) return
+    {
+        jsonSet(raw, "$in", jsonFromMapped(value, (CaseKey x) => x.toJson()));
+        return this;
+    }
+
+    /// Checks if the property matches none of the provided values.
+    bool has_notIn() const { return jsonHas(raw, "$notIn"); }
+    CaseKey[] notIn() const { return jsonMapArray(raw, "$notIn", (JSONValue v) => CaseKey.fromJson(v)); }
+    ref AdvancedCaseKeyFilter notIn(CaseKey[] value) return
+    {
+        jsonSet(raw, "$notIn", jsonFromMapped(value, (CaseKey x) => x.toJson()));
+        return this;
+    }
+
+}
+/// Advanced CaseStageStateEnum filter.
+struct AdvancedCaseStageStateFilter
+{
+    JSONValue raw;
+
+    static AdvancedCaseStageStateFilter fromJson(JSONValue value)
+    {
+        AdvancedCaseStageStateFilter m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static AdvancedCaseStageStateFilter initEmpty()
+    {
+        AdvancedCaseStageStateFilter m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// Checks for equality with the provided value.
+    bool has_eq() const { return jsonHas(raw, "$eq"); }
+    CaseStageStateEnum eq() const { return parseCaseStageStateEnum(jsonGetString(raw, "$eq")); }
+    ref AdvancedCaseStageStateFilter eq(CaseStageStateEnum value) return
+    {
+        jsonSet(raw, "$eq", JSONValue(cast(string) value));
+        return this;
+    }
+
+    /// Checks for inequality with the provided value.
+    bool has_neq() const { return jsonHas(raw, "$neq"); }
+    CaseStageStateEnum neq() const { return parseCaseStageStateEnum(jsonGetString(raw, "$neq")); }
+    ref AdvancedCaseStageStateFilter neq(CaseStageStateEnum value) return
+    {
+        jsonSet(raw, "$neq", JSONValue(cast(string) value));
+        return this;
+    }
+
+    /// Checks if the current property exists.
+    bool has_exists() const { return jsonHas(raw, "$exists"); }
+    bool exists() const { return jsonGetBool(raw, "$exists"); }
+    ref AdvancedCaseStageStateFilter exists(bool value) return
+    {
+        jsonSet(raw, "$exists", JSONValue(value));
+        return this;
+    }
+
+    /// Checks if the property matches any of the provided values.
+    bool has_in_() const { return jsonHas(raw, "$in"); }
+    CaseStageStateEnum[] in_() const { return jsonMapArray(raw, "$in", (JSONValue v) => parseCaseStageStateEnum(v.type == JSONType.string ? v.str : v.toString)); }
+    ref AdvancedCaseStageStateFilter in_(CaseStageStateEnum[] value) return
+    {
+        jsonSet(raw, "$in", jsonFromMapped(value, (CaseStageStateEnum x) => JSONValue(cast(string) x)));
+        return this;
+    }
+
+}
+/// Advanced CaseStateEnum filter.
+struct AdvancedCaseStateFilter
+{
+    JSONValue raw;
+
+    static AdvancedCaseStateFilter fromJson(JSONValue value)
+    {
+        AdvancedCaseStateFilter m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static AdvancedCaseStateFilter initEmpty()
+    {
+        AdvancedCaseStateFilter m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// Checks for equality with the provided value.
+    bool has_eq() const { return jsonHas(raw, "$eq"); }
+    CaseStateEnum eq() const { return parseCaseStateEnum(jsonGetString(raw, "$eq")); }
+    ref AdvancedCaseStateFilter eq(CaseStateEnum value) return
+    {
+        jsonSet(raw, "$eq", JSONValue(cast(string) value));
+        return this;
+    }
+
+    /// Checks for inequality with the provided value.
+    bool has_neq() const { return jsonHas(raw, "$neq"); }
+    CaseStateEnum neq() const { return parseCaseStateEnum(jsonGetString(raw, "$neq")); }
+    ref AdvancedCaseStateFilter neq(CaseStateEnum value) return
+    {
+        jsonSet(raw, "$neq", JSONValue(cast(string) value));
+        return this;
+    }
+
+    /// Checks if the current property exists.
+    bool has_exists() const { return jsonHas(raw, "$exists"); }
+    bool exists() const { return jsonGetBool(raw, "$exists"); }
+    ref AdvancedCaseStateFilter exists(bool value) return
+    {
+        jsonSet(raw, "$exists", JSONValue(value));
+        return this;
+    }
+
+    /// Checks if the property matches any of the provided values.
+    bool has_in_() const { return jsonHas(raw, "$in"); }
+    CaseStateEnum[] in_() const { return jsonMapArray(raw, "$in", (JSONValue v) => parseCaseStateEnum(v.type == JSONType.string ? v.str : v.toString)); }
+    ref AdvancedCaseStateFilter in_(CaseStateEnum[] value) return
+    {
+        jsonSet(raw, "$in", jsonFromMapped(value, (CaseStateEnum x) => JSONValue(cast(string) x)));
+        return this;
+    }
+
+}
 /// Advanced AuditLogCategoryEnum filter.
 struct AdvancedCategoryFilter
 {
@@ -9411,6 +9588,492 @@ struct CancelProcessInstanceRequest
         return this;
     }
 
+}
+/// Case search filter.
+struct CaseFilter
+{
+    JSONValue raw;
+
+    static CaseFilter fromJson(JSONValue value)
+    {
+        CaseFilter m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseFilter initEmpty()
+    {
+        CaseFilter m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// The unique key of the case.
+    bool has_caseKey() const { return jsonHas(raw, "caseKey"); }
+    CaseKeyFilterProperty caseKey() const { return CaseKeyFilterProperty.fromJson(jsonGet(raw, "caseKey")); }
+    ref CaseFilter caseKey(CaseKeyFilterProperty value) return
+    {
+        jsonSet(raw, "caseKey", value.toJson());
+        return this;
+    }
+
+    /// The key of the process instance the case runs in.
+    bool has_processInstanceKey() const { return jsonHas(raw, "processInstanceKey"); }
+    ProcessInstanceKeyFilterProperty processInstanceKey() const { return ProcessInstanceKeyFilterProperty.fromJson(jsonGet(raw, "processInstanceKey")); }
+    ref CaseFilter processInstanceKey(ProcessInstanceKeyFilterProperty value) return
+    {
+        jsonSet(raw, "processInstanceKey", value.toJson());
+        return this;
+    }
+
+    /// The BPMN process id of the process definition the case belongs to.
+    bool has_processDefinitionId() const { return jsonHas(raw, "processDefinitionId"); }
+    ProcessDefinitionIdFilterProperty processDefinitionId() const { return ProcessDefinitionIdFilterProperty.fromJson(jsonGet(raw, "processDefinitionId")); }
+    ref CaseFilter processDefinitionId(ProcessDefinitionIdFilterProperty value) return
+    {
+        jsonSet(raw, "processDefinitionId", value.toJson());
+        return this;
+    }
+
+    /// The tenant ID of the case.
+    bool has_tenantId() const { return jsonHas(raw, "tenantId"); }
+    StringFilterProperty tenantId() const { return StringFilterProperty.fromJson(jsonGet(raw, "tenantId")); }
+    ref CaseFilter tenantId(StringFilterProperty value) return
+    {
+        jsonSet(raw, "tenantId", value.toJson());
+        return this;
+    }
+
+    /// The business id of the case.
+    bool has_businessId() const { return jsonHas(raw, "businessId"); }
+    StringFilterProperty businessId() const { return StringFilterProperty.fromJson(jsonGet(raw, "businessId")); }
+    ref CaseFilter businessId(StringFilterProperty value) return
+    {
+        jsonSet(raw, "businessId", value.toJson());
+        return this;
+    }
+
+    /// The title of the case.
+    bool has_title() const { return jsonHas(raw, "title"); }
+    StringFilterProperty title() const { return StringFilterProperty.fromJson(jsonGet(raw, "title")); }
+    ref CaseFilter title(StringFilterProperty value) return
+    {
+        jsonSet(raw, "title", value.toJson());
+        return this;
+    }
+
+    /// The state of the case.
+    bool has_state() const { return jsonHas(raw, "state"); }
+    CaseStateFilterProperty state() const { return CaseStateFilterProperty.fromJson(jsonGet(raw, "state")); }
+    ref CaseFilter state(CaseStateFilterProperty value) return
+    {
+        jsonSet(raw, "state", value.toJson());
+        return this;
+    }
+
+    /// Filters cases by their stages. A case matches an entry when at least one of its stages matches all properties of that entry. The case must match all entries.
+    bool has_stages() const { return jsonHas(raw, "stages"); }
+    CaseStageFilter[] stages() const { return jsonMapArray(raw, "stages", (JSONValue v) => CaseStageFilter.fromJson(v)); }
+    ref CaseFilter stages(CaseStageFilter[] value) return
+    {
+        jsonSet(raw, "stages", jsonFromMapped(value, (CaseStageFilter x) => x.toJson()));
+        return this;
+    }
+
+}
+/// Alias of `CaseKey`.
+alias CaseKeyExactMatch = CaseKey;
+
+/// CaseKey property with full advanced search capabilities.
+struct CaseKeyFilterProperty
+{
+    JSONValue raw;
+
+    static CaseKeyFilterProperty fromJson(JSONValue value)
+    {
+        CaseKeyFilterProperty m; m.raw = value; return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseKeyFilterProperty of(JSONValue value) { return fromJson(value); }
+    static CaseKeyFilterProperty fromCaseKey(CaseKey value)
+    {
+        return fromJson(value.toJson());
+    }
+    static CaseKeyFilterProperty fromAdvancedCaseKeyFilter(AdvancedCaseKeyFilter value)
+    {
+        return fromJson(value.toJson());
+    }
+}
+/// `CaseResult`
+struct CaseResult
+{
+    JSONValue raw;
+
+    static CaseResult fromJson(JSONValue value)
+    {
+        CaseResult m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseResult initEmpty()
+    {
+        CaseResult m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// The unique key of the case.
+    bool has_caseKey() const { return jsonHas(raw, "caseKey"); }
+    CaseKey caseKey() const { return CaseKey.fromJson(jsonGet(raw, "caseKey")); }
+    ref CaseResult caseKey(CaseKey value) return
+    {
+        jsonSet(raw, "caseKey", value.toJson());
+        return this;
+    }
+
+    /// The key of the process instance the case runs in.
+    bool has_processInstanceKey() const { return jsonHas(raw, "processInstanceKey"); }
+    ProcessInstanceKey processInstanceKey() const { return ProcessInstanceKey.fromJson(jsonGet(raw, "processInstanceKey")); }
+    ref CaseResult processInstanceKey(ProcessInstanceKey value) return
+    {
+        jsonSet(raw, "processInstanceKey", value.toJson());
+        return this;
+    }
+
+    /// The BPMN process id of the process definition the case belongs to.
+    bool has_processDefinitionId() const { return jsonHas(raw, "processDefinitionId"); }
+    ProcessDefinitionId processDefinitionId() const { return ProcessDefinitionId.fromJson(jsonGet(raw, "processDefinitionId")); }
+    ref CaseResult processDefinitionId(ProcessDefinitionId value) return
+    {
+        jsonSet(raw, "processDefinitionId", value.toJson());
+        return this;
+    }
+
+    /// The tenant ID of the case.
+    bool has_tenantId() const { return jsonHas(raw, "tenantId"); }
+    TenantId tenantId() const { return TenantId.fromJson(jsonGet(raw, "tenantId")); }
+    ref CaseResult tenantId(TenantId value) return
+    {
+        jsonSet(raw, "tenantId", value.toJson());
+        return this;
+    }
+
+    /// The business id of the case, or `null` if none was provided.
+    bool has_businessId() const { return jsonHas(raw, "businessId"); }
+    BusinessId businessId() const { return BusinessId.fromJson(jsonGet(raw, "businessId")); }
+    ref CaseResult businessId(BusinessId value) return
+    {
+        jsonSet(raw, "businessId", value.toJson());
+        return this;
+    }
+
+    /// The title of the case, or `null` if it has none.
+    bool has_title() const { return jsonHas(raw, "title"); }
+    string title() const { return jsonGetString(raw, "title"); }
+    ref CaseResult title(string value) return
+    {
+        jsonSet(raw, "title", JSONValue(value));
+        return this;
+    }
+
+    /// The state of the case.
+    bool has_state() const { return jsonHas(raw, "state"); }
+    CaseStateEnum state() const { return parseCaseStateEnum(jsonGetString(raw, "state")); }
+    ref CaseResult state(CaseStateEnum value) return
+    {
+        jsonSet(raw, "state", JSONValue(cast(string) value));
+        return this;
+    }
+
+    /// The stages of the case with their state and the stage graph.
+    bool has_stages() const { return jsonHas(raw, "stages"); }
+    CaseStageResult[] stages() const { return jsonMapArray(raw, "stages", (JSONValue v) => CaseStageResult.fromJson(v)); }
+    ref CaseResult stages(CaseStageResult[] value) return
+    {
+        jsonSet(raw, "stages", jsonFromMapped(value, (CaseStageResult x) => x.toJson()));
+        return this;
+    }
+
+}
+/// Case search request.
+struct CaseSearchQuery
+{
+    JSONValue raw;
+
+    static CaseSearchQuery fromJson(JSONValue value)
+    {
+        CaseSearchQuery m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseSearchQuery initEmpty()
+    {
+        CaseSearchQuery m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// Pagination criteria.
+    bool has_page() const { return jsonHas(raw, "page"); }
+    SearchQueryPageRequest page() const { return SearchQueryPageRequest.fromJson(jsonGet(raw, "page")); }
+    ref CaseSearchQuery page(SearchQueryPageRequest value) return
+    {
+        jsonSet(raw, "page", value.toJson());
+        return this;
+    }
+
+    /// Sort field criteria.
+    bool has_sort() const { return jsonHas(raw, "sort"); }
+    CaseSearchQuerySortRequest[] sort() const { return jsonMapArray(raw, "sort", (JSONValue v) => CaseSearchQuerySortRequest.fromJson(v)); }
+    ref CaseSearchQuery sort(CaseSearchQuerySortRequest[] value) return
+    {
+        jsonSet(raw, "sort", jsonFromMapped(value, (CaseSearchQuerySortRequest x) => x.toJson()));
+        return this;
+    }
+
+    /// The case search filters.
+    bool has_filter() const { return jsonHas(raw, "filter"); }
+    CaseFilter filter() const { return CaseFilter.fromJson(jsonGet(raw, "filter")); }
+    ref CaseSearchQuery filter(CaseFilter value) return
+    {
+        jsonSet(raw, "filter", value.toJson());
+        return this;
+    }
+
+}
+/// Case search response.
+struct CaseSearchQueryResult
+{
+    JSONValue raw;
+
+    static CaseSearchQueryResult fromJson(JSONValue value)
+    {
+        CaseSearchQueryResult m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseSearchQueryResult initEmpty()
+    {
+        CaseSearchQueryResult m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    bool has_page() const { return jsonHas(raw, "page"); }
+    SearchQueryPageResponse page() const { return SearchQueryPageResponse.fromJson(jsonGet(raw, "page")); }
+    ref CaseSearchQueryResult page(SearchQueryPageResponse value) return
+    {
+        jsonSet(raw, "page", value.toJson());
+        return this;
+    }
+
+    /// The matching cases.
+    bool has_items() const { return jsonHas(raw, "items"); }
+    CaseResult[] items() const { return jsonMapArray(raw, "items", (JSONValue v) => CaseResult.fromJson(v)); }
+    ref CaseSearchQueryResult items(CaseResult[] value) return
+    {
+        jsonSet(raw, "items", jsonFromMapped(value, (CaseResult x) => x.toJson()));
+        return this;
+    }
+
+}
+/// `CaseSearchQuerySortRequest`
+struct CaseSearchQuerySortRequest
+{
+    JSONValue raw;
+
+    static CaseSearchQuerySortRequest fromJson(JSONValue value)
+    {
+        CaseSearchQuerySortRequest m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseSearchQuerySortRequest initEmpty()
+    {
+        CaseSearchQuerySortRequest m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// The field to sort by.
+    bool has_field() const { return jsonHas(raw, "field"); }
+    string field() const { return jsonGetString(raw, "field"); }
+    ref CaseSearchQuerySortRequest field(string value) return
+    {
+        jsonSet(raw, "field", JSONValue(value));
+        return this;
+    }
+
+    bool has_order() const { return jsonHas(raw, "order"); }
+    SortOrderEnum order() const { return parseSortOrderEnum(jsonGetString(raw, "order")); }
+    ref CaseSearchQuerySortRequest order(SortOrderEnum value) return
+    {
+        jsonSet(raw, "order", JSONValue(cast(string) value));
+        return this;
+    }
+
+}
+/// Case stage search filter.
+struct CaseStageFilter
+{
+    JSONValue raw;
+
+    static CaseStageFilter fromJson(JSONValue value)
+    {
+        CaseStageFilter m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseStageFilter initEmpty()
+    {
+        CaseStageFilter m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// The BPMN element id of the stage.
+    bool has_elementId() const { return jsonHas(raw, "elementId"); }
+    ElementIdFilterProperty elementId() const { return ElementIdFilterProperty.fromJson(jsonGet(raw, "elementId")); }
+    ref CaseStageFilter elementId(ElementIdFilterProperty value) return
+    {
+        jsonSet(raw, "elementId", value.toJson());
+        return this;
+    }
+
+    /// The state of the stage.
+    bool has_state() const { return jsonHas(raw, "state"); }
+    CaseStageStateFilterProperty state() const { return CaseStageStateFilterProperty.fromJson(jsonGet(raw, "state")); }
+    ref CaseStageFilter state(CaseStageStateFilterProperty value) return
+    {
+        jsonSet(raw, "state", value.toJson());
+        return this;
+    }
+
+}
+/// A stage of a case.
+struct CaseStageResult
+{
+    JSONValue raw;
+
+    static CaseStageResult fromJson(JSONValue value)
+    {
+        CaseStageResult m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseStageResult initEmpty()
+    {
+        CaseStageResult m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// The BPMN element id of the stage.
+    bool has_elementId() const { return jsonHas(raw, "elementId"); }
+    ElementId elementId() const { return ElementId.fromJson(jsonGet(raw, "elementId")); }
+    ref CaseStageResult elementId(ElementId value) return
+    {
+        jsonSet(raw, "elementId", value.toJson());
+        return this;
+    }
+
+    /// The name of the stage, or an empty string if it has none.
+    bool has_name() const { return jsonHas(raw, "name"); }
+    string name() const { return jsonGetString(raw, "name"); }
+    ref CaseStageResult name(string value) return
+    {
+        jsonSet(raw, "name", JSONValue(value));
+        return this;
+    }
+
+    /// Whether the case can start with this stage.
+    bool has_start() const { return jsonHas(raw, "start"); }
+    bool start() const { return jsonGetBool(raw, "start"); }
+    ref CaseStageResult start(bool value) return
+    {
+        jsonSet(raw, "start", JSONValue(value));
+        return this;
+    }
+
+    /// Whether the stage is marked as alternative, that is, off the main path of the case.
+    bool has_alternative() const { return jsonHas(raw, "alternative"); }
+    bool alternative() const { return jsonGetBool(raw, "alternative"); }
+    ref CaseStageResult alternative(bool value) return
+    {
+        jsonSet(raw, "alternative", JSONValue(value));
+        return this;
+    }
+
+    /// The state of the stage.
+    bool has_state() const { return jsonHas(raw, "state"); }
+    CaseStageStateEnum state() const { return parseCaseStageStateEnum(jsonGetString(raw, "state")); }
+    ref CaseStageResult state(CaseStageStateEnum value) return
+    {
+        jsonSet(raw, "state", JSONValue(cast(string) value));
+        return this;
+    }
+
+    /// The element ids of the stages the case can enter directly after this stage.
+    bool has_nextStageIds() const { return jsonHas(raw, "nextStageIds"); }
+    ElementId[] nextStageIds() const { return jsonMapArray(raw, "nextStageIds", (JSONValue v) => ElementId.fromJson(v)); }
+    ref CaseStageResult nextStageIds(ElementId[] value) return
+    {
+        jsonSet(raw, "nextStageIds", jsonFromMapped(value, (ElementId x) => x.toJson()));
+        return this;
+    }
+
+}
+/// Alias of `CaseStageStateEnum`.
+alias CaseStageStateExactMatch = CaseStageStateEnum;
+
+/// CaseStageStateEnum property with full advanced search capabilities.
+struct CaseStageStateFilterProperty
+{
+    JSONValue raw;
+
+    static CaseStageStateFilterProperty fromJson(JSONValue value)
+    {
+        CaseStageStateFilterProperty m; m.raw = value; return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseStageStateFilterProperty of(JSONValue value) { return fromJson(value); }
+    static CaseStageStateFilterProperty fromCaseStageStateEnum(CaseStageStateEnum value)
+    {
+        return fromJson(value.toJson());
+    }
+    static CaseStageStateFilterProperty fromAdvancedCaseStageStateFilter(AdvancedCaseStageStateFilter value)
+    {
+        return fromJson(value.toJson());
+    }
+}
+/// Alias of `CaseStateEnum`.
+alias CaseStateExactMatch = CaseStateEnum;
+
+/// CaseStateEnum property with full advanced search capabilities.
+struct CaseStateFilterProperty
+{
+    JSONValue raw;
+
+    static CaseStateFilterProperty fromJson(JSONValue value)
+    {
+        CaseStateFilterProperty m; m.raw = value; return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static CaseStateFilterProperty of(JSONValue value) { return fromJson(value); }
+    static CaseStateFilterProperty fromCaseStateEnum(CaseStateEnum value)
+    {
+        return fromJson(value.toJson());
+    }
+    static CaseStateFilterProperty fromAdvancedCaseStateFilter(AdvancedCaseStateFilter value)
+    {
+        return fromJson(value.toJson());
+    }
 }
 /// Alias of `AuditLogCategoryEnum`.
 alias CategoryExactMatch = AuditLogCategoryEnum;
@@ -30798,7 +31461,7 @@ struct TakeRuntimeBackupRequest
         return m;
     }
 
-    /// The id of the backup to take. Must be omitted if continuous backups and/or a backup or checkpoint schedule is enabled for the physical tenant.
+    /// The id of the backup to take. Must be omitted if continuous backups and/or a backup or checkpoint schedule is enabled for the physical tenant. Required for physical tenants with an Elasticsearch or OpenSearch secondary storage, even with continuous backups enabled.
     bool has_backupId() const { return jsonHas(raw, "backupId"); }
     long backupId() const { return jsonGetLong(raw, "backupId"); }
     ref TakeRuntimeBackupRequest backupId(long value) return
@@ -34415,7 +35078,7 @@ struct VariableHistoryItemFilter
         return this;
     }
 
-    /// The model-defined id of the element that caused this change, if any.
+    /// The model-defined id of the element that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     bool has_elementId() const { return jsonHas(raw, "elementId"); }
     ElementIdFilterProperty elementId() const { return ElementIdFilterProperty.fromJson(jsonGet(raw, "elementId")); }
     ref VariableHistoryItemFilter elementId(ElementIdFilterProperty value) return
@@ -34424,7 +35087,7 @@ struct VariableHistoryItemFilter
         return this;
     }
 
-    /// The key of the element instance that caused this change, if any.
+    /// The key of the element instance that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     bool has_elementInstanceKey() const { return jsonHas(raw, "elementInstanceKey"); }
     ElementInstanceKeyFilterProperty elementInstanceKey() const { return ElementInstanceKeyFilterProperty.fromJson(jsonGet(raw, "elementInstanceKey")); }
     ref VariableHistoryItemFilter elementInstanceKey(ElementInstanceKeyFilterProperty value) return
@@ -34625,7 +35288,7 @@ struct VariableHistoryItemResult
         return this;
     }
 
-    /// The key of the element instance that caused this change, if any.
+    /// The key of the element instance that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     bool has_elementInstanceKey() const { return jsonHas(raw, "elementInstanceKey"); }
     ElementInstanceKey elementInstanceKey() const { return ElementInstanceKey.fromJson(jsonGet(raw, "elementInstanceKey")); }
     ref VariableHistoryItemResult elementInstanceKey(ElementInstanceKey value) return
@@ -34634,7 +35297,7 @@ struct VariableHistoryItemResult
         return this;
     }
 
-    /// The model-defined id of the element that caused this change, if any.
+    /// The model-defined id of the element that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     bool has_elementId() const { return jsonHas(raw, "elementId"); }
     ElementId elementId() const { return ElementId.fromJson(jsonGet(raw, "elementId")); }
     ref VariableHistoryItemResult elementId(ElementId value) return
@@ -34804,7 +35467,7 @@ struct VariableHistoryItemResultBase
         return this;
     }
 
-    /// The key of the element instance that caused this change, if any.
+    /// The key of the element instance that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     bool has_elementInstanceKey() const { return jsonHas(raw, "elementInstanceKey"); }
     ElementInstanceKey elementInstanceKey() const { return ElementInstanceKey.fromJson(jsonGet(raw, "elementInstanceKey")); }
     ref VariableHistoryItemResultBase elementInstanceKey(ElementInstanceKey value) return
@@ -34813,7 +35476,7 @@ struct VariableHistoryItemResultBase
         return this;
     }
 
-    /// The model-defined id of the element that caused this change, if any.
+    /// The model-defined id of the element that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     bool has_elementId() const { return jsonHas(raw, "elementId"); }
     ElementId elementId() const { return ElementId.fromJson(jsonGet(raw, "elementId")); }
     ref VariableHistoryItemResultBase elementId(ElementId value) return
@@ -35095,7 +35758,7 @@ struct VariableHistoryItemSearchResult
         return this;
     }
 
-    /// The key of the element instance that caused this change, if any.
+    /// The key of the element instance that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     bool has_elementInstanceKey() const { return jsonHas(raw, "elementInstanceKey"); }
     ElementInstanceKey elementInstanceKey() const { return ElementInstanceKey.fromJson(jsonGet(raw, "elementInstanceKey")); }
     ref VariableHistoryItemSearchResult elementInstanceKey(ElementInstanceKey value) return
@@ -35104,7 +35767,7 @@ struct VariableHistoryItemSearchResult
         return this;
     }
 
-    /// The model-defined id of the element that caused this change, if any.
+    /// The model-defined id of the element that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     bool has_elementId() const { return jsonHas(raw, "elementId"); }
     ElementId elementId() const { return ElementId.fromJson(jsonGet(raw, "elementId")); }
     ref VariableHistoryItemSearchResult elementId(ElementId value) return

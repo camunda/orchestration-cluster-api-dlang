@@ -478,6 +478,60 @@ BatchOperationTypeEnum fromJson(BatchOperationTypeEnum)(JSONValue v)
 }
 JSONValue toJson(BatchOperationTypeEnum value) { return JSONValue(cast(string) value); }
 
+/// The state of a case stage.
+enum CaseStageStateEnum : string
+{
+    NOT_STARTED = "NOT_STARTED",
+    ACTIVE = "ACTIVE",
+    COMPLETED = "COMPLETED",
+    TERMINATED = "TERMINATED",
+}
+
+CaseStageStateEnum parseCaseStageStateEnum(string value)
+{
+    switch (value)
+    {
+    case "NOT_STARTED": return CaseStageStateEnum.NOT_STARTED;
+    case "ACTIVE": return CaseStageStateEnum.ACTIVE;
+    case "COMPLETED": return CaseStageStateEnum.COMPLETED;
+    case "TERMINATED": return CaseStageStateEnum.TERMINATED;
+    default: throw new EnumDecodeError("CaseStageStateEnum", value);
+    }
+}
+
+CaseStageStateEnum fromJson(CaseStageStateEnum)(JSONValue v)
+{
+    return parseCaseStageStateEnum(v.type == JSONType.string ? v.str : v.toString);
+}
+JSONValue toJson(CaseStageStateEnum value) { return JSONValue(cast(string) value); }
+
+/// The state of a case.
+enum CaseStateEnum : string
+{
+    ACTIVE = "ACTIVE",
+    SUSPENDED = "SUSPENDED",
+    COMPLETED = "COMPLETED",
+    TERMINATED = "TERMINATED",
+}
+
+CaseStateEnum parseCaseStateEnum(string value)
+{
+    switch (value)
+    {
+    case "ACTIVE": return CaseStateEnum.ACTIVE;
+    case "SUSPENDED": return CaseStateEnum.SUSPENDED;
+    case "COMPLETED": return CaseStateEnum.COMPLETED;
+    case "TERMINATED": return CaseStateEnum.TERMINATED;
+    default: throw new EnumDecodeError("CaseStateEnum", value);
+    }
+}
+
+CaseStateEnum fromJson(CaseStateEnum)(JSONValue v)
+{
+    return parseCaseStateEnum(v.type == JSONType.string ? v.str : v.toString);
+}
+JSONValue toJson(CaseStateEnum value) { return JSONValue(cast(string) value); }
+
 /// The type of the checkpoint.
 enum CheckpointType : string
 {
