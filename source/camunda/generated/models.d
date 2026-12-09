@@ -8085,7 +8085,7 @@ struct BackupId
 struct BackupIdPrefix
 {
     string value;
-    static BackupIdPrefix fromJson(JSONValue v) { BackupIdPrefix m; m.value = v.type == JSONType.string ? v.str : v.toString; return m; }
+    static BackupIdPrefix fromJson(JSONValue v) { BackupIdPrefix m; m.value = jsonValueString(v); return m; }
     JSONValue toJson() const { return JSONValue(value); }
     string toString() const { return value; }
 }
@@ -21427,7 +21427,7 @@ struct LicenseResponse
 struct LikeFilter
 {
     string value;
-    static LikeFilter fromJson(JSONValue v) { LikeFilter m; m.value = v.type == JSONType.string ? v.str : v.toString; return m; }
+    static LikeFilter fromJson(JSONValue v) { LikeFilter m; m.value = jsonValueString(v); return m; }
     JSONValue toJson() const { return JSONValue(value); }
     string toString() const { return value; }
 }

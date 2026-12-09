@@ -84,6 +84,7 @@ struct AgentDefinitionKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static AgentDefinitionKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return AgentDefinitionKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -120,6 +121,7 @@ struct AgentHistoryItemKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static AgentHistoryItemKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return AgentHistoryItemKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -156,6 +158,7 @@ struct AgentInstanceKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static AgentInstanceKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return AgentInstanceKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -192,6 +195,7 @@ struct AuditLogEntityKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static AuditLogEntityKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return AuditLogEntityKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -228,6 +232,7 @@ struct AuditLogKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static AuditLogKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return AuditLogKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -264,6 +269,7 @@ struct AuthorizationKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static AuthorizationKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return AuthorizationKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -300,6 +306,7 @@ struct BatchOperationKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static BatchOperationKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return BatchOperationKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -336,6 +343,7 @@ struct BusinessId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static BusinessId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return BusinessId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -372,6 +380,7 @@ struct ClientId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ClientId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ClientId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -408,6 +417,7 @@ struct ClusterVariableName
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ClusterVariableName fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ClusterVariableName.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -444,6 +454,7 @@ struct ConditionalEvaluationKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ConditionalEvaluationKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ConditionalEvaluationKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -480,6 +491,7 @@ struct DecisionDefinitionId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static DecisionDefinitionId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return DecisionDefinitionId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -516,6 +528,7 @@ struct DecisionDefinitionKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static DecisionDefinitionKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return DecisionDefinitionKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -552,6 +565,7 @@ struct DecisionEvaluationInstanceKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static DecisionEvaluationInstanceKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return DecisionEvaluationInstanceKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -588,6 +602,7 @@ struct DecisionEvaluationKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static DecisionEvaluationKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return DecisionEvaluationKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -624,6 +639,7 @@ struct DecisionInstanceKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static DecisionInstanceKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return DecisionInstanceKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -660,6 +676,7 @@ struct DecisionRequirementsKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static DecisionRequirementsKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return DecisionRequirementsKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -695,6 +712,7 @@ struct DeploymentKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static DeploymentKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return DeploymentKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -730,6 +748,7 @@ struct DocumentId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static DocumentId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return DocumentId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -766,6 +785,7 @@ struct ElementId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ElementId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ElementId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -802,6 +822,7 @@ struct ElementInstanceKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ElementInstanceKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ElementInstanceKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -838,6 +859,7 @@ struct EndCursor
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static EndCursor fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return EndCursor.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -874,6 +896,7 @@ struct FormId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static FormId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return FormId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -910,6 +933,7 @@ struct FormKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static FormKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return FormKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -946,6 +970,7 @@ struct GlobalListenerId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static GlobalListenerId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return GlobalListenerId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -982,6 +1007,7 @@ struct GroupId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static GroupId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return GroupId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1018,6 +1044,7 @@ struct HistoryItemId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static HistoryItemId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return HistoryItemId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1054,6 +1081,7 @@ struct IncidentKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static IncidentKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return IncidentKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1090,6 +1118,7 @@ struct JobKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static JobKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return JobKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1126,6 +1155,7 @@ struct JobLeaseToken
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static JobLeaseToken fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return JobLeaseToken.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1162,6 +1192,7 @@ struct MappingRuleId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static MappingRuleId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return MappingRuleId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1198,6 +1229,7 @@ struct MessageKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static MessageKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return MessageKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1234,6 +1266,7 @@ struct MessageSubscriptionKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static MessageSubscriptionKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return MessageSubscriptionKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1270,6 +1303,7 @@ struct ProbeId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ProbeId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ProbeId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1306,6 +1340,7 @@ struct ProbeKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ProbeKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ProbeKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1342,6 +1377,7 @@ struct ProcessDefinitionId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ProcessDefinitionId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ProcessDefinitionId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1378,6 +1414,7 @@ struct ProcessDefinitionKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ProcessDefinitionKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ProcessDefinitionKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1414,6 +1451,7 @@ struct ProcessInstanceKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ProcessInstanceKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ProcessInstanceKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1450,6 +1488,7 @@ struct RoleId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static RoleId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return RoleId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1486,6 +1525,7 @@ struct SignalKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static SignalKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return SignalKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1522,6 +1562,7 @@ struct StartCursor
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static StartCursor fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return StartCursor.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1558,6 +1599,7 @@ struct Tag
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static Tag fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return Tag.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1594,6 +1636,7 @@ struct TenantId
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static TenantId fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return TenantId.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1630,6 +1673,7 @@ struct Username
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static Username fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return Username.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1665,6 +1709,7 @@ struct UserTaskKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static UserTaskKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return UserTaskKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1701,6 +1746,7 @@ struct VariableHistoryItemKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static VariableHistoryItemKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return VariableHistoryItemKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1737,6 +1783,7 @@ struct VariableKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static VariableKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return VariableKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1772,6 +1819,7 @@ struct ResourceKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ResourceKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ResourceKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1807,6 +1855,7 @@ struct ScopeKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static ScopeKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return ScopeKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
@@ -1842,6 +1891,7 @@ struct LongKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static LongKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return LongKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
