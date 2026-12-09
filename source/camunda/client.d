@@ -398,3 +398,17 @@ unittest
     assert(none.effectiveDefaultTenant == "<default>");
     });
 }
+
+unittest
+{
+    // An absent or null key or string-model field decodes as empty, not "null".
+    auto root = ProcessInstanceResult.fromJson(parseJSON(
+        `{"processInstanceKey":"1","businessId":null}`));
+    assert(root.parentProcessInstanceKey.isEmpty);
+    assert(root.parentProcessInstanceKey.value is null);
+    assert(root.businessId.isEmpty);
+    assert(ProcessInstanceKey.fromJson(JSONValue(null)).isEmpty);
+    assert(ProcessInstanceKey.fromJson(JSONValue("7")).value == "7");
+    assert(BackupIdPrefix.fromJson(JSONValue(null)).value is null);
+    assert(BackupIdPrefix.fromJson(JSONValue("nightly")).value == "nightly");
+}
