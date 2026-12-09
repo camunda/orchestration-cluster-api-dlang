@@ -71,7 +71,7 @@ jobs:
     # before/after range is degenerate, so scope it to PRs. The shared workflow
     # loads no config itself, so commitlint.config.cjs at the repo root supplies one.
     if: github.event_name == 'pull_request'
-    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@a05f3face015d594983a11320c40408196b07e3e # v1
 
   # A `BREAKING CHANGE:` footer makes semantic-release cut a new major, which would
   # break the 11.x (main) / 10.x (stable/10) mapping to Camunda 8.11 / 8.10.
@@ -81,4 +81,4 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: camunda/sdk-infra/.github/workflows/sdk-breaking-change-guard.yml@v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-breaking-change-guard.yml@a05f3face015d594983a11320c40408196b07e3e # v1
