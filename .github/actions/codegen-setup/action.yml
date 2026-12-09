@@ -6,7 +6,7 @@ description: Install LDC + dub (the generator and the build check) and the libcu
 runs:
   using: composite
   steps:
-    - uses: dlang-community/setup-dlang@v2
+    - uses: dlang-community/setup-dlang@5d239e99bc553874d9362e7e6aeeac9454b6789f # v2
       with:
         compiler: ldc-1.43.0
     - name: Linux build dependencies
