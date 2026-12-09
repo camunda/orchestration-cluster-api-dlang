@@ -24,6 +24,7 @@ generated-paths:
   - examples/authorization.d
   - examples/backup.d
   - examples/batch_operation.d
+  - examples/case.d
   - examples/clock.d
   - examples/cluster.d
   - examples/cluster_variable.d
@@ -45,6 +46,7 @@ generated-paths:
   - examples/message.d
   - examples/message_subscription.d
   - examples/operation-map.json
+  - examples/probe.d
   - examples/process_definition.d
   - examples/process_instance.d
   - examples/recovery.d
