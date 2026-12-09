@@ -380,6 +380,7 @@ struct CaseKey
     bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }
     static CaseKey fromJson(JSONValue v)
     {
+        if (v.type == JSONType.null_) return CaseKey.init;
         auto s = v.type == JSONType.string ? v.str : v.toString;
         return assumeExists(s);
     }
