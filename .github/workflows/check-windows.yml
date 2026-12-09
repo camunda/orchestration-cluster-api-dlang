@@ -19,8 +19,8 @@ jobs:
     name: dub test (windows-latest)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dlang-community/setup-dlang@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dlang-community/setup-dlang@5d239e99bc553874d9362e7e6aeeac9454b6789f # v2
         with:
           compiler: ldc-1.43.0
       - run: dub test :runtime && dub test :openapi && dub test
