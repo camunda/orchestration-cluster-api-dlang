@@ -1,3 +1,10 @@
+# [11.0.0-alpha.37](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.36...v11.0.0-alpha.37) (2026-12-09)
+
+
+### Features
+
+* add example coverage for searchCases ([#135](https://github.com/camunda/orchestration-cluster-api-dlang/issues/135)) ([5a2a256](https://github.com/camunda/orchestration-cluster-api-dlang/commit/5a2a256db635e67c875df4b1b412d77fb29aff4f))
+
 # [11.0.0-alpha.36](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.35...v11.0.0-alpha.36) (2026-12-09)
 
 
