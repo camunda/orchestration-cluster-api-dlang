@@ -309,6 +309,8 @@ string renderKey(J key)
     lines ~= "    bool isEmpty() const pure nothrow @nogc { return _value.length == 0; }";
     lines ~= "    static {name} fromJson(JSONValue v)";
     lines ~= "    {";
+    // An absent or null field reads as the empty key, not the string "null".
+    lines ~= "        if (v.type == JSONType.null_) return {name}.init;";
     lines ~= "        auto s = v.type == JSONType.string ? v.str : v.toString;";
     lines ~= "        return assumeExists(s);";
     lines ~= "    }";
@@ -706,7 +708,7 @@ string renderStringModel(string name, J schema)
         ~ "{\n"
         ~ "    string value;\n"
         ~ "    static " ~ name ~ " fromJson(JSONValue v) { " ~ name
-        ~ " m; m.value = v.type == JSONType.string ? v.str : v.toString; return m; }\n"
+        ~ " m; m.value = jsonValueString(v); return m; }\n"
         ~ "    JSONValue toJson() const { return JSONValue(value); }\n"
         ~ "    string toString() const { return value; }\n"
         ~ "}\n\n";
@@ -753,7 +755,7 @@ void hook03Models(Spec spec)
             // Rare top-level array schema: wrap as JSONValue model
             chunks ~= renderStringModel(name, schema)
                 .replace("string value", "JSONValue raw")
-                .replace("m.value = v.type == JSONType.string ? v.str : v.toString", "m.raw = v")
+                .replace("m.value = jsonValueString(v)", "m.raw = v")
                 .replace("JSONValue(value)", "raw")
                 .replace("return value", "return raw.toString");
         else if (kind == "boolean" || kind == "number")
