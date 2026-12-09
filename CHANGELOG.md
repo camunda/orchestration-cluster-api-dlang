@@ -1,3 +1,11 @@
+# [11.0.0-alpha.36](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.35...v11.0.0-alpha.36) (2026-12-09)
+
+
+### Bug Fixes
+
+* decode absent or null keys as empty instead of "null" ([#136](https://github.com/camunda/orchestration-cluster-api-dlang/issues/136)) ([c05c75f](https://github.com/camunda/orchestration-cluster-api-dlang/commit/c05c75ff9223fad1cb0941e7f2e4ad0fac46f448))
+* **gen:** regenerate artifacts ([256c03f](https://github.com/camunda/orchestration-cluster-api-dlang/commit/256c03f2e69a3db6f01de895055ef1c25b4dc62d))
+
 # [11.0.0-alpha.35](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.34...v11.0.0-alpha.35) (2026-12-08)
 
 
