@@ -29,7 +29,7 @@ import camunda.config : JobCommandRetryConfig, LogLevel, UnfencedJobCommandRetry
 import camunda.errors;
 import camunda.generated;
 import camunda.http : HttpResult, HttpSink, sendDeadlineEnforceable;
-import camunda.transport : JobCommandStats;
+import camunda.transport : JobCommandStats, RetryCancellation;
 import camunda.jsonx;
 import camunda.retry : JobCommandKind, closingReason, unknownOutcomeMessage;
 import camunda.contract : CommandSettle, SettleTransport;
@@ -473,6 +473,17 @@ struct Job
 }
 
 /// The commands a handler sent for one activated job.
+/// Cancels transport retries of the commands of one run's jobs once that
+/// run was abandoned at its shutdown timeout (#94): such a job is already
+/// counted as unaccounted and no dispatcher is left to settle it.
+private final class RunRetryCancellation : RetryCancellation
+{
+    private WorkerControl ctl;
+    private long gen;
+    this(WorkerControl ctl, long gen) { this.ctl = ctl; this.gen = gen; }
+    override bool retryCancelled() { return ctl.abandonedRun(gen); }
+}
+
 private final class CommandLedger
 {
     JobAction.Kind kind;   /// the terminal command that counts
@@ -749,6 +760,7 @@ final class JobWorker
         import std.algorithm.comparison : max, min;
         ctl.restart();
         long gen = ctl.generation;
+        auto retryCancel = new RunRetryCancellation(ctl, gen);
         auto clock = client.clock;
         if (config.startupJitterMaxSeconds > 0)
         {
@@ -1018,6 +1030,7 @@ final class JobWorker
                     l.hasCommandRetry = true;
                     l.commandRetry = commandRetry;
                     l.stats = ctl;
+                    l.cancel = retryCancel;
                     leaseId = transport.registerJobLease(a.jobKey.value, l);
                     leased[leaseId] = Leased(a.jobKey.value, l.deadlineMs);
                 }
