@@ -1,3 +1,10 @@
+# [11.0.0-alpha.43](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.42...v11.0.0-alpha.43) (2026-12-14)
+
+
+### Features
+
+* **worker:** stop transport retries of a handler-issued job command at the shutdown deadline ([#147](https://github.com/camunda/orchestration-cluster-api-dlang/issues/147)) ([2a4ff00](https://github.com/camunda/orchestration-cluster-api-dlang/commit/2a4ff006786bffa78e9642add23ab050bb682e3b)), closes [#94](https://github.com/camunda/orchestration-cluster-api-dlang/issues/94)
+
 # [11.0.0-alpha.42](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.41...v11.0.0-alpha.42) (2026-12-14)
 
 
