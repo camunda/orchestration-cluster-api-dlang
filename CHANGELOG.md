@@ -1,3 +1,10 @@
+# [11.0.0-alpha.42](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.41...v11.0.0-alpha.42) (2026-12-14)
+
+
+### Bug Fixes
+
+* **gen:** regenerate artifacts ([a10ea2b](https://github.com/camunda/orchestration-cluster-api-dlang/commit/a10ea2be5e456f06c1d16ef30fddb92a0b2e61d4))
+
 # [11.0.0-alpha.41](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.40...v11.0.0-alpha.41) (2026-12-14)
 
 
