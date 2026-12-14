@@ -295,6 +295,15 @@ final class CamundaClient
     }
 }
 
+// The SDK test binary fails at exit if a thread outlives the exit stops
+// (see `camunda.safeio.checkThreadsAtExit`, #86).
+unittest
+{
+    import core.atomic : atomicStore;
+    import camunda.safeio : checkThreadsAtExit;
+    atomicStore(checkThreadsAtExit, true);
+}
+
 unittest
 {
     auto c = CamundaClient.create(CamundaOptions.create
