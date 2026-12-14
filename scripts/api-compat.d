@@ -339,6 +339,9 @@ private string signature(JSONValue f)
     return core ~ "|defaults=" ~ mask;
 }
 
+/// Delimiters of the eponymous-member list inside a template signature.
+private enum epoMark = " eponymous{", epoSep = "; ";
+
 /// Signature of a template: each parameter (kind, name, type, specialisation)
 /// plus the constraint, with defaults in a separate `|defaults=` mask so an
 /// added default is compatible and a removed one is not.
@@ -379,7 +382,7 @@ private string templateSignature(JSONValue t)
                     eponymous ~= str(mm, "kind") ~ " " ~ withoutDefaults(signature(mm));
     eponymous.sort();
     return "template:(" ~ ps.join(",") ~ ") if(" ~ str(t, "constraint") ~ ")"
-        ~ (eponymous.length ? " {" ~ eponymous.join("; ") ~ "}" : "")
+        ~ (eponymous.length ? epoMark ~ eponymous.join(epoSep) ~ "}" : "")
         ~ "|defaults=" ~ mask;
 }
 
@@ -813,6 +816,8 @@ bool overloadCompatible(string old, string neu, bool overridable = false)
             return false; // a default argument was removed
     if (oCore == nCore)
         return true;
+    if (oCore.startsWith("template:") && nCore.startsWith("template:"))
+        return templateCoreCompatible(oCore, nCore);
     string op, orest, np, nrest;
     string[] oa, na;
     if (oCore.startsWith("text:") && nCore.startsWith("text:"))
@@ -845,6 +850,51 @@ bool overloadCompatible(string old, string neu, bool overridable = false)
     return true;
 }
 
+
+/// Template cores (defaults masks already checked): the parameter list and
+/// constraint must match exactly, and the eponymous members must pair one to
+/// one under the function-compatibility rules, so a compatible attribute
+/// change on a member (e.g. added `nothrow`) is not a break.
+private bool templateCoreCompatible(string oCore, string nCore)
+{
+    import std.string : lastIndexOf, split;
+    static void parts(string c, out string head, out string[] members)
+    {
+        const i = c.lastIndexOf(epoMark);
+        if (i < 0 || !c.endsWith("}"))
+        {
+            head = c;
+            return;
+        }
+        head = c[0 .. i];
+        members = c[i + epoMark.length .. $ - 1].split(epoSep);
+    }
+    string oh, nh;
+    string[] om, nm;
+    parts(oCore, oh, om);
+    parts(nCore, nh, nm);
+    if (oh != nh || om.length != nm.length)
+        return false;
+    static bool memberCompatible(string o, string n)
+    {
+        import std.string : indexOf;
+        const oi = o.indexOf(' '), ni = n.indexOf(' ');
+        if (oi < 0 || ni < 0 || o[0 .. oi] != n[0 .. ni])
+            return o == n;
+        return overloadCompatible(o[oi + 1 .. $] ~ "|defaults=", n[ni + 1 .. $] ~ "|defaults=");
+    }
+    return perfectMatch(om.length, nm.length, (size_t a, size_t b) => memberCompatible(om[a], nm[b]));
+}
+
+unittest // eponymous template members compare under the function rules
+{
+    enum h = "template:(kind=type;name=T) if()";
+    const old = h ~ epoMark ~ "function text:void(T x)}|defaults=0";
+    assert(overloadCompatible(old, h ~ epoMark ~ "function text:nothrow void(T x)}|defaults=0"));
+    assert(!overloadCompatible(h ~ epoMark ~ "function text:nothrow void(T x)}|defaults=0", old));
+    assert(!overloadCompatible(old, h ~ epoMark ~ "function text:void(T[] x)}|defaults=0"));
+    assert(!overloadCompatible(old, "template:(kind=type;name=U) if()" ~ epoMark ~ "function text:void(T x)}|defaults=0"));
+}
 /// Human-readable form of a signature for messages.
 private string show(string sig)
 {
@@ -856,11 +906,19 @@ private string show(string sig)
 /// Display text of an overload for break messages, with its defaults mask
 /// when any parameter has a default, so removing successive defaults yields
 /// distinct break lines.
-private string label(string sig, const string[string] display)
+private string label(string sig, const string[string] display, bool withId = false)
 {
+    import std.digest.crc : crc32Of;
+    import std.digest : toHexString;
     import std.string : lastIndexOf;
     const mask = sig[sig.lastIndexOf("|defaults=") + 10 .. $];
-    auto base = (sig in display) ? display[sig] : show(sig);
+    string base = (sig in display) ? display[sig] : show(sig);
+    // Display text can be lossy (two signatures may render alike), so the
+    // overload-set lists name each member by a short id of its canonical
+    // signature without defaults: replacing one by another that renders
+    // alike still changes the list and needs a fresh approval.
+    if (withId)
+        base ~= " #" ~ crc32Of(withoutDefaults(sig)).toHexString.idup;
     return mask.canFind('1') ? base ~ " (defaults " ~ mask ~ ")" : base;
 }
 
@@ -878,7 +936,7 @@ private string nowList(Sym)(Sym n)
     auto ls = n.overloads.dup.sort.uniq.map!(nv => "`"
             ~ (visRank(n.overloadProtection.get(nv, n.protection)) < 2 ? "protected " : "")
             ~ (!n.overloadOverridable.get(nv, true) && !nv.startsWith("static:") ? "final " : "")
-            ~ label(nv, n.display) ~ "`").array;
+            ~ label(nv, n.display, true) ~ "`").array;
     ls.sort();
     return ls.length ? ls.join(", ") : "none";
 }
@@ -895,13 +953,18 @@ unittest // the overload set keeps every member, even ones sharing a label
     grown.display = ["sigA|defaults=1": "void f(int)", "sigB|defaults=0": "void f(int)"];
     shrunk = approvedSet;
     shrunk.overloads = ["sigB|defaults=0"];
-    assert(nowList(approvedSet) == "`void f(int)`, `void f(int)`");
+    { import std.algorithm : count; assert(nowList(approvedSet).count("`void f(int) #") == 2); }
     enum p = "v1.0.0 BREAK m.f: function overload `void f(string)` changed or removed; now: ";
     const approved = p ~ nowList(approvedSet);
     // A default added to one member while both remain keeps the approval.
     assert(suppressionCovers(approved, p ~ nowList(grown)));
     // A member really removed does not.
     assert(!suppressionCovers(approved, p ~ nowList(shrunk)));
+    // Replacing a member by a distinct one that displays alike does not.
+    Sym swapped = approvedSet;
+    swapped.overloads = ["sigC|defaults=0", "sigB|defaults=0"];
+    swapped.display = ["sigC|defaults=0": "void f(int)", "sigB|defaults=0": "void f(int)"];
+    assert(!suppressionCovers(approved, p ~ nowList(swapped)));
 }
 
 /// The signature without its `|defaults=` mask. Required-member comparison
