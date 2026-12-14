@@ -873,7 +873,10 @@ private bool templateCoreCompatible(string oCore, string nCore)
     string[] om, nm;
     parts(oCore, oh, om);
     parts(nCore, nh, nm);
-    if (oh != nh || om.length != nm.length)
+    // Extra current members are compatible additions (each old member still
+    // needs its own partner); a template without eponymous members must stay
+    // without them, since gaining one changes how the name resolves.
+    if (oh != nh || nm.length < om.length || (om.length == 0) != (nm.length == 0))
         return false;
     static bool memberCompatible(string o, string n)
     {
@@ -893,6 +896,12 @@ unittest // eponymous template members compare under the function rules
     assert(overloadCompatible(old, h ~ epoMark ~ "function text:nothrow void(T x)}|defaults=0"));
     assert(!overloadCompatible(h ~ epoMark ~ "function text:nothrow void(T x)}|defaults=0", old));
     assert(!overloadCompatible(old, h ~ epoMark ~ "function text:void(T[] x)}|defaults=0"));
+    // An added eponymous overload is compatible; a removed one is not.
+    const two = h ~ epoMark ~ "function text:void(T x)" ~ epoSep ~ "function text:void(T[] x)}|defaults=0";
+    const three = h ~ epoMark ~ "function text:void(T x)" ~ epoSep ~ "function text:void(T[] x)" ~ epoSep ~ "function text:void(T* x)}|defaults=0";
+    assert(overloadCompatible(two, three));
+    assert(!overloadCompatible(three, two));
+    assert(!overloadCompatible(old, h ~ epoMark ~ "function text:void(T[] x)" ~ epoSep ~ "function text:void(T* x)}|defaults=0"));
     assert(!overloadCompatible(old, "template:(kind=type;name=U) if()" ~ epoMark ~ "function text:void(T x)}|defaults=0"));
 }
 /// Human-readable form of a signature for messages.
