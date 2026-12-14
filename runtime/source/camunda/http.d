@@ -1474,14 +1474,30 @@ version (unittest)
         listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
         listener.listen(4);
         port.put((cast(InternetAddress) listener.localAddress).port);
+        import camunda.safeio : monoNowMs;
+        // A signal (the GC stopping the world for a collection on another
+        // thread) interrupts `select` and `receive` with EINTR, which they
+        // report as -1: retry until the deadline instead of giving up, or
+        // the test waiting on `received` fails.
+        const deadline = monoNowMs + 10_000;
         auto ready = new SocketSet;
-        ready.add(listener);
-        if (Socket.select(ready, null, null, 10.seconds) <= 0) return;
+        for (;;)
+        {
+            if (monoNowMs >= deadline) return;
+            ready.reset();
+            ready.add(listener);
+            if (Socket.select(ready, null, null, 1.seconds) > 0) break;
+        }
         auto conn = listener.accept();
         scope (exit) conn.close();
-        conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 10.seconds);
+        conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 1.seconds);
         ubyte[4096] chunk;
-        if (conn.receive(chunk[]) <= 0) return;
+        for (;;)
+        {
+            const n = conn.receive(chunk[]);
+            if (n > 0) break;
+            if (n == 0 || monoNowMs >= deadline) return;
+        }
         received.put(1);
         Thread.sleep(delayMs.msecs);
         conn.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n");
