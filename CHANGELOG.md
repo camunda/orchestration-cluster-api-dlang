@@ -1,3 +1,10 @@
+# [11.0.0-alpha.40](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.39...v11.0.0-alpha.40) (2026-12-14)
+
+
+### Bug Fixes
+
+* **test:** retry the slow test server's select/receive on EINTR ([#144](https://github.com/camunda/orchestration-cluster-api-dlang/issues/144)) ([21d9c75](https://github.com/camunda/orchestration-cluster-api-dlang/commit/21d9c75d294ec2e0dea80306c3b03d43e9c8493e))
+
 # [11.0.0-alpha.39](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.38...v11.0.0-alpha.39) (2026-12-14)
 
 
