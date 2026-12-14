@@ -296,7 +296,7 @@ jobs:
     needs: [spec-ref, spec-ref-guard, test, security-gate, release]
     if: ${{ always() && contains(needs.*.result, 'failure') }}
     permissions: {}
-    uses: camunda/sdk-infra/.github/workflows/sdk-slack-notify.yml@a05f3face015d594983a11320c40408196b07e3e # v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-slack-notify.yml@be7dff4a340a41241f960f028d469fa03b21c358 # v1
     with:
       repo-name: orchestration-cluster-api-dlang
       workflow-name: Publish
