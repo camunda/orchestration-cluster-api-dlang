@@ -851,19 +851,44 @@ private string label(string sig, const string[string] display)
     return mask.canFind('1') ? base ~ " (defaults " ~ mask ~ ")" : base;
 }
 
-/// The canonical (sorted, deduplicated) overload set of `n` for messages.
+/// The canonical (sorted) overload set of `n` for messages: one label per
+/// distinct overload signature. Duplicates are removed by signature, never by
+/// label: two overloads may share a display label, and collapsing them would
+/// make the list's length depend on their defaults masks, so adding a default
+/// to one of them would wrongly invalidate an approval of the full set.
 private string nowList(Sym)(Sym n)
 {
     import std.algorithm : uniq;
     // Visibility and `final` are not part of the signature, so name them
     // here: an approval for a public or overridable replacement must not cover
     // a later protected or final one (see labelKeepsDefaults).
-    auto ls = n.overloads.map!(nv => "`"
+    auto ls = n.overloads.dup.sort.uniq.map!(nv => "`"
             ~ (visRank(n.overloadProtection.get(nv, n.protection)) < 2 ? "protected " : "")
             ~ (!n.overloadOverridable.get(nv, true) && !nv.startsWith("static:") ? "final " : "")
             ~ label(nv, n.display) ~ "`").array;
     ls.sort();
-    return ls.length ? ls.uniq.join(", ") : "none";
+    return ls.length ? ls.join(", ") : "none";
+}
+
+unittest // the overload set keeps every member, even ones sharing a label
+{
+    Sym approvedSet, grown, shrunk;
+    approvedSet.protection = grown.protection = shrunk.protection = "public";
+    // Two overloads that display alike (e.g. differing only in attributes).
+    approvedSet.overloads = ["sigA|defaults=0", "sigB|defaults=0", "sigA|defaults=0"];
+    approvedSet.display = ["sigA|defaults=0": "void f(int)", "sigB|defaults=0": "void f(int)"];
+    grown = approvedSet;
+    grown.overloads = ["sigA|defaults=1", "sigB|defaults=0"];
+    grown.display = ["sigA|defaults=1": "void f(int)", "sigB|defaults=0": "void f(int)"];
+    shrunk = approvedSet;
+    shrunk.overloads = ["sigB|defaults=0"];
+    assert(nowList(approvedSet) == "`void f(int)`, `void f(int)`");
+    enum p = "v1.0.0 BREAK m.f: function overload `void f(string)` changed or removed; now: ";
+    const approved = p ~ nowList(approvedSet);
+    // A default added to one member while both remain keeps the approval.
+    assert(suppressionCovers(approved, p ~ nowList(grown)));
+    // A member really removed does not.
+    assert(!suppressionCovers(approved, p ~ nowList(shrunk)));
 }
 
 /// The signature without its `|defaults=` mask. Required-member comparison
