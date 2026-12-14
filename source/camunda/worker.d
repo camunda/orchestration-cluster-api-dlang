@@ -1565,7 +1565,9 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             import camunda.transport : isJobCommandFailureFor, isUnknownJobCommandFailureFor;
             threw = true;
             // A command the handler sent itself is counted by its ledger.
-            const own = job._ledger.terminal;
+            // After a shutdown timeout the job is already counted as
+            // unaccounted: a (cancelled) command failure is not counted again.
+            const own = job._ledger.terminal || ctl.abandonedRun(gen);
             if (isUnknownJobCommandFailureFor(e, jobKeyOf(job)))
             {
                 // The command may have landed (warned once by the client).
@@ -2331,7 +2333,7 @@ version (unittest)
     private string scriptedCommandRun(immutable(int)[] statuses, int settle, Act act, string jobJson,
         out WorkerStats stats, string[string] env = null,
         JobWorkerConfig function(JobWorkerConfig) @safe cfg = null, long shutdownMs = 0,
-        long fixedRetryMs = -1, Clock clock = null)
+        long fixedRetryMs = -1, Clock clock = null, bool awaitHandlers = false)
     {
         import std.conv : to;
         static immutable commands = ["completion", "failure", "error", "failure", "completion", "failure", "failure"];
@@ -2375,6 +2377,20 @@ version (unittest)
         // Give a (wrong) retry or follow-up failJob time to arrive.
         import camunda.safeio : sleepMs;
         sleepMs(300);
+        if (awaitHandlers)
+        {
+            // Wait until every handler thread has left `handlerLoop`, so a
+            // late handler's post-return bookkeeping is in the snapshot.
+            import core.atomic : atomicLoad;
+            auto ctl = worker.control.get;
+            const spawned = ctl.pool.spawned;
+            foreach (_; 0 .. 10_000)
+            {
+                if (atomicLoad(ctl.handlerExits) >= spawned) break;
+                sleepMs(1);
+            }
+            assert(atomicLoad(ctl.handlerExits) >= spawned, "a late handler thread did not exit");
+        }
         stats = worker.stats;
         string summary;
         relay.take(summary);
@@ -4369,7 +4385,7 @@ unittest
         "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "200",
         "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
         "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
-    ], (JobWorkerConfig c) => c.timeoutMs(60_000), 200);
+    ], (JobWorkerConfig c) => c.timeoutMs(60_000), 200, -1, null, true);
     int commands;
     auto rest = summary;
     rest.formattedRead!"%d"(commands);
@@ -4380,5 +4396,7 @@ unittest
     assert(commands >= 3, summary);
     assert(commands <= scriptedCommandsAtReturn + 1,
         format("%s commands at the abandon, then %s", scriptedCommandsAtReturn, summary));
-    assert(s.unaccounted == 1, format("%s", s));
+    // The cancelled command's failure is not counted again once the
+    // handler exits: the job is already unaccounted.
+    assert(s.unaccounted == 1 && s.actionFailures == 0 && s.outcomeUnknown == 0, format("%s", s));
 }
