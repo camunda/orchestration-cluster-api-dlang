@@ -1,3 +1,17 @@
+# [11.0.0-alpha.42](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.41...v11.0.0-alpha.42) (2026-12-14)
+
+
+### Bug Fixes
+
+* **gen:** regenerate artifacts ([a10ea2b](https://github.com/camunda/orchestration-cluster-api-dlang/commit/a10ea2be5e456f06c1d16ef30fddb92a0b2e61d4))
+
+# [11.0.0-alpha.41](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.40...v11.0.0-alpha.41) (2026-12-14)
+
+
+### Bug Fixes
+
+* **api-compat:** key suppressions on the full overload set ([#145](https://github.com/camunda/orchestration-cluster-api-dlang/issues/145)) ([b5c4fd8](https://github.com/camunda/orchestration-cluster-api-dlang/commit/b5c4fd89532e3da8450eedb7053b4fe97c5f9d01)), closes [#72](https://github.com/camunda/orchestration-cluster-api-dlang/issues/72)
+
 # [11.0.0-alpha.40](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.39...v11.0.0-alpha.40) (2026-12-14)
 
 

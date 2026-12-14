@@ -339,9 +339,16 @@ private string signature(JSONValue f)
     return core ~ "|defaults=" ~ mask;
 }
 
+/// Delimiters of the eponymous-member list inside a template signature.
+private enum epoMark = " eponymous{", epoSep = "; ";
+
 /// Signature of a template: each parameter (kind, name, type, specialisation)
 /// plus the constraint, with defaults in a separate `|defaults=` mask so an
 /// added default is compatible and a removed one is not.
+/// The eponymous members' signatures (without their own defaults) are part of
+/// the key: `void f(T)(T x)` and `void f(T)(T[] x)` share parameters and
+/// constraint, and must never compare equal, or overload-set deduplication
+/// would collapse them once one gains a default.
 private string templateSignature(JSONValue t)
 {
     import std.algorithm : among;
@@ -367,7 +374,16 @@ private string templateSignature(JSONValue t)
             ps ~= parts.join(";");
             mask ~= hasDefault ? "1" : "0";
         }
-    return "template:(" ~ ps.join(",") ~ ") if(" ~ str(t, "constraint") ~ ")|defaults=" ~ mask;
+    string[] eponymous;
+    if (auto ms = "members" in t)
+        if (ms.type == JSONType.array)
+            foreach (mm; ms.array)
+                if (str(mm, "name") == str(t, "name"))
+                    eponymous ~= str(mm, "kind") ~ " " ~ withoutDefaults(signature(mm));
+    eponymous.sort();
+    return "template:(" ~ ps.join(",") ~ ") if(" ~ str(t, "constraint") ~ ")"
+        ~ (eponymous.length ? epoMark ~ eponymous.join(epoSep) ~ "}" : "")
+        ~ "|defaults=" ~ mask;
 }
 
 /// `final` / `abstract` on a class declaration. `-X` does not record them, so
@@ -800,6 +816,8 @@ bool overloadCompatible(string old, string neu, bool overridable = false)
             return false; // a default argument was removed
     if (oCore == nCore)
         return true;
+    if (oCore.startsWith("template:") && nCore.startsWith("template:"))
+        return templateCoreCompatible(oCore, nCore);
     string op, orest, np, nrest;
     string[] oa, na;
     if (oCore.startsWith("text:") && nCore.startsWith("text:"))
@@ -832,6 +850,60 @@ bool overloadCompatible(string old, string neu, bool overridable = false)
     return true;
 }
 
+
+/// Template cores (defaults masks already checked): the parameter list and
+/// constraint must match exactly, and the eponymous members must pair one to
+/// one under the function-compatibility rules, so a compatible attribute
+/// change on a member (e.g. added `nothrow`) is not a break.
+private bool templateCoreCompatible(string oCore, string nCore)
+{
+    import std.string : lastIndexOf, split;
+    static void parts(string c, out string head, out string[] members)
+    {
+        const i = c.lastIndexOf(epoMark);
+        if (i < 0 || !c.endsWith("}"))
+        {
+            head = c;
+            return;
+        }
+        head = c[0 .. i];
+        members = c[i + epoMark.length .. $ - 1].split(epoSep);
+    }
+    string oh, nh;
+    string[] om, nm;
+    parts(oCore, oh, om);
+    parts(nCore, nh, nm);
+    // Extra current members are compatible additions (each old member still
+    // needs its own partner); a template without eponymous members must stay
+    // without them, since gaining one changes how the name resolves.
+    if (oh != nh || nm.length < om.length || (om.length == 0) != (nm.length == 0))
+        return false;
+    static bool memberCompatible(string o, string n)
+    {
+        import std.string : indexOf;
+        const oi = o.indexOf(' '), ni = n.indexOf(' ');
+        if (oi < 0 || ni < 0 || o[0 .. oi] != n[0 .. ni])
+            return o == n;
+        return overloadCompatible(o[oi + 1 .. $] ~ "|defaults=", n[ni + 1 .. $] ~ "|defaults=");
+    }
+    return perfectMatch(om.length, nm.length, (size_t a, size_t b) => memberCompatible(om[a], nm[b]));
+}
+
+unittest // eponymous template members compare under the function rules
+{
+    enum h = "template:(kind=type;name=T) if()";
+    const old = h ~ epoMark ~ "function text:void(T x)}|defaults=0";
+    assert(overloadCompatible(old, h ~ epoMark ~ "function text:nothrow void(T x)}|defaults=0"));
+    assert(!overloadCompatible(h ~ epoMark ~ "function text:nothrow void(T x)}|defaults=0", old));
+    assert(!overloadCompatible(old, h ~ epoMark ~ "function text:void(T[] x)}|defaults=0"));
+    // An added eponymous overload is compatible; a removed one is not.
+    const two = h ~ epoMark ~ "function text:void(T x)" ~ epoSep ~ "function text:void(T[] x)}|defaults=0";
+    const three = h ~ epoMark ~ "function text:void(T x)" ~ epoSep ~ "function text:void(T[] x)" ~ epoSep ~ "function text:void(T* x)}|defaults=0";
+    assert(overloadCompatible(two, three));
+    assert(!overloadCompatible(three, two));
+    assert(!overloadCompatible(old, h ~ epoMark ~ "function text:void(T[] x)" ~ epoSep ~ "function text:void(T* x)}|defaults=0"));
+    assert(!overloadCompatible(old, "template:(kind=type;name=U) if()" ~ epoMark ~ "function text:void(T x)}|defaults=0"));
+}
 /// Human-readable form of a signature for messages.
 private string show(string sig)
 {
@@ -843,27 +915,65 @@ private string show(string sig)
 /// Display text of an overload for break messages, with its defaults mask
 /// when any parameter has a default, so removing successive defaults yields
 /// distinct break lines.
-private string label(string sig, const string[string] display)
+private string label(string sig, const string[string] display, bool withId = false)
 {
+    import std.digest.crc : crc32Of;
+    import std.digest : toHexString;
     import std.string : lastIndexOf;
     const mask = sig[sig.lastIndexOf("|defaults=") + 10 .. $];
-    auto base = (sig in display) ? display[sig] : show(sig);
+    string base = (sig in display) ? display[sig] : show(sig);
+    // Display text can be lossy (two signatures may render alike), so the
+    // overload-set lists name each member by a short id of its canonical
+    // signature without defaults: replacing one by another that renders
+    // alike still changes the list and needs a fresh approval.
+    if (withId)
+        base ~= " #" ~ crc32Of(withoutDefaults(sig)).toHexString.idup;
     return mask.canFind('1') ? base ~ " (defaults " ~ mask ~ ")" : base;
 }
 
-/// The canonical (sorted, deduplicated) overload set of `n` for messages.
+/// The canonical (sorted) overload set of `n` for messages: one label per
+/// distinct overload signature. Duplicates are removed by signature, never by
+/// label: two overloads may share a display label, and collapsing them would
+/// make the list's length depend on their defaults masks, so adding a default
+/// to one of them would wrongly invalidate an approval of the full set.
 private string nowList(Sym)(Sym n)
 {
     import std.algorithm : uniq;
     // Visibility and `final` are not part of the signature, so name them
     // here: an approval for a public or overridable replacement must not cover
     // a later protected or final one (see labelKeepsDefaults).
-    auto ls = n.overloads.map!(nv => "`"
+    auto ls = n.overloads.dup.sort.uniq.map!(nv => "`"
             ~ (visRank(n.overloadProtection.get(nv, n.protection)) < 2 ? "protected " : "")
             ~ (!n.overloadOverridable.get(nv, true) && !nv.startsWith("static:") ? "final " : "")
-            ~ label(nv, n.display) ~ "`").array;
+            ~ label(nv, n.display, true) ~ "`").array;
     ls.sort();
-    return ls.length ? ls.uniq.join(", ") : "none";
+    return ls.length ? ls.join(", ") : "none";
+}
+
+unittest // the overload set keeps every member, even ones sharing a label
+{
+    Sym approvedSet, grown, shrunk;
+    approvedSet.protection = grown.protection = shrunk.protection = "public";
+    // Two overloads that display alike (e.g. differing only in attributes).
+    approvedSet.overloads = ["sigA|defaults=0", "sigB|defaults=0", "sigA|defaults=0"];
+    approvedSet.display = ["sigA|defaults=0": "void f(int)", "sigB|defaults=0": "void f(int)"];
+    grown = approvedSet;
+    grown.overloads = ["sigA|defaults=1", "sigB|defaults=0"];
+    grown.display = ["sigA|defaults=1": "void f(int)", "sigB|defaults=0": "void f(int)"];
+    shrunk = approvedSet;
+    shrunk.overloads = ["sigB|defaults=0"];
+    { import std.algorithm : count; assert(nowList(approvedSet).count("`void f(int) #") == 2); }
+    enum p = "v1.0.0 BREAK m.f: function overload `void f(string)` changed or removed; now: ";
+    const approved = p ~ nowList(approvedSet);
+    // A default added to one member while both remain keeps the approval.
+    assert(suppressionCovers(approved, p ~ nowList(grown)));
+    // A member really removed does not.
+    assert(!suppressionCovers(approved, p ~ nowList(shrunk)));
+    // Replacing a member by a distinct one that displays alike does not.
+    Sym swapped = approvedSet;
+    swapped.overloads = ["sigC|defaults=0", "sigB|defaults=0"];
+    swapped.display = ["sigC|defaults=0": "void f(int)", "sigB|defaults=0": "void f(int)"];
+    assert(!suppressionCovers(approved, p ~ nowList(swapped)));
 }
 
 /// The signature without its `|defaults=` mask. Required-member comparison
@@ -937,14 +1047,17 @@ string[] compare(Api old, Api neu)
                 if (!n.overloads.any!compatible)
                     // Name the new overload set too (sorted, with default
                     // masks), so an approval covers this exact before/after
-                    // pair and not a later replacement; see applySuppressions
-                    // for how compatible additions keep it valid.
+                    // pair and not a later replacement. Any added overload
+                    // invalidates the approval; only reordering and the
+                    // default/relaxation rules in applySuppressions keep it.
                     brk(o.path, format("%s overload `%s` changed or removed; now: %s", o.kind,
                             label(ov, o.display), nowList(n)));
                 else if (!n.overloads.any!(nv => compatible(nv)
                         && visRank(n.overloadProtection.get(nv, n.protection)) >= need))
-                    brk(o.path, format("%s overload `%s` visibility narrowed", o.kind,
-                            (ov in o.display) ? o.display[ov] : show(ov)));
+                    // Name the new overload set here too, so an approval
+                    // for this narrowing lapses on any later change to f.
+                    brk(o.path, format("%s overload `%s` visibility narrowed; now: %s", o.kind,
+                            (ov in o.display) ? o.display[ov] : show(ov), nowList(n)));
             }
             break;
         case "template":
@@ -1064,8 +1177,10 @@ string[] parseSuppressions(string text)
 ///
 /// Approvals stay valid across later *compatible* changes, so an approved
 /// break keeps matching after:
-/// - adding or reordering unrelated overloads (`; now: ` list): every
-///   overload the entry names must still exist;
+/// - reordering overloads (`; now: ` list): the entry is keyed on the full
+///   overload set, so every overload it names must still exist and no
+///   overload may be added or removed (any such change to the symbol, e.g.
+///   narrowing one of its overloads, needs a fresh approval);
 /// - adding default arguments to an approved overload: a `(defaults MASK)`
 ///   label matches when it keeps every default the entry recorded;
 /// - relaxing an approved overload: a `protected` or `final` the entry
@@ -1104,7 +1219,14 @@ bool suppressionCovers(string e, string b)
         // replacement: an empty list only matches an empty list.
         if (!want.length)
             return !have.length;
-        return want.all!(w => have.any!(h => labelKeepsDefaults(w, h)));
+        // Key the approval on the whole set: a one-to-one match, so an added,
+        // removed or narrowed overload invalidates it.
+        if (want.length != have.length)
+            return false;
+        // A complete bipartite matching (augmenting paths): a greedy first
+        // match could take the only partner a later label needs.
+        return perfectMatch(want.length, have.length,
+            (size_t w, size_t h) => labelKeepsDefaults(want[w], have[h]));
     }
     if (ei >= 0 || bi >= 0)
         return false;
@@ -1120,6 +1242,32 @@ bool suppressionCovers(string e, string b)
         return want.length == 0 ? true : have.startsWith(want ~ ", ");
     }
     return false;
+}
+
+/// Whether every left node `0 .. n` can be matched to a distinct right node
+/// `0 .. m` along `edge` (Kuhn's augmenting-path algorithm).
+private bool perfectMatch(size_t n, size_t m, scope bool delegate(size_t, size_t) edge)
+{
+    auto owner = new ptrdiff_t[m];
+    owner[] = -1;
+    bool augment(size_t w, bool[] seen)
+    {
+        foreach (h; 0 .. m)
+            if (!seen[h] && edge(w, h))
+            {
+                seen[h] = true;
+                if (owner[h] < 0 || augment(cast(size_t) owner[h], seen))
+                {
+                    owner[h] = w;
+                    return true;
+                }
+            }
+        return false;
+    }
+    foreach (w; 0 .. n)
+        if (!augment(w, new bool[m]))
+            return false;
+    return true;
 }
 
 /// The backtick-quoted items of a `now:` list.
@@ -1193,6 +1341,17 @@ unittest // approvals survive added defaults, but not removed ones
     assert(!suppressionCovers(two, none));
     // A different replacement still needs approval.
     assert(!suppressionCovers(approved, "v1.0.0 BREAK m.f: function overload `void f(int)` changed or removed; now: `void f(long) (defaults 1)`"));
+}
+
+unittest // overload-set approvals use a complete matching, not a greedy one
+{
+    enum p = "v1.0.0 BREAK m.h: function overload `void h(int, int, int)` changed or removed; now: ";
+    enum lbl = "void h(string, int, int) (defaults ";
+    const approved = p ~ "`" ~ lbl ~ "001)`, `" ~ lbl ~ "010)`";
+    // Greedy would pair 001 with 011 and then fail 010; 001->101, 010->011 works.
+    assert(suppressionCovers(approved, p ~ "`" ~ lbl ~ "011)`, `" ~ lbl ~ "101)`"));
+    // A current set that drops an approved default still fails.
+    assert(!suppressionCovers(approved, p ~ "`" ~ lbl ~ "011)`, `" ~ lbl ~ "100)`"));
 }
 
 unittest // approved layout changes survive appended fields only
@@ -1738,6 +1897,25 @@ unittest // successive default removals and template replacements need fresh app
     assert(ok2.length == 0 && rem2.length == 1, t1[0] ~ "\n" ~ t2[0]);
 }
 
+unittest // distinct merged template overloads stay distinct when one gains a default
+{
+    // Same template parameters and no constraint: only the eponymous
+    // function tells them apart.
+    enum base = q{ void f(T)(T x) {} void f(T)(T[] x) {} void f(T)(T* x) {} };
+    auto a = diff(base, q{ void f(T)(T x) {} void f(T)(T[] x) {} });
+    auto b = diff(base, q{ void f(T = int)(T x) {} void f(T)(T[] x) {} });
+    assert(a.length == 2 && b.length == 2, a.join("\n") ~ b.join("\n"));
+    auto approvals = a.map!(x => "v11.0.0 " ~ x).array;
+    string[] rem, ok;
+    applySuppressions(b, approvals, "v11.0.0", rem, ok);
+    assert(rem.length == 0 && ok.length == 2, a.join("\n") ~ "\n" ~ b.join("\n"));
+    // Removing a second overload still invalidates the approval.
+    auto c = diff(base, q{ void f(T = int)(T x) {} });
+    string[] rem2, ok2;
+    applySuppressions(c, approvals, "v11.0.0", rem2, ok2);
+    assert(ok2.length == 0 && rem2.length == c.length, c.join("\n"));
+}
+
 unittest // an approval for a virtual replacement does not cover a final one
 {
     auto a = diff(q{ class C { void f(int x = 0) {} } }, q{ class C { void f(int x) {} } });
@@ -1774,20 +1952,42 @@ unittest // approvals survive relaxed visibility or overridability, not narrowed
             q{ class C { final void f(string) {} } }).length == 0);
 }
 
-unittest // an approval survives compatible overload additions and reordering
+unittest // an approval is keyed on the full overload set: reordering keeps it
 {
-    auto a = diff(q{ void f(int) {} }, q{ void f(string) {} });
-    auto b = diff(q{ void f(int) {} }, q{ void f() {} void f(string) {} });
-    auto c = diff(q{ void f(int) {} }, q{ void f(string) {} void f() {} });
-    assert(a.length == 1 && b.length == 1 && c.length == 1);
-    assert(b[0] == c[0], b[0] ~ "\n" ~ c[0]);
+    auto a = diff(q{ void f(int) {} }, q{ void f() {} void f(string) {} });
+    auto b = diff(q{ void f(int) {} }, q{ void f(string) {} void f() {} });
+    assert(a.length == 1 && b.length == 1);
+    assert(a[0] == b[0], a[0] ~ "\n" ~ b[0]);
     string[] rem, ok;
-    applySuppressions(b ~ c, ["v11.0.0 " ~ a[0]], "v11.0.0", rem, ok);
-    assert(ok.length == 2 && rem.length == 0, rem.join("\n"));
-    // ... but not across targets.
+    applySuppressions(b, ["v11.0.0 " ~ a[0]], "v11.0.0", rem, ok);
+    assert(ok.length == 1 && rem.length == 0, rem.join("\n"));
+    // ... but an added overload changes the set and needs a fresh approval.
+    auto c = diff(q{ void f(int) {} }, q{ void f(string) {} });
+    string[] rem1, ok1;
+    applySuppressions(a, ["v11.0.0 " ~ c[0]], "v11.0.0", rem1, ok1);
+    assert(ok1.length == 0 && rem1.length == 1);
+    // ... and approvals do not cross targets.
     string[] rem2, ok2;
     applySuppressions([a[0] ~ " [x86_64-windows-msvc]"], ["v11.0.0 " ~ a[0] ~ " [other]"], "v11.0.0", rem2, ok2);
     assert(ok2.length == 0);
+}
+
+unittest // narrowing an overload after approval re-requires approval
+{
+    const base = q{ class C { void f(int) {} void f(long) {} void f(double) {} } };
+    // Approved: f(int) replaced, f(double) made protected.
+    auto a = diff(base, q{ class C { void f(string) {} void f(long) {} protected void f(double) {} } });
+    assert(a.length == 2, a.join("\n"));
+    // Later f(long) is narrowed too: every line must need fresh approval.
+    auto b = diff(base, q{ class C { void f(string) {} protected void f(long) {} protected void f(double) {} } });
+    assert(b.length == 3, b.join("\n"));
+    string[] rem, ok;
+    applySuppressions(b, a.map!(x => "v11.0.0 " ~ x).array, "v11.0.0", rem, ok);
+    assert(ok.length == 0 && rem.length == 3, ok.join("\n"));
+    // An unchanged tree keeps the approval.
+    string[] rem2, ok2;
+    applySuppressions(a, a.map!(x => "v11.0.0 " ~ x).array, "v11.0.0", rem2, ok2);
+    assert(ok2.length == 2 && rem2.length == 0);
 }
 
 unittest // a response field made optional/nullable is a break
