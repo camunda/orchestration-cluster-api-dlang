@@ -1499,6 +1499,12 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
 {
     auto c = client.get;
     auto ctl = control.get;
+    // Commands this thread's handlers send stop retrying at this run's
+    // shutdown deadline, even when overlapping activations of a job make
+    // the lease lookup by key ambiguous (#94).
+    import camunda.transport : setThreadRetryCancellation;
+    setThreadRetryCancellation(new RunRetryCancellation(ctl, gen));
+    scope (exit) setThreadRetryCancellation(null);
     version (unittest) import core.atomic : atomicOp;
     version (unittest) scope (exit) atomicOp!"+="(ctl.handlerExits, 1);
     Ticket t;
@@ -2247,6 +2253,8 @@ version (unittest)
                     {
                         if (commands < statuses.length) status = statuses[commands];
                         commands++;
+                        import core.atomic : atomicStore;
+                        atomicStore(scriptedCommandsSeen, commands);
                     }
                     else if (head.canFind("/v2/jobs/1/")) others++;
                     if (head.canFind("/v2/jobs/1/") && body_.canFind(`"jobLeaseToken"`)) tokens++;
@@ -2314,6 +2322,12 @@ version (unittest)
     /// the worker settled, and the worker's stats. `cfg` adjusts the
     /// worker config; `env` adds client settings. `shutdownMs` sets the
     /// shutdown timeout; `fixedRetryMs` fixes the command retry delay.
+    /// Target commands the running `scriptedCommandServer` has received.
+    private shared int scriptedCommandsSeen;
+    /// `scriptedCommandsSeen` when the last `scriptedCommandRun`'s
+    /// `worker.run` returned (after any shutdown timeout's abandon).
+    private int scriptedCommandsAtReturn;
+
     private string scriptedCommandRun(immutable(int)[] statuses, int settle, Act act, string jobJson,
         out WorkerStats stats, string[string] env = null,
         JobWorkerConfig function(JobWorkerConfig) @safe cfg = null, long shutdownMs = 0,
@@ -2348,7 +2362,15 @@ version (unittest)
         worker.config.pollIntervalMs = 10;
         worker.fixedRetryDelayMs = fixedRetryMs;
         auto stopper = spawn(&stopWhenDone, done, relay, worker.control);
+        {
+            import core.atomic : atomicStore;
+            atomicStore(scriptedCommandsSeen, 0);
+        }
         worker.run(&commandHandler, act);
+        {
+            import core.atomic : atomicLoad;
+            scriptedCommandsAtReturn = atomicLoad(scriptedCommandsSeen);
+        }
         stopper.join();
         // Give a (wrong) retry or follow-up failJob time to arrive.
         import camunda.safeio : sleepMs;
@@ -4351,8 +4373,12 @@ unittest
     int commands;
     auto rest = summary;
     rest.formattedRead!"%d"(commands);
-    // About 11 arrive up to the abandon and none in the 300 ms after it;
-    // without the cancellation the retries go on (about 29).
-    assert(commands >= 3 && commands <= 18, summary);
+    // The backoff is fully jittered, so the count up to the abandon varies;
+    // after it (the 300 ms the harness waits), at most the one attempt
+    // already in flight may land. Without the cancellation the retries go
+    // on (about 15 more).
+    assert(commands >= 3, summary);
+    assert(commands <= scriptedCommandsAtReturn + 1,
+        format("%s commands at the abandon, then %s", scriptedCommandsAtReturn, summary));
     assert(s.unaccounted == 1, format("%s", s));
 }

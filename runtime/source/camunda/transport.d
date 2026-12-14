@@ -259,7 +259,18 @@ final class Transport
     {
         return _leaseLock.run({
             if (auto p = jobKey in _leases)
+            {
                 if (p.length == 1) return (*p)[0];
+                // Ambiguous: no token or deadline, but keep a cancellation
+                // hook every activation shares (one run), so overlap does
+                // not lift it (#94). Differing hooks: the handler thread's
+                // own (`setThreadRetryCancellation`) applies.
+                JobLease shared_;
+                shared_.cancel = (*p)[0].cancel;
+                foreach (l; (*p)[1 .. $])
+                    if (l.cancel !is shared_.cancel) shared_.cancel = null;
+                return shared_;
+            }
             return JobLease.init;
         });
     }
@@ -388,6 +399,9 @@ final class Transport
         const key = jobCommandKey(path);
         const kind = jobCommandKind(path);
         const deadline = lease.deadlineMs;
+        // The calling thread's run takes precedence: it is where the
+        // command originates, whatever lease lookup by key found (#94).
+        if (tlsRetryCancellation !is null) lease.cancel = tlsRetryCancellation;
         const commandRetry = lease.hasCommandRetry ? lease.commandRetry : _config.jobCommandRetry;
         const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
         uint attempt;
@@ -810,6 +824,18 @@ struct JobLease
     /// further attempt is sent and the last failure is rethrown. A job
     /// worker cancels at its shutdown deadline (#94).
     RetryCancellation cancel;
+}
+
+// The retry cancellation of the run the current thread handles jobs for.
+private RetryCancellation tlsRetryCancellation;
+
+/// Set (or clear, with `null`) the retry cancellation for job commands sent
+/// from the current thread: it takes precedence over the lease's hook, so a
+/// handler's command stops at its own run's shutdown deadline even when
+/// overlapping activations make the lease lookup ambiguous (#94).
+void setThreadRetryCancellation(RetryCancellation cancel)
+{
+    tlsRetryCancellation = cancel;
 }
 
 /// A cancellation hook for retry loops (see `JobLease.cancel` and
@@ -2024,6 +2050,28 @@ unittest
     assert(t.jobLease("1").token == "new");
     t.forgetJobLease("1", idb);
     assert(t.jobLease("1").token == "");
+}
+
+// #94: an ambiguous lease lookup keeps a cancellation hook both
+// activations share, and drops differing ones.
+unittest
+{
+    static final class C : RetryCancellation { override bool retryCancelled() { return true; } }
+    auto t = new Transport(CamundaOptions.create.withKey("CAMUNDA_AUTH_STRATEGY", "NONE"));
+    scope (exit) t.close();
+    auto c1 = new C, c2 = new C;
+    JobLease a, b, d;
+    a.token = "old"; a.cancel = c1;
+    b.token = "new"; b.cancel = c1;
+    d.token = "other"; d.cancel = c2;
+    const ida = t.registerJobLease("1", a);
+    const idb = t.registerJobLease("1", b);
+    auto l = t.jobLease("1");
+    assert(l.token == "" && l.cancel is c1, "same run: the hook survives overlap");
+    t.registerJobLease("1", d);
+    assert(t.jobLease("1").cancel is null, "differing runs: no borrowed hook");
+    t.forgetJobLease("1", ida);
+    t.forgetJobLease("1", idb);
 }
 
 // #84: a handler that catches one job command failure and later hits
