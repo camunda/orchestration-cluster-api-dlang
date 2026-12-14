@@ -342,6 +342,10 @@ private string signature(JSONValue f)
 /// Signature of a template: each parameter (kind, name, type, specialisation)
 /// plus the constraint, with defaults in a separate `|defaults=` mask so an
 /// added default is compatible and a removed one is not.
+/// The eponymous members' signatures (without their own defaults) are part of
+/// the key: `void f(T)(T x)` and `void f(T)(T[] x)` share parameters and
+/// constraint, and must never compare equal, or overload-set deduplication
+/// would collapse them once one gains a default.
 private string templateSignature(JSONValue t)
 {
     import std.algorithm : among;
@@ -367,7 +371,16 @@ private string templateSignature(JSONValue t)
             ps ~= parts.join(";");
             mask ~= hasDefault ? "1" : "0";
         }
-    return "template:(" ~ ps.join(",") ~ ") if(" ~ str(t, "constraint") ~ ")|defaults=" ~ mask;
+    string[] eponymous;
+    if (auto ms = "members" in t)
+        if (ms.type == JSONType.array)
+            foreach (mm; ms.array)
+                if (str(mm, "name") == str(t, "name"))
+                    eponymous ~= str(mm, "kind") ~ " " ~ withoutDefaults(signature(mm));
+    eponymous.sort();
+    return "template:(" ~ ps.join(",") ~ ") if(" ~ str(t, "constraint") ~ ")"
+        ~ (eponymous.length ? " {" ~ eponymous.join("; ") ~ "}" : "")
+        ~ "|defaults=" ~ mask;
 }
 
 /// `final` / `abstract` on a class declaration. `-X` does not record them, so
@@ -1810,6 +1823,25 @@ unittest // successive default removals and template replacements need fresh app
     string[] rem2, ok2;
     applySuppressions(t2, ["v11.0.0 " ~ t1[0]], "v11.0.0", rem2, ok2);
     assert(ok2.length == 0 && rem2.length == 1, t1[0] ~ "\n" ~ t2[0]);
+}
+
+unittest // distinct merged template overloads stay distinct when one gains a default
+{
+    // Same template parameters and no constraint: only the eponymous
+    // function tells them apart.
+    enum base = q{ void f(T)(T x) {} void f(T)(T[] x) {} void f(T)(T* x) {} };
+    auto a = diff(base, q{ void f(T)(T x) {} void f(T)(T[] x) {} });
+    auto b = diff(base, q{ void f(T = int)(T x) {} void f(T)(T[] x) {} });
+    assert(a.length == 2 && b.length == 2, a.join("\n") ~ b.join("\n"));
+    auto approvals = a.map!(x => "v11.0.0 " ~ x).array;
+    string[] rem, ok;
+    applySuppressions(b, approvals, "v11.0.0", rem, ok);
+    assert(rem.length == 0 && ok.length == 2, a.join("\n") ~ "\n" ~ b.join("\n"));
+    // Removing a second overload still invalidates the approval.
+    auto c = diff(base, q{ void f(T = int)(T x) {} });
+    string[] rem2, ok2;
+    applySuppressions(c, approvals, "v11.0.0", rem2, ok2);
+    assert(ok2.length == 0 && rem2.length == c.length, c.join("\n"));
 }
 
 unittest // an approval for a virtual replacement does not cover a final one
