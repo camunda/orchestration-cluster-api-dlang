@@ -224,7 +224,11 @@ jobs:
   notify-release-failure:
     needs: [test, security-gate, release]
     if: ${{ always() && contains(needs.*.result, 'failure') }}
-    permissions: {}
+    # Read the run's jobs and logs, and check out sdk-infra's message builder,
+    # so the Slack message says what failed.
+    permissions:
+      actions: read
+      contents: read
     uses: camunda/sdk-infra/.github/workflows/sdk-slack-notify.yml@v1
     with:
       repo-name: orchestration-cluster-api-dlang
