@@ -956,6 +956,7 @@ final class JobWorker
                     activationTag, true, timeout);
                 activating = true;
             }
+            // a submit that throws (the engine is closed) counts as a failed activation and is retried after the backoff
             catch (Exception e) activationFailed();
         }
         void activated(HttpResult r)
@@ -1617,6 +1618,7 @@ private bool reportCommandFailure(string path, Exception e, bool warn)
     if (warn)
     {
         try stdErr.writeln(msg);
+        // stderr is closed or full: the warning is dropped, and the command path goes on
         catch (Exception) {}
     }
     return isUnknownOutcome(e);
@@ -1635,11 +1637,13 @@ private struct Drained
 /// ditto
 private Drained drainAccounting(long held, size_t sent, size_t waiting) pure nothrow @nogc
 {
+    import std.algorithm.comparison : max;
+
     Drained d;
     d.unknown = cast(long) sent;
     d.notApplied = cast(long) waiting;
     const commands = d.unknown + d.notApplied;
-    d.unaccounted = held > commands ? held - commands : 0;
+    d.unaccounted = max(held - commands, 0L);
     return d;
 }
 
@@ -1687,6 +1691,7 @@ private void reportAbandonedCommand(string path, bool sent, bool warn)
         ? "camunda worker: WARN shutdown timeout with the command in flight; outcome unknown, the job may have completed, otherwise it will time out and be re-activated: POST " ~ path
         : "camunda worker: WARN shutdown timeout before the command's retry; not applied, the job will time out and be re-activated: POST " ~ path;
     try stdErr.writeln(msg);
+    // stderr is closed or full: the warning is dropped, and the command path goes on
     catch (Exception) {}
 }
 
@@ -1723,6 +1728,7 @@ private void reportSkippedCommand(string jobKey, JobAction.Kind sent, bool threw
 {
     import camunda.safeio : stdErr;
     try stdErr.writeln(skippedCommandMessage(jobKey, sent, threw));
+    // stderr is closed or full: the warning is dropped, and the command path goes on
     catch (Exception) {}
 }
 
@@ -2288,6 +2294,7 @@ version (unittest)
             // The handler settles the job through `Job` and swallows a
             // failure: its ledger alone decides what is counted.
             try job.fail("nope");
+            // swallowed on purpose (see above)
             catch (Exception) {}
             return JobAction.leave();
         }
@@ -2604,6 +2611,7 @@ version (unittest)
     private JobAction rejectedCompleteThenFail(Job job, int unused)
     {
         try job.complete();
+        // the rejected complete falls back to fail, which is what this handler tests
         catch (Exception e) job.fail("complete rejected", 0);
         return JobAction.complete();
     }
@@ -2612,6 +2620,7 @@ version (unittest)
     {
         job.complete();
         try job.fail("late", 0);
+        // fail after complete is refused; this handler checks that the refusal changes nothing
         catch (Exception e) {}
         return JobAction.complete();
     }

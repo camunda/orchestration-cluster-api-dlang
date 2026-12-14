@@ -347,10 +347,12 @@ void jobCommandLog(LogLevel configured, LogLevel level, string msg) nothrow
     string line;
     // Escape control characters: messages carry server-supplied job keys.
     try line = "camunda: " ~ (cast(string) level).toUpper ~ " " ~ escapeControl(msg);
+    // the line could not be built: drop it, this log never throws
     catch (Exception) return;
     if (captureJobCommandLog) jobCommandLogLines ~= line;
     import camunda.safeio : stdErr;
     try stdErr.writeln(line);
+    // stderr is closed or full: the line is dropped, this log never throws
     catch (Exception) {}
 }
 

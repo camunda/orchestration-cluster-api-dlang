@@ -100,11 +100,13 @@ private extern (C) int onPrereq(void* data, char* primaryIp, char* localIp, int 
     {
         import core.atomic : atomicLoad;
         import camunda.safeio : sleepMs;
+        // test-only delay: a failed sleep only shortens it
         if (const d = atomicLoad(prereqDelayMs)) try sleepMs(d); catch (Exception) {}
     }
     auto t = cast(Transfer) data;
     bool late = true; // fail closed: a clock that can't be read means "too late"
     try late = t.sub.sendDeadlinePassed(monoNowMs);
+    // `late` stays true: a clock that can't be read fails closed
     catch (Exception) {}
     if (!late) return 0; // CURL_PREREQFUNC_OK
     t.sendDeadlineHit = true;
@@ -239,6 +241,7 @@ private void deliver(ref Submission s, HttpResult r)
 {
     r.tag = s.tag;
     try s.sink.get.deliver(r);
+    // HttpSink.deliver must not throw; one that does must not stop this thread
     catch (Exception) {}
 }
 

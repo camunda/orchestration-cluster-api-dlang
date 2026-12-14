@@ -62,6 +62,7 @@ long jsonValueLong(const JSONValue v)
     {
         import std.conv : to;
         try return v.str.to!long;
+        // a string that is not a number reads as 0, like any other non-numeric value
         catch (Exception) return 0;
     }
     return 0;
@@ -76,6 +77,7 @@ double jsonValueDouble(const JSONValue v)
     {
         import std.conv : to;
         try return v.str.to!double;
+        // a string that is not a number reads as 0, like any other non-numeric value
         catch (Exception) return 0;
     }
     return 0;

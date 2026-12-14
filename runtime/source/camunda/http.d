@@ -857,6 +857,7 @@ final class HttpEngine
         auto self = this;
         exitStop = stopAtExit(() nothrow @safe {
             try self.close();
+            // runs at runtime exit, where nothing can report a failure; closing is best-effort
             catch (Exception) {}
         });
     }
@@ -875,6 +876,7 @@ final class HttpEngine
     private static void deliverQuietly(ref Submission s, HttpResult r)
     {
         try s.sink.get.deliver(r);
+        // HttpSink.deliver must not throw; one that does must not stop this thread
         catch (Exception) {}
     }
 
@@ -995,6 +997,7 @@ final class HttpEngine
                 }
                 e.counted(0);
                 try s.sink.get.deliver(r);
+                // HttpSink.deliver must not throw; one that does must not stop this thread
                 catch (Exception) {}
             }
         }
@@ -1046,6 +1049,7 @@ final class HttpEngine
                 foreach (ref s; expired)
                 {
                     try s.sink.get.deliver(closing ? closedResult(s) : queuedTimeout(s));
+                    // HttpSink.deliver must not throw; one that does must not stop this thread
                     catch (Exception) {}
                 }
                 if (stop) return;

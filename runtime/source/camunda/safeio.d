@@ -186,7 +186,7 @@ T liveSingleton(T)() @trusted
 // The "E profile" (as in nano-coder-d): threads start only through `spawn`,
 // which takes a plain `function` (no hidden closure context) and sendable
 // arguments; threads talk through `Chan`s of sendable values or `Locked`
-// state. check-safe.sh bans `new Thread` and `__gshared` outside this module,
+// state. The Safer D check bans `new Thread` and `__gshared` outside this module,
 // so data shared between threads is visible in the types.
 
 import core.sync.condition : Condition;
@@ -444,10 +444,12 @@ private void endedDaemons(Thread self, bool detach = false) @trusted nothrow
             detached = still;
         }
     }
+    // only taking the lock can throw; then nothing is reaped, and the threads stay listed for the next call
     catch (Exception) {}
     foreach (t; reap)
     {
         try t.join(false);
+        // the thread has already ended; a failed join only skips waiting for its exit
         catch (Exception) {}
     }
     import core.atomic : atomicOp;
@@ -791,6 +793,7 @@ private size_t exitStopRegistry(void delegate() nothrow @safe stop, size_t id,
         foreach (s; exitStops.byValue) taken ~= s;
         exitStops = null;
     }
+    // only taking the lock can throw; then nothing is registered or taken, and no stop runs
     catch (Exception) {}
     return 0;
 }
