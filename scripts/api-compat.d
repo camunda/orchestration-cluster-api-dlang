@@ -937,8 +937,9 @@ string[] compare(Api old, Api neu)
                 if (!n.overloads.any!compatible)
                     // Name the new overload set too (sorted, with default
                     // masks), so an approval covers this exact before/after
-                    // pair and not a later replacement; see applySuppressions
-                    // for how compatible additions keep it valid.
+                    // pair and not a later replacement. Any added overload
+                    // invalidates the approval; only reordering and the
+                    // default/relaxation rules in applySuppressions keep it.
                     brk(o.path, format("%s overload `%s` changed or removed; now: %s", o.kind,
                             label(ov, o.display), nowList(n)));
                 else if (!n.overloads.any!(nv => compatible(nv)
