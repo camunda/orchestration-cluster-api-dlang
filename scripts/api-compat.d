@@ -1113,20 +1113,10 @@ bool suppressionCovers(string e, string b)
         // removed or narrowed overload invalidates it.
         if (want.length != have.length)
             return false;
-        auto used = new bool[have.length];
-        foreach (w; want)
-        {
-            bool found;
-            foreach (i, h; have)
-                if (!used[i] && labelKeepsDefaults(w, h))
-                {
-                    used[i] = found = true;
-                    break;
-                }
-            if (!found)
-                return false;
-        }
-        return true;
+        // A complete bipartite matching (augmenting paths): a greedy first
+        // match could take the only partner a later label needs.
+        return perfectMatch(want.length, have.length,
+            (size_t w, size_t h) => labelKeepsDefaults(want[w], have[h]));
     }
     if (ei >= 0 || bi >= 0)
         return false;
@@ -1142,6 +1132,32 @@ bool suppressionCovers(string e, string b)
         return want.length == 0 ? true : have.startsWith(want ~ ", ");
     }
     return false;
+}
+
+/// Whether every left node `0 .. n` can be matched to a distinct right node
+/// `0 .. m` along `edge` (Kuhn's augmenting-path algorithm).
+private bool perfectMatch(size_t n, size_t m, scope bool delegate(size_t, size_t) edge)
+{
+    auto owner = new ptrdiff_t[m];
+    owner[] = -1;
+    bool augment(size_t w, bool[] seen)
+    {
+        foreach (h; 0 .. m)
+            if (!seen[h] && edge(w, h))
+            {
+                seen[h] = true;
+                if (owner[h] < 0 || augment(cast(size_t) owner[h], seen))
+                {
+                    owner[h] = w;
+                    return true;
+                }
+            }
+        return false;
+    }
+    foreach (w; 0 .. n)
+        if (!augment(w, new bool[m]))
+            return false;
+    return true;
 }
 
 /// The backtick-quoted items of a `now:` list.
@@ -1215,6 +1231,17 @@ unittest // approvals survive added defaults, but not removed ones
     assert(!suppressionCovers(two, none));
     // A different replacement still needs approval.
     assert(!suppressionCovers(approved, "v1.0.0 BREAK m.f: function overload `void f(int)` changed or removed; now: `void f(long) (defaults 1)`"));
+}
+
+unittest // overload-set approvals use a complete matching, not a greedy one
+{
+    enum p = "v1.0.0 BREAK m.h: function overload `void h(int, int, int)` changed or removed; now: ";
+    enum lbl = "void h(string, int, int) (defaults ";
+    const approved = p ~ "`" ~ lbl ~ "001)`, `" ~ lbl ~ "010)`";
+    // Greedy would pair 001 with 011 and then fail 010; 001->101, 010->011 works.
+    assert(suppressionCovers(approved, p ~ "`" ~ lbl ~ "011)`, `" ~ lbl ~ "101)`"));
+    // A current set that drops an approved default still fails.
+    assert(!suppressionCovers(approved, p ~ "`" ~ lbl ~ "011)`, `" ~ lbl ~ "100)`"));
 }
 
 unittest // approved layout changes survive appended fields only
