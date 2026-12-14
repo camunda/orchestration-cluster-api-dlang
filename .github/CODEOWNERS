@@ -6,4 +6,5 @@
 /scripts/check-safe.sh @jwulf
 /scripts/trusted-budget @jwulf
 /scripts/trusted-budget-safeio @jwulf
+/safer-d.json @jwulf
 /dub.json @jwulf

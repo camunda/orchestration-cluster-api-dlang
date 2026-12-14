@@ -65,7 +65,7 @@ around them here:
 | `scripts/sync-readme-snippets.d` | Injects `examples/*.d` region snippets into `README.md`. `--check` is the CI gate. |
 | `docs/` | **Generated.** `api-reference.md` and `semantic-types.md`. Never hand-edit. |
 | `scripts/api-compat.d` | Public-API compatibility checker (`ldc2 -X` based). `scripts/api-compat-release.sh` is its release gate. |
-| `scripts/check-safe.sh` | `@safe` / `@trusted` / isolation ratchet. Runs as a dub `preBuildCommands` hook. |
+| `safer-d.json` | Config for the shared [Safer D](https://github.com/camunda/safer-d) checker (`dub run -q "safer-d:check@~>2.0"`): sources, io modules, budgets and the project rules. The checker runs as a dub `preBuildCommands` hook. |
 | `external-spec/bundled/` | Bundled OpenAPI spec + `spec-metadata.json`, written by `npm run bundle:spec`. Committed generator inputs. |
 | `examples/` | Compilable usage examples. `examples/readme.d` hosts region-tagged snippets for the README. |
 
@@ -102,7 +102,7 @@ The configuration table is injected by `make config-reference`.
 
 ```bash
 make test        # dub test
-make lint        # check-safe.sh + D-Scanner
+make lint        # safer-d checker + D-Scanner
 make examples    # type-check every examples/*.d
 make sync-readme-check
 make config-reference-check
@@ -148,10 +148,25 @@ the API calls.
 
 All code is `@safe`. Every module starts with `@safe:`. Calls the compiler
 cannot check live in small `@trusted` functions (shared ones in `safeio.d`).
-`scripts/check-safe.sh` fails the build on a module without `@safe:`, a
-`@system:`/`@trusted:` label, `@system` outside `extern (C)`, a `@trusted`
-without a comment above it saying why it is safe, or more `@trusted` than the
-budgets allow.
+The [Safer D](https://github.com/camunda/safer-d) checker (`safer-d.json`,
+rules SD001–SD024) fails the build on a module without `@safe:`, a
+`@system:`/`@trusted:` label, `@system` outside an `extern (C)` declaration
+(`wincrypt.d`'s `extern (Windows)` prototypes are allowed), a `@trusted` or
+`assumeIsolated` without a comment above it saying why it is safe, a
+`catch (Exception)` that swallows without a `//` reason, or a count over its
+budget (`@trusted`, casts, catches, classes, null checks). Budgets only go
+down: when a count drops, lower it with
+`dub run -q "safer-d:check@~>2.0" -- --ratchet`.
+
+The io modules (`ioModules`: `safeio.d`, `http.d`, `curlio.d`, `winhttp.d`,
+`wincrypt.d`) hold the reviewed escapes to C and the OS, and have their own
+`@trusted` budget. Threads, `__gshared` and unions stay in `safeio.d` (SD007,
+SD008, and project rule P002 for the other io modules): start threads with
+`safeio.spawn`/`spawnDaemon`, use `shared` with `Locked`/atomics, or
+`std.sumtype`. Project rule P001 keeps TLS versions, groups, curves and cipher
+suites unpinned (README "Post-quantum TLS"); it matches the CURLOPT, OpenSSL
+and WinHTTP names and their numeric values, also with D digit separators, but
+not computed spellings, so review stays the backstop.
 
 The build uses `-preview=dip1000` and `-preview=nosharedaccess` and requires
 LDC 1.43 or later (dub rejects DMD and GDC). Release builds keep

@@ -37,7 +37,7 @@
     }
   },
   "preBuildCommands": [
-    "\"$PACKAGE_DIR/scripts/check-safe.sh\""
+    "dub run -q \"safer-d:check@~>2.0\" -- --root \"$PACKAGE_DIR\""
   ],
   "subPackages": [
     {
@@ -90,7 +90,7 @@
         }
       },
       "preBuildCommands": [
-        "\"$PACKAGE_DIR/scripts/check-safe.sh\""
+        "dub run -q \"safer-d:check@~>2.0\" -- --root \"$PACKAGE_DIR\""
       ]
     },
     {
@@ -131,7 +131,7 @@
         }
       },
       "preBuildCommands": [
-        "\"$PACKAGE_DIR/scripts/check-safe.sh\""
+        "dub run -q \"safer-d:check@~>2.0\" -- --root \"$PACKAGE_DIR\""
       ]
     }
   ]

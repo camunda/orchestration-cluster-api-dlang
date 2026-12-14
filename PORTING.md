@@ -70,6 +70,6 @@ Same contract as `nano-coder-d`:
 - Every module starts with `@safe:`
 - `-preview=dip1000 -preview=nosharedaccess`
 - Release keeps `-boundscheck=on`
-- `scripts/check-safe.sh` ratchets `@trusted` (`scripts/trusted-budget`,
-  `scripts/trusted-budget-safeio`) and forbids `__gshared` / `union` /
-  raw threads outside `safeio.d`
+- The Safer D checker (`safer-d.json`) budgets `@trusted` (outside and inside
+  the io modules) and forbids `__gshared` / `union` / raw threads outside
+  `safeio.d`

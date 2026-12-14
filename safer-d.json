@@ -1,0 +1,30 @@
+{
+  "sources": ["source", "runtime/source", "openapi/source"],
+  "ioModules": ["runtime/source/camunda/safeio.d", "runtime/source/camunda/http.d", "runtime/source/camunda/curlio.d", "runtime/source/camunda/winhttp.d", "runtime/source/camunda/wincrypt.d"],
+  "testFiles": ["*_test.d", "tlstest.d", "tests.d"],
+  "allow": {
+    "SD003": ["runtime/source/camunda/wincrypt.d"],
+    "SD020": ["source/camunda/generated"]
+  },
+  "projectRules": [
+    { "id": "P001", "kind": "ban", "pattern": "CurlOption\\.(proxy_)?(ssl_cipher_list|tls13_ciphers|ssl_ec_curves|sslversion)\\b|CURLOPT_(PROXY_)?(SSL_CIPHER_LIST|TLS13_CIPHERS|SSL_EC_CURVES|SSLVERSION)\\b|\\bCURL_SSLVERSION_[A-Za-z0-9_]+\\b|\\b(2_*6_*2_*1_*4_*4|3_*2_*7_*6_*8_*0|3_*9_*3_*2_*1_*6)\\b|\\b(WINHTTP_OPTION_SECURE_PROTOCOLS|WINHTTP_FLAG_SECURE_PROTOCOL_[A-Z0-9_]+|SCH_CREDENTIALS|TLS_PARAMETERS|SSL_(CTX_)?set1_(groups|curves)(_list)?|SSL_(CTX_)?set_(cipher_list|ciphersuites|min_proto_version|max_proto_version)|SSL_OP_NO_TLSv1(_[0-3])?|TLS1(_[0-3])?_VERSION)\\b|\\b(1_*0_*0_*8_*3|1_*0_*2_*7_*6|1_*0_*2_*9_*8|1_*0_*2_*5_*9|1_*0_*2_*7_*7)\\b", "testFiles": true,
+      "message": "SDK code must not pin TLS versions, key-exchange groups, curves or cipher suites: it would disable post-quantum key exchange (README \"Post-quantum TLS\")" },
+    { "id": "P002", "kind": "ban", "pattern": "\\bnew Thread\\b|\\bisDaemon\\b|\\bstd\\.concurrency\\b|\\b__gshared\\b|(^|[^A-Za-z0-9_])union\\b",
+      "only": ["runtime/source/camunda/http.d", "runtime/source/camunda/curlio.d", "runtime/source/camunda/winhttp.d", "runtime/source/camunda/wincrypt.d"],
+      "message": "threads, `__gshared` and unions stay in safeio.d: start threads with camunda.safeio.spawn/spawnDaemon, use `shared` with Locked/atomics, or std.sumtype" }
+  ],
+  "budgets": {
+    "cast": 109,
+    "catch": 77,
+    "class": 26,
+    "class-null": 33,
+    "isolation": 1,
+    "null-local": 3,
+    "nullable": 2,
+    "nullable-mark": 0,
+    "pure-throw": 0,
+    "subtraction": 0,
+    "trusted": 3,
+    "trusted-io": 58
+  }
+}
