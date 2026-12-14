@@ -943,8 +943,10 @@ string[] compare(Api old, Api neu)
                             label(ov, o.display), nowList(n)));
                 else if (!n.overloads.any!(nv => compatible(nv)
                         && visRank(n.overloadProtection.get(nv, n.protection)) >= need))
-                    brk(o.path, format("%s overload `%s` visibility narrowed", o.kind,
-                            (ov in o.display) ? o.display[ov] : show(ov)));
+                    // Name the new overload set here too, so an approval
+                    // for this narrowing lapses on any later change to f.
+                    brk(o.path, format("%s overload `%s` visibility narrowed; now: %s", o.kind,
+                            (ov in o.display) ? o.display[ov] : show(ov), nowList(n)));
             }
             break;
         case "template":
@@ -1064,8 +1066,10 @@ string[] parseSuppressions(string text)
 ///
 /// Approvals stay valid across later *compatible* changes, so an approved
 /// break keeps matching after:
-/// - adding or reordering unrelated overloads (`; now: ` list): every
-///   overload the entry names must still exist;
+/// - reordering overloads (`; now: ` list): the entry is keyed on the full
+///   overload set, so every overload it names must still exist and no
+///   overload may be added or removed (any such change to the symbol, e.g.
+///   narrowing one of its overloads, needs a fresh approval);
 /// - adding default arguments to an approved overload: a `(defaults MASK)`
 ///   label matches when it keeps every default the entry recorded;
 /// - relaxing an approved overload: a `protected` or `final` the entry
@@ -1104,7 +1108,24 @@ bool suppressionCovers(string e, string b)
         // replacement: an empty list only matches an empty list.
         if (!want.length)
             return !have.length;
-        return want.all!(w => have.any!(h => labelKeepsDefaults(w, h)));
+        // Key the approval on the whole set: a one-to-one match, so an added,
+        // removed or narrowed overload invalidates it.
+        if (want.length != have.length)
+            return false;
+        auto used = new bool[have.length];
+        foreach (w; want)
+        {
+            bool found;
+            foreach (i, h; have)
+                if (!used[i] && labelKeepsDefaults(w, h))
+                {
+                    used[i] = found = true;
+                    break;
+                }
+            if (!found)
+                return false;
+        }
+        return true;
     }
     if (ei >= 0 || bi >= 0)
         return false;
@@ -1774,20 +1795,42 @@ unittest // approvals survive relaxed visibility or overridability, not narrowed
             q{ class C { final void f(string) {} } }).length == 0);
 }
 
-unittest // an approval survives compatible overload additions and reordering
+unittest // an approval is keyed on the full overload set: reordering keeps it
 {
-    auto a = diff(q{ void f(int) {} }, q{ void f(string) {} });
-    auto b = diff(q{ void f(int) {} }, q{ void f() {} void f(string) {} });
-    auto c = diff(q{ void f(int) {} }, q{ void f(string) {} void f() {} });
-    assert(a.length == 1 && b.length == 1 && c.length == 1);
-    assert(b[0] == c[0], b[0] ~ "\n" ~ c[0]);
+    auto a = diff(q{ void f(int) {} }, q{ void f() {} void f(string) {} });
+    auto b = diff(q{ void f(int) {} }, q{ void f(string) {} void f() {} });
+    assert(a.length == 1 && b.length == 1);
+    assert(a[0] == b[0], a[0] ~ "\n" ~ b[0]);
     string[] rem, ok;
-    applySuppressions(b ~ c, ["v11.0.0 " ~ a[0]], "v11.0.0", rem, ok);
-    assert(ok.length == 2 && rem.length == 0, rem.join("\n"));
-    // ... but not across targets.
+    applySuppressions(b, ["v11.0.0 " ~ a[0]], "v11.0.0", rem, ok);
+    assert(ok.length == 1 && rem.length == 0, rem.join("\n"));
+    // ... but an added overload changes the set and needs a fresh approval.
+    auto c = diff(q{ void f(int) {} }, q{ void f(string) {} });
+    string[] rem1, ok1;
+    applySuppressions(a, ["v11.0.0 " ~ c[0]], "v11.0.0", rem1, ok1);
+    assert(ok1.length == 0 && rem1.length == 1);
+    // ... and approvals do not cross targets.
     string[] rem2, ok2;
     applySuppressions([a[0] ~ " [x86_64-windows-msvc]"], ["v11.0.0 " ~ a[0] ~ " [other]"], "v11.0.0", rem2, ok2);
     assert(ok2.length == 0);
+}
+
+unittest // narrowing an overload after approval re-requires approval
+{
+    const base = q{ class C { void f(int) {} void f(long) {} void f(double) {} } };
+    // Approved: f(int) replaced, f(double) made protected.
+    auto a = diff(base, q{ class C { void f(string) {} void f(long) {} protected void f(double) {} } });
+    assert(a.length == 2, a.join("\n"));
+    // Later f(long) is narrowed too: every line must need fresh approval.
+    auto b = diff(base, q{ class C { void f(string) {} protected void f(long) {} protected void f(double) {} } });
+    assert(b.length == 3, b.join("\n"));
+    string[] rem, ok;
+    applySuppressions(b, a.map!(x => "v11.0.0 " ~ x).array, "v11.0.0", rem, ok);
+    assert(ok.length == 0 && rem.length == 3, ok.join("\n"));
+    // An unchanged tree keeps the approval.
+    string[] rem2, ok2;
+    applySuppressions(a, a.map!(x => "v11.0.0 " ~ x).array, "v11.0.0", rem2, ok2);
+    assert(ok2.length == 2 && rem2.length == 0);
 }
 
 unittest // a response field made optional/nullable is a break

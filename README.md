@@ -715,8 +715,9 @@ parameter defaults), are not breaks.
 - **Intended breaks:** copy the `<baseline tag> BREAK ...` lines into
   `api-compat-suppressions.txt` (without the ` [<target>]` suffix the entry
   covers every target; the tag limits the approval to that baseline release,
-  and a changed signature names its new overloads, so a later different
-  change needs a new entry). Both the PR check and the release gate skip listed
+  and a changed or narrowed overload names the symbol's full new overload
+  set, so any later change to that set, such as an added or narrowed
+  overload, needs a new entry). Both the PR check and the release gate skip listed
   breaks and print them as `APPROVED`. A PR that changes the file needs the
   `breaking-change-approved` label. As a last resort, run the Publish
   workflow manually with `api_break_approved`.
