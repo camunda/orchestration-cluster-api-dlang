@@ -472,7 +472,6 @@ struct Job
     }
 }
 
-/// The commands a handler sent for one activated job.
 /// Cancels transport retries of the commands of one run's jobs once that
 /// run was abandoned at its shutdown timeout (#94): such a job is already
 /// counted as unaccounted and no dispatcher is left to settle it.
@@ -484,6 +483,7 @@ private final class RunRetryCancellation : RetryCancellation
     override bool retryCancelled() { return ctl.abandonedRun(gen); }
 }
 
+/// The commands a handler sent for one activated job.
 private final class CommandLedger
 {
     JobAction.Kind kind;   /// the terminal command that counts
@@ -4331,4 +4331,28 @@ unittest
     check(Job.lastSettled, "JobCompletionRequest", "Job.complete");
     assertThrown!CamundaException(job.complete(vars, result));
     assert(Job.lastSettled.hasResult && Job.lastSettled.variables == vars);
+}
+
+// #94: the worker wires the run's retry cancellation into each job's lease.
+// A handler's own completeJob keeps getting 503s; stop() then runs into the
+// shutdown timeout, and the transport sends no retry after the abandon.
+unittest
+{
+    import std.conv : to;
+    import std.format : format, formattedRead;
+    WorkerStats s;
+    immutable(int)[] script;
+    foreach (_; 0 .. 200) script ~= 503;
+    auto summary = scriptedCommandRun(script, 3, Act.clientComplete, plainJob, s, [
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "200",
+        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
+    ], (JobWorkerConfig c) => c.timeoutMs(60_000), 200);
+    int commands;
+    auto rest = summary;
+    rest.formattedRead!"%d"(commands);
+    // About 11 arrive up to the abandon and none in the 300 ms after it;
+    // without the cancellation the retries go on (about 29).
+    assert(commands >= 3 && commands <= 18, summary);
+    assert(s.unaccounted == 1, format("%s", s));
 }
