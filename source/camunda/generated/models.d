@@ -11013,7 +11013,7 @@ struct ClusterRestoreAwaitModeChangeOperation
     }
 
 }
-/// A restore operation that applies to a broker as a whole, such as the one that updates its incarnation number.
+/// A restore operation that applies to a broker as a whole: updating its incarnation number, initializing its schema, or updating its routing state.
 struct ClusterRestoreBrokerOperation
 {
     JSONValue raw;
@@ -24877,15 +24877,6 @@ struct ProcessDefinitionFilter
         return this;
     }
 
-    /// Whether to only return the latest version of each process definition. When using this filter, pagination functionality is limited, you can only paginate forward using `after` and `limit`. The response contains no `startCursor` in the `page`, and requests ignore the `from` and `before` in the `page`. When using this filter, sorting is limited to `processDefinitionId` and `tenantId` fields only.
-    bool has_isLatestVersion() const { return jsonHas(raw, "isLatestVersion"); }
-    bool isLatestVersion() const { return jsonGetBool(raw, "isLatestVersion"); }
-    ref ProcessDefinitionFilter isLatestVersion(bool value) return
-    {
-        jsonSet(raw, "isLatestVersion", JSONValue(value));
-        return this;
-    }
-
     /// Resource name of this process definition.
     bool has_resourceName() const { return jsonHas(raw, "resourceName"); }
     string resourceName() const { return jsonGetString(raw, "resourceName"); }
@@ -24953,6 +24944,125 @@ struct ProcessDefinitionFilter
     bool has_state() const { return jsonHas(raw, "state"); }
     string state() const { return jsonGetString(raw, "state"); }
     ref ProcessDefinitionFilter state(string value) return
+    {
+        jsonSet(raw, "state", JSONValue(value));
+        return this;
+    }
+
+    /// Whether to only return the latest version of each process definition. When using this filter, pagination functionality is limited, you can only paginate forward using `after` and `limit`. The response contains no `startCursor` in the `page`, and requests ignore the `from` and `before` in the `page`. When using this filter, sorting is limited to `processDefinitionId` and `tenantId` fields only.
+    bool has_isLatestVersion() const { return jsonHas(raw, "isLatestVersion"); }
+    bool isLatestVersion() const { return jsonGetBool(raw, "isLatestVersion"); }
+    ref ProcessDefinitionFilter isLatestVersion(bool value) return
+    {
+        jsonSet(raw, "isLatestVersion", JSONValue(value));
+        return this;
+    }
+
+    /// Defines a list of alternative filter groups combined using OR logic. Each object in the array is evaluated independently, and the filter matches if any one of them is satisfied. Each group must contain at least one field.  Top-level fields and the `$or` clause are combined using AND logic, meaning (top-level filters) AND (any of the `$or` filters) must match.  When used together with `isLatestVersion`, the filters are applied first and the latest version is then picked among the matching process definitions. <br> <em>Example:</em>  ```json {   "isLatestVersion": true,   "$or": [     { "processDefinitionId": { "$like": "*invoice*" } },     { "name": { "$like": "*invoice*" } }   ] } ``` This matches process definitions whose <code>processDefinitionId</code> or <code>name</code> contains <em>invoice</em>.
+    bool has_or() const { return jsonHas(raw, "$or"); }
+    ProcessDefinitionFilterFields[] or() const { return jsonMapArray(raw, "$or", (JSONValue v) => ProcessDefinitionFilterFields.fromJson(v)); }
+    ref ProcessDefinitionFilter or(ProcessDefinitionFilterFields[] value) return
+    {
+        jsonSet(raw, "$or", jsonFromMapped(value, (ProcessDefinitionFilterFields x) => x.toJson()));
+        return this;
+    }
+
+}
+/// Fields that can be used as top-level filters and inside a `$or` group of the process definition search filter.
+struct ProcessDefinitionFilterFields
+{
+    JSONValue raw;
+
+    static ProcessDefinitionFilterFields fromJson(JSONValue value)
+    {
+        ProcessDefinitionFilterFields m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static ProcessDefinitionFilterFields initEmpty()
+    {
+        ProcessDefinitionFilterFields m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// Name of this process definition.
+    bool has_name() const { return jsonHas(raw, "name"); }
+    StringFilterProperty name() const { return StringFilterProperty.fromJson(jsonGet(raw, "name")); }
+    ref ProcessDefinitionFilterFields name(StringFilterProperty value) return
+    {
+        jsonSet(raw, "name", value.toJson());
+        return this;
+    }
+
+    /// Resource name of this process definition.
+    bool has_resourceName() const { return jsonHas(raw, "resourceName"); }
+    string resourceName() const { return jsonGetString(raw, "resourceName"); }
+    ref ProcessDefinitionFilterFields resourceName(string value) return
+    {
+        jsonSet(raw, "resourceName", JSONValue(value));
+        return this;
+    }
+
+    /// Version of this process definition.
+    bool has_version_() const { return jsonHas(raw, "version"); }
+    int version_() const { return cast(int) jsonGetLong(raw, "version"); }
+    ref ProcessDefinitionFilterFields version_(int value) return
+    {
+        jsonSet(raw, "version", JSONValue(value));
+        return this;
+    }
+
+    /// Version tag of this process definition.
+    bool has_versionTag() const { return jsonHas(raw, "versionTag"); }
+    string versionTag() const { return jsonGetString(raw, "versionTag"); }
+    ref ProcessDefinitionFilterFields versionTag(string value) return
+    {
+        jsonSet(raw, "versionTag", JSONValue(value));
+        return this;
+    }
+
+    /// Process definition ID of this process definition.
+    bool has_processDefinitionId() const { return jsonHas(raw, "processDefinitionId"); }
+    StringFilterProperty processDefinitionId() const { return StringFilterProperty.fromJson(jsonGet(raw, "processDefinitionId")); }
+    ref ProcessDefinitionFilterFields processDefinitionId(StringFilterProperty value) return
+    {
+        jsonSet(raw, "processDefinitionId", value.toJson());
+        return this;
+    }
+
+    /// Tenant ID of this process definition.
+    bool has_tenantId() const { return jsonHas(raw, "tenantId"); }
+    TenantId tenantId() const { return TenantId.fromJson(jsonGet(raw, "tenantId")); }
+    ref ProcessDefinitionFilterFields tenantId(TenantId value) return
+    {
+        jsonSet(raw, "tenantId", value.toJson());
+        return this;
+    }
+
+    /// The key for this process definition.
+    bool has_processDefinitionKey() const { return jsonHas(raw, "processDefinitionKey"); }
+    ProcessDefinitionKey processDefinitionKey() const { return ProcessDefinitionKey.fromJson(jsonGet(raw, "processDefinitionKey")); }
+    ref ProcessDefinitionFilterFields processDefinitionKey(ProcessDefinitionKey value) return
+    {
+        jsonSet(raw, "processDefinitionKey", value.toJson());
+        return this;
+    }
+
+    /// Indicates whether the start event of the process has an associated Form Key.
+    bool has_hasStartForm() const { return jsonHas(raw, "hasStartForm"); }
+    bool hasStartForm() const { return jsonGetBool(raw, "hasStartForm"); }
+    ref ProcessDefinitionFilterFields hasStartForm(bool value) return
+    {
+        jsonSet(raw, "hasStartForm", JSONValue(value));
+        return this;
+    }
+
+    /// Filter by the process definition's state. When not set, process definitions in any state are returned. Set to `ACTIVE` to exclude draining, deleted, and suspended definitions (recommended for most use cases). Set to `DRAINING` to return only definitions that are being deleted but still have active process instances draining. Set to `DELETED` to return only definitions that have been deleted but are still retained in secondary storage. Set to `SUSPENDED` to return only definitions that are suspended: no new process instances can be created from them.
+    bool has_state() const { return jsonHas(raw, "state"); }
+    string state() const { return jsonGetString(raw, "state"); }
+    ref ProcessDefinitionFilterFields state(string value) return
     {
         jsonSet(raw, "state", JSONValue(value));
         return this;
@@ -25861,7 +25971,7 @@ struct ProcessDefinitionResumptionVersionResult
         return this;
     }
 
-    /// `RESUMED` if the version was suspended and is now active again. The resumption applies to all partitions shortly after the response. `ALREADY_RESUMED` if the version was already active, so its state is unchanged. With `includeProcessInstances`, its suspended process instances are still resumed by the batch operation. `DRAINING` if it is being deleted and is left unchanged. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
+    /// `RESUMED` if the version was suspended and is now active again. The resumption applies to all partitions shortly after the response. `ALREADY_RESUMED` if the version was already active, so its state is unchanged. With `includeProcessInstances`, its suspended process instances are still resumed by the batch operation. `DRAINING` if it is being deleted and is left unchanged. With `includeProcessInstances`, its suspended process instances are still resumed by the batch operation. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
     bool has_outcome() const { return jsonHas(raw, "outcome"); }
     string outcome() const { return jsonGetString(raw, "outcome"); }
     ref ProcessDefinitionResumptionVersionResult outcome(string value) return
@@ -26389,7 +26499,7 @@ struct ProcessDefinitionSuspensionVersionResult
         return this;
     }
 
-    /// `SUSPENDED` if the version was active and is now suspended. The suspension applies to all partitions shortly after the response. `ALREADY_SUSPENDED` if the version was already suspended, so its state is unchanged. With `includeProcessInstances`, its process instances are still suspended by the batch operation. `DRAINING` if it is being deleted and is left unchanged. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
+    /// `SUSPENDED` if the version was active and is now suspended. The suspension applies to all partitions shortly after the response. `ALREADY_SUSPENDED` if the version was already suspended, so its state is unchanged. With `includeProcessInstances`, its process instances are still suspended by the batch operation. `DRAINING` if it is being deleted and is left unchanged. With `includeProcessInstances`, its process instances are still suspended by the batch operation. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
     bool has_outcome() const { return jsonHas(raw, "outcome"); }
     string outcome() const { return jsonGetString(raw, "outcome"); }
     ref ProcessDefinitionSuspensionVersionResult outcome(string value) return
@@ -34481,6 +34591,15 @@ struct UserTaskResult
         return this;
     }
 
+    /// The variables of this user task named in `includeVariables`, one entry per name the user task has, with the value visible to the user task (the innermost scope wins). An empty array when `includeVariables` is not set or is empty, or when the user task has none of the named variables. Only Search user tasks reads `includeVariables`: Get user task always returns an empty array.  Each `value` is the stored preview of the variable, at most 8,191 characters (4,000 on Oracle), and `isTruncated` is `true` when the full value is longer. There is no `truncateValues` parameter. A truncated object or array is not valid JSON, so do not parse it; to get the full value, call Get variable (`GET /v2/variables/{variableKey}`) with the `variableKey` of the entry.
+    bool has_variables() const { return jsonHas(raw, "variables"); }
+    VariableSearchResult[] variables() const { return jsonMapArray(raw, "variables", (JSONValue v) => VariableSearchResult.fromJson(v)); }
+    ref UserTaskResult variables(VariableSearchResult[] value) return
+    {
+        jsonSet(raw, "variables", jsonFromMapped(value, (VariableSearchResult x) => x.toJson()));
+        return this;
+    }
+
 }
 /// User task search query request.
 struct UserTaskSearchQuery
@@ -34525,6 +34644,15 @@ struct UserTaskSearchQuery
     ref UserTaskSearchQuery filter(UserTaskFilter value) return
     {
         jsonSet(raw, "filter", value.toJson());
+        return this;
+    }
+
+    /// The names of the variables to return with each user task. It never filters user tasks: every user task that matches the filter is returned, each with the named variables it has, so a user task that has only some or none of them is still returned. An empty array returns an empty `variables` array for every user task. A name repeated in the array still counts toward the limit, and its variable is returned once.  When this is set, the request is rejected with a 400 `INVALID_ARGUMENT` if it names more than 10 variables or if `page.limit` is greater than 100.
+    bool has_includeVariables() const { return jsonHas(raw, "includeVariables"); }
+    string[] includeVariables() const { return jsonGetStringArray(raw, "includeVariables"); }
+    ref UserTaskSearchQuery includeVariables(string[] value) return
+    {
+        jsonSet(raw, "includeVariables", JSONValue(value));
         return this;
     }
 
