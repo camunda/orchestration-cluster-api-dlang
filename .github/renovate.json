@@ -1,0 +1,71 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommitTypeAll(chore)",
+    "helpers:pinGitHubActionDigestsToSemver"
+  ],
+  "semanticCommits": "enabled",
+  "baseBranchPatterns": [
+    "main",
+    "/^stable\\/.+$/"
+  ],
+  "rebaseWhen": "behind-base-branch",
+  "packageRules": [
+    {
+      "description": "stable/* are maintenance branches: patch updates only.",
+      "matchBaseBranches": [
+        "/^stable\\/.+$/"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "pin",
+        "digest",
+        "pinDigest",
+        "rollback",
+        "replacement"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Do not raise routine major-update PRs. Renovate's vulnerability remediation bypasses packageRules by design, so a major is still raised when it is the lowest version that fixes a known vulnerability.",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Auto-merge minor and patch updates once CI is green.",
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "Follow sdk-infra's moving v1 tag by commit: pin @<sha> # v1 and auto-merge a digest update whenever v1 moves, on every base branch. extractVersion keeps Renovate from reading @v1 as the latest 1.x release (v1.19.0, long superseded by v1). Must stay last so it overrides the stable-branch and major-update rules.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchPackageNames": [
+        "camunda/sdk-infra"
+      ],
+      "extractVersion": "^(?<version>v1)$",
+      "versioning": "loose",
+      "enabled": true,
+      "automerge": true
+    }
+  ],
+  "vulnerabilityAlerts": {
+    "description": "Vulnerability fixes are user-facing: commit them as fix(deps) and auto-merge once the required checks are green. Merging the fix commit triggers semantic-release (see .github/workflows/publish.yml), which publishes a patch release. Renovate appends this as the last package rule, so it overrides the chore commit type and the automerge/enabled rules above.",
+    "enabled": true,
+    "vulnerabilityFixStrategy": "lowest",
+    "semanticCommitType": "fix",
+    "automerge": true,
+    "addLabels": [
+      "security"
+    ]
+  },
+  "osvVulnerabilityAlerts": true
+}
