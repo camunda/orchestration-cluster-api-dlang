@@ -29,7 +29,7 @@ import camunda.config : JobCommandRetryConfig, LogLevel, UnfencedJobCommandRetry
 import camunda.errors;
 import camunda.generated;
 import camunda.http : HttpResult, HttpSink, sendDeadlineEnforceable;
-import camunda.transport : JobCommandStats;
+import camunda.transport : JobCommandStats, RetryCancellation;
 import camunda.jsonx;
 import camunda.retry : JobCommandKind, closingReason, unknownOutcomeMessage;
 import camunda.contract : CommandSettle, SettleTransport;
@@ -472,6 +472,17 @@ struct Job
     }
 }
 
+/// Cancels transport retries of the commands of one run's jobs once that
+/// run was abandoned at its shutdown timeout (#94): such a job is already
+/// counted as unaccounted and no dispatcher is left to settle it.
+private final class RunRetryCancellation : RetryCancellation
+{
+    private WorkerControl ctl;
+    private long gen;
+    this(WorkerControl ctl, long gen) { this.ctl = ctl; this.gen = gen; }
+    override bool retryCancelled() { return ctl.abandonedRun(gen); }
+}
+
 /// The commands a handler sent for one activated job.
 private final class CommandLedger
 {
@@ -749,6 +760,7 @@ final class JobWorker
         import std.algorithm.comparison : max, min;
         ctl.restart();
         long gen = ctl.generation;
+        auto retryCancel = new RunRetryCancellation(ctl, gen);
         auto clock = client.clock;
         if (config.startupJitterMaxSeconds > 0)
         {
@@ -1018,6 +1030,7 @@ final class JobWorker
                     l.hasCommandRetry = true;
                     l.commandRetry = commandRetry;
                     l.stats = ctl;
+                    l.cancel = retryCancel;
                     leaseId = transport.registerJobLease(a.jobKey.value, l);
                     leased[leaseId] = Leased(a.jobKey.value, l.deadlineMs);
                 }
@@ -1486,6 +1499,12 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
 {
     auto c = client.get;
     auto ctl = control.get;
+    // Commands this thread's handlers send stop retrying at this run's
+    // shutdown deadline, even when overlapping activations of a job make
+    // the lease lookup by key ambiguous (#94).
+    import camunda.transport : setThreadRetryCancellation;
+    setThreadRetryCancellation(new RunRetryCancellation(ctl, gen));
+    scope (exit) setThreadRetryCancellation(null);
     version (unittest) import core.atomic : atomicOp;
     version (unittest) scope (exit) atomicOp!"+="(ctl.handlerExits, 1);
     Ticket t;
@@ -1546,7 +1565,9 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             import camunda.transport : isJobCommandFailureFor, isUnknownJobCommandFailureFor;
             threw = true;
             // A command the handler sent itself is counted by its ledger.
-            const own = job._ledger.terminal;
+            // After a shutdown timeout the job is already counted as
+            // unaccounted: a (cancelled) command failure is not counted again.
+            const own = job._ledger.terminal || ctl.abandonedRun(gen);
             if (isUnknownJobCommandFailureFor(e, jobKeyOf(job)))
             {
                 // The command may have landed (warned once by the client).
@@ -2234,6 +2255,8 @@ version (unittest)
                     {
                         if (commands < statuses.length) status = statuses[commands];
                         commands++;
+                        import core.atomic : atomicStore;
+                        atomicStore(scriptedCommandsSeen, commands);
                     }
                     else if (head.canFind("/v2/jobs/1/")) others++;
                     if (head.canFind("/v2/jobs/1/") && body_.canFind(`"jobLeaseToken"`)) tokens++;
@@ -2301,10 +2324,16 @@ version (unittest)
     /// the worker settled, and the worker's stats. `cfg` adjusts the
     /// worker config; `env` adds client settings. `shutdownMs` sets the
     /// shutdown timeout; `fixedRetryMs` fixes the command retry delay.
+    /// Target commands the running `scriptedCommandServer` has received.
+    private shared int scriptedCommandsSeen;
+    /// `scriptedCommandsSeen` when the last `scriptedCommandRun`'s
+    /// `worker.run` returned (after any shutdown timeout's abandon).
+    private int scriptedCommandsAtReturn;
+
     private string scriptedCommandRun(immutable(int)[] statuses, int settle, Act act, string jobJson,
         out WorkerStats stats, string[string] env = null,
         JobWorkerConfig function(JobWorkerConfig) @safe cfg = null, long shutdownMs = 0,
-        long fixedRetryMs = -1, Clock clock = null)
+        long fixedRetryMs = -1, Clock clock = null, bool awaitHandlers = false)
     {
         import std.conv : to;
         static immutable commands = ["completion", "failure", "error", "failure", "completion", "failure", "failure"];
@@ -2335,11 +2364,33 @@ version (unittest)
         worker.config.pollIntervalMs = 10;
         worker.fixedRetryDelayMs = fixedRetryMs;
         auto stopper = spawn(&stopWhenDone, done, relay, worker.control);
+        {
+            import core.atomic : atomicStore;
+            atomicStore(scriptedCommandsSeen, 0);
+        }
         worker.run(&commandHandler, act);
+        {
+            import core.atomic : atomicLoad;
+            scriptedCommandsAtReturn = atomicLoad(scriptedCommandsSeen);
+        }
         stopper.join();
         // Give a (wrong) retry or follow-up failJob time to arrive.
         import camunda.safeio : sleepMs;
         sleepMs(300);
+        if (awaitHandlers)
+        {
+            // Wait until every handler thread has left `handlerLoop`, so a
+            // late handler's post-return bookkeeping is in the snapshot.
+            import core.atomic : atomicLoad;
+            auto ctl = worker.control.get;
+            const spawned = ctl.pool.spawned;
+            foreach (_; 0 .. 10_000)
+            {
+                if (atomicLoad(ctl.handlerExits) >= spawned) break;
+                sleepMs(1);
+            }
+            assert(atomicLoad(ctl.handlerExits) >= spawned, "a late handler thread did not exit");
+        }
         stats = worker.stats;
         string summary;
         relay.take(summary);
@@ -4318,4 +4369,34 @@ unittest
     check(Job.lastSettled, "JobCompletionRequest", "Job.complete");
     assertThrown!CamundaException(job.complete(vars, result));
     assert(Job.lastSettled.hasResult && Job.lastSettled.variables == vars);
+}
+
+// #94: the worker wires the run's retry cancellation into each job's lease.
+// A handler's own completeJob keeps getting 503s; stop() then runs into the
+// shutdown timeout, and the transport sends no retry after the abandon.
+unittest
+{
+    import std.conv : to;
+    import std.format : format, formattedRead;
+    WorkerStats s;
+    immutable(int)[] script;
+    foreach (_; 0 .. 200) script ~= 503;
+    auto summary = scriptedCommandRun(script, 3, Act.clientComplete, plainJob, s, [
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "200",
+        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "40",
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "40",
+    ], (JobWorkerConfig c) => c.timeoutMs(60_000), 200, -1, null, true);
+    int commands;
+    auto rest = summary;
+    rest.formattedRead!"%d"(commands);
+    // The backoff is fully jittered, so the count up to the abandon varies;
+    // after it (the 300 ms the harness waits), at most the one attempt
+    // already in flight may land. Without the cancellation the retries go
+    // on (about 15 more).
+    assert(commands >= 3, summary);
+    assert(commands <= scriptedCommandsAtReturn + 1,
+        format("%s commands at the abandon, then %s", scriptedCommandsAtReturn, summary));
+    // The cancelled command's failure is not counted again once the
+    // handler exits: the job is already unaccounted.
+    assert(s.unaccounted == 1 && s.actionFailures == 0 && s.outcomeUnknown == 0, format("%s", s));
 }

@@ -259,7 +259,18 @@ final class Transport
     {
         return _leaseLock.run({
             if (auto p = jobKey in _leases)
+            {
                 if (p.length == 1) return (*p)[0];
+                // Ambiguous: no token or deadline, but keep a cancellation
+                // hook every activation shares (one run), so overlap does
+                // not lift it (#94). Differing hooks: the handler thread's
+                // own (`setThreadRetryCancellation`) applies.
+                JobLease shared_;
+                shared_.cancel = (*p)[0].cancel;
+                foreach (l; (*p)[1 .. $])
+                    if (l.cancel !is shared_.cancel) shared_.cancel = null;
+                return shared_;
+            }
             return JobLease.init;
         });
     }
@@ -388,6 +399,9 @@ final class Transport
         const key = jobCommandKey(path);
         const kind = jobCommandKind(path);
         const deadline = lease.deadlineMs;
+        // The calling thread's run takes precedence: it is where the
+        // command originates, whatever lease lookup by key found (#94).
+        if (tlsRetryCancellation !is null) lease.cancel = tlsRetryCancellation;
         const commandRetry = lease.hasCommandRetry ? lease.commandRetry : _config.jobCommandRetry;
         const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
         uint attempt;
@@ -397,6 +411,16 @@ final class Transport
         {
             // Re-check the lease bound when the retry is due (a slow sleep
             // or clock jump must not send it late).
+            if (attempt > 0 && lease.cancel !is null && lease.cancel.retryCancelled())
+            {
+                // The worker's shutdown deadline passed: send nothing more.
+                // The outcome is what the attempts so far left.
+                if (unknownSeen)
+                    jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt,
+                        "retry cancelled at the job worker's shutdown deadline"));
+                noteJobCommandFailure(last, key, unknownSeen);
+                throw last;
+            }
             if (attempt > 0 && !jobCommandRetryAllowedAt(kind, fenced, unknownSeen, commandRetry,
                     _clock.nowMs, deadline))
             {
@@ -461,6 +485,14 @@ final class Transport
                     throw e;
                 }
                 last = e;
+                if (lease.cancel !is null && lease.cancel.retryCancelled())
+                {
+                    if (unknownSeen)
+                        jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt,
+                            "retry cancelled at the job worker's shutdown deadline"));
+                    noteJobCommandFailure(e, key, unknownSeen);
+                    throw e;
+                }
                 _clock.sleep(delay);
             }
         }
@@ -787,6 +819,32 @@ struct JobLease
     /// lease that is treated as done on a retry (404, or 409 when fenced):
     /// a job worker's `doneOnRetry` statistic.
     JobCommandStats stats;
+    /// When set, asked before each retry of a command sent for this lease
+    /// (and checked after the backoff sleep): once it reports cancelled, no
+    /// further attempt is sent and the last failure is rethrown. A job
+    /// worker cancels at its shutdown deadline (#94).
+    RetryCancellation cancel;
+}
+
+// The retry cancellation of the run the current thread handles jobs for.
+private RetryCancellation tlsRetryCancellation;
+
+/// Set (or clear, with `null`) the retry cancellation for job commands sent
+/// from the current thread: it takes precedence over the lease's hook, so a
+/// handler's command stops at its own run's shutdown deadline even when
+/// overlapping activations make the lease lookup ambiguous (#94).
+void setThreadRetryCancellation(RetryCancellation cancel)
+{
+    tlsRetryCancellation = cancel;
+}
+
+/// A cancellation hook for retry loops (see `JobLease.cancel` and
+/// `withRetry`). Called from any thread: implementations must be
+/// thread-safe.
+interface RetryCancellation
+{
+    /// Whether no further retry may be sent.
+    bool retryCancelled();
 }
 
 /// Receives job-command outcomes of a registered lease (see
@@ -1994,6 +2052,28 @@ unittest
     assert(t.jobLease("1").token == "");
 }
 
+// #94: an ambiguous lease lookup keeps a cancellation hook both
+// activations share, and drops differing ones.
+unittest
+{
+    static final class C : RetryCancellation { override bool retryCancelled() { return true; } }
+    auto t = new Transport(CamundaOptions.create.withKey("CAMUNDA_AUTH_STRATEGY", "NONE"));
+    scope (exit) t.close();
+    auto c1 = new C, c2 = new C;
+    JobLease a, b, d;
+    a.token = "old"; a.cancel = c1;
+    b.token = "new"; b.cancel = c1;
+    d.token = "other"; d.cancel = c2;
+    const ida = t.registerJobLease("1", a);
+    const idb = t.registerJobLease("1", b);
+    auto l = t.jobLease("1");
+    assert(l.token == "" && l.cancel is c1, "same run: the hook survives overlap");
+    t.registerJobLease("1", d);
+    assert(t.jobLease("1").cancel is null, "differing runs: no borrowed hook");
+    t.forgetJobLease("1", ida);
+    t.forgetJobLease("1", idb);
+}
+
 // #84: a handler that catches one job command failure and later hits
 // another still has the first recognised as an SDK command failure.
 unittest
@@ -2305,4 +2385,62 @@ unittest
     bool curl = true;
     version (Windows) curl = false;
     assert(tlsWarnings(hard).length == (curl ? 1 : 0));
+}
+
+// A job command's retry loop stops once its lease's cancellation hook
+// reports cancelled (a job worker's shutdown deadline, #94): a retryable
+// failure is rethrown without sending another attempt.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.conv : to;
+    import std.format : format;
+    static final class Flag : RetryCancellation
+    {
+        bool set;
+        override bool retryCancelled() { return set; }
+    }
+    foreach (cancelAt; [0, 1, 3])
+    {
+        auto port = Chan!int.make;
+        auto count = Chan!int.make;
+        auto quit = Chan!int.make;
+        auto server = spawnBackground(&statusServer, 503, port, count, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        auto clock = new TestClock(10_000);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "5",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "10",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "10",
+        ];
+        auto t = new Transport(o.withClock(clock));
+        scope (exit) t.close();
+        auto flag = new Flag;
+        JobLease lease;
+        lease.cancel = flag;
+        t.registerJobLease("1", lease);
+        int attempts;
+        afterAuthHook = (string path) { if (++attempts >= cancelAt && cancelAt > 0) flag.set = true; };
+        scope (exit) afterAuthHook = null;
+        flag.set = cancelAt == 0;
+        Exception err;
+        try t.requestJson("POST", "/jobs/1/completion", JSONValue.emptyObject, null);
+        catch (Exception e) err = e;
+        quit.put(1);
+        server.join();
+        joined = true;
+        int sent;
+        count.take(sent);
+        const want = cancelAt == 0 ? 1 : cancelAt;
+        assert(sent == want, format("cancelAt %s: %s requests, want %s", cancelAt, sent, want));
+        auto api = cast(ApiException) err;
+        assert(api !is null && api.status == 503, err is null ? "no error" : err.msg);
+        assert(isJobCommandFailureFor(err, "1"));
+    }
 }

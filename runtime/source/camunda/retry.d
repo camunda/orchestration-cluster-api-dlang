@@ -425,6 +425,15 @@ T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe 
 T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
     bool function(Exception) @safe retryable)
 {
+    return withRetry!T(cfg, clock, op, retryable, null);
+}
+
+/// ditto, with `cancelled` asked before each retry (after the backoff
+/// sleep): once it returns true, the last failure is rethrown instead of
+/// sending another attempt. `null` never cancels.
+T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
+    bool function(Exception) @safe retryable, scope bool delegate() @safe cancelled)
+{
     const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
     uint attempt = 0;
     while (true)
@@ -434,7 +443,9 @@ T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe 
         {
             attempt += 1;
             if (attempt >= maxAttempts || !retryable(err)) throw err;
+            if (cancelled !is null && cancelled()) throw err;
             clock.sleep(backoffDelayMs(cfg, attempt - 1));
+            if (cancelled !is null && cancelled()) throw err;
         }
     }
 }
@@ -617,4 +628,28 @@ unittest
     assert(!isDoneOnRetry(new ApiException(409, ""), 2, false));
     assert(retriesExhaustedMessage("7", JobCommandKind.fail, 3)
         == "job 7: failJob outcome unknown after 3 attempts; the job will time out and be re-activated");
+}
+
+unittest
+{
+    // `withRetry` with a cancellation hook stops retrying once it fires.
+    import camunda.clock : TestClock;
+    import camunda.errors : ApiException;
+    RetryConfig cfg;
+    cfg.maxAttempts = 10;
+    cfg.baseDelayMs = 1;
+    cfg.maxDelayMs = 1;
+    auto clock = new TestClock;
+    int calls;
+    bool cancelled() @safe { return calls >= 3; }
+    Exception err;
+    try cast(void) withRetry!int(cfg, clock, delegate int() @safe { calls++; throw new ApiException(503, ""); },
+        &isRetryable, &cancelled);
+    catch (Exception e) err = e;
+    assert(err !is null && calls == 3);
+    calls = 0;
+    try cast(void) withRetry!int(cfg, clock, delegate int() @safe { calls++; throw new ApiException(503, ""); },
+        &isRetryable, null);
+    catch (Exception e) {}
+    assert(calls == 10);
 }
