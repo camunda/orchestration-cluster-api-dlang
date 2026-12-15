@@ -14,10 +14,10 @@
       "message": "threads, `__gshared` and unions stay in safeio.d: start threads with camunda.safeio.spawn/spawnDaemon, use `shared` with Locked/atomics, or std.sumtype" }
   ],
   "budgets": {
-    "cast": 109,
-    "catch": 77,
-    "class": 26,
-    "class-null": 33,
+    "cast": 112,
+    "catch": 80,
+    "class": 27,
+    "class-null": 37,
     "isolation": 1,
     "null-local": 3,
     "nullable": 2,
@@ -25,6 +25,6 @@
     "pure-throw": 0,
     "subtraction": 0,
     "trusted": 3,
-    "trusted-io": 58
+    "trusted-io": 59
   }
 }

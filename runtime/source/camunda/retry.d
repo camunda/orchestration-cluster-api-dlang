@@ -652,6 +652,7 @@ unittest
     calls = 0;
     try cast(void) withRetry!int(cfg, clock, delegate int() @safe { calls++; throw new ApiException(503, ""); },
         &isRetryable, null);
+    // Only the number of attempts is checked here, not the last error.
     catch (Exception e) {}
     assert(calls == 10);
 }
