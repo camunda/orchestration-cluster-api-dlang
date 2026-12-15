@@ -603,7 +603,7 @@ To check what your runtime uses:
   lists what was offered). This is the only check that covers your libcurl's
   build-time options and defaults.
 
-`scripts/check-safe.sh` fails the build if SDK code pins TLS versions, groups,
+The build's Safer D check (`safer-d.json`, rule P001) fails if SDK code pins TLS versions, groups,
 curves or cipher suites, since a pinned list would silently disable the hybrid.
 If you configure TLS yourself (for example a custom OpenSSL configuration file
 with `Groups` / `CipherSuites`, a libcurl built with restricted defaults, or a
@@ -637,8 +637,9 @@ included:
 
 ## Safety
 
-Every module is `@safe`. Escapes live in `runtime/source/camunda/safeio.d` (and three
-libcurl / JSON / Base64 wrappers) and are budgeted by `scripts/check-safe.sh`.
+Every module is `@safe`. Escapes live in `runtime/source/camunda/safeio.d` and the
+platform modules (libcurl, WinHTTP, CNG) and are budgeted by the shared
+[Safer D](https://github.com/camunda/safer-d) checker (`safer-d.json`).
 The build uses `-preview=dip1000` and `-preview=nosharedaccess` and keeps
 bounds checks on in release.
 

@@ -311,6 +311,7 @@ unittest
     assert(before.permitsCurrent == cap && before.waiters == 0);
     bool thrown;
     try bp.acquire();
+    // the throw is what this test expects
     catch (Exception e) thrown = true;
     assert(thrown);
     const after = bp.state();

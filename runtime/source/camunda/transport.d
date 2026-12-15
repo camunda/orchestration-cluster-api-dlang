@@ -618,6 +618,7 @@ final class Transport
                     auto self = this;
                     _exitStop = stopAtExit(() nothrow @safe {
                         try self.close();
+                        // runs at runtime exit, where nothing can report a failure; closing is best-effort
                         catch (Exception) {}
                     });
                 }
@@ -674,6 +675,7 @@ final class Transport
         r.error = engineClosedError;
         r.configError = true;
         try p.sink.get.deliver(r);
+        // HttpSink.deliver must not throw; one that does must not stop this thread
         catch (Exception) {}
     }
 
@@ -700,6 +702,7 @@ final class Transport
             r.notSent = true;
             r.error = e.msg;
             try p.sink.get.deliver(r);
+            // HttpSink.deliver must not throw; one that does must not stop this thread
             catch (Exception) {}
             return;
         }
@@ -884,6 +887,7 @@ bool jsonHasLeaseToken(string jsonBody)
 {
     if (!jsonBody.length) return false;
     try return hasLeaseToken(parseJSON(jsonBody));
+    // not JSON: no lease token (documented above)
     catch (Exception) return false;
 }
 
@@ -990,6 +994,7 @@ string jobCommandKey(string path) pure
     const slash = p.lastIndexOf('/');
     auto key = slash >= 0 ? p[0 .. slash] : p;
     try return decodeComponent(key);
+    // a key that is not valid percent-encoding is used as it is
     catch (Exception) return key;
 }
 
@@ -1250,6 +1255,7 @@ bool isLongWait(string method, string path, string jsonBody)
         if (v.type != JSONType.object) return false;
         if (auto a = "awaitCompletion" in v) return a.type == JSONType.true_;
     }
+    // a body that is not JSON does not ask to await completion
     catch (Exception) {}
     return false;
 }

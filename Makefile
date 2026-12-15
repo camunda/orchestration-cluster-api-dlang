@@ -12,7 +12,7 @@ help:
 	@echo "  make generate-local           Regenerate from the committed bundle (what CI checks)"
 	@echo "  make bundle-spec              Fetch + bundle only (npm run bundle:spec)"
 	@echo "  make test                     dub test (unit tests, @safe gate)"
-	@echo "  make lint                     D-Scanner + check-safe.sh"
+	@echo "  make lint                     D-Scanner + safer-d checker"
 	@echo "  make build                    dub build -b release"
 	@echo "  make examples                 Type-check every example (readme, topology, generated)"
 	@echo "  make sync-readme              Inject examples/readme.d regions into README.md"
@@ -44,7 +44,7 @@ test:
 	dub run -q --build=unittest --single scripts/api-compat.d -- --DRT-testmode=test-only
 
 lint:
-	./scripts/check-safe.sh
+	dub run -q "safer-d:check@~>2.0"
 	dub run -q dscanner@0.16.0-beta.5 -- --styleCheck --config dscanner.ini source runtime/source openapi/source
 
 # Windows code (winhttp.d, wincrypt.d) is behind version (Windows), so a

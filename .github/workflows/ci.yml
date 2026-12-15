@@ -36,7 +36,7 @@ jobs:
       - uses: dlang-community/setup-dlang@5d239e99bc553874d9362e7e6aeeac9454b6789f # v2
         with:
           compiler: ldc-1.43.0
-      - run: ./scripts/check-safe.sh
+      - run: dub run -q "safer-d:check@~>2.0"
       - name: Windows code compiles (cross type-check)
         run: make typecheck-windows
       - run: dub run -q dscanner@0.16.0-beta.5 -- --styleCheck --config dscanner.ini source runtime/source openapi/source

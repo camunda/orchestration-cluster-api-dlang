@@ -77,6 +77,7 @@ unittest
     scope (exit) rmdirRecurse(dir);
     bool threw;
     try new FileCacheIo().write(dir ~ "/target", "{}");
+    // the throw is what this test expects
     catch (Exception) threw = true;
     assert(threw, "rename onto a non-empty directory did not fail");
     import std.path : baseName;
@@ -98,6 +99,7 @@ private void diskReadWorker(ThreadSafe!DiskCacheIo io, string path, Chan!DiskRea
         r.text = io.get.read(path);
         r.ok = true;
     }
+    // a failed read is a cache miss: `r.ok` stays false and the token is fetched from the server
     catch (Exception) {}
     res.put(r);
 }
@@ -110,6 +112,7 @@ private void diskWriteWorker(ThreadSafe!DiskCacheIo io, string path, string text
         io.get.write(path, text);
         ok = true;
     }
+    // best-effort: a failed write only loses the disk cache, the token in memory is still used
     catch (Exception) {}
     res.put(ok);
 }
@@ -348,6 +351,7 @@ final class Authentication
             spawn();
             return true;
         }
+        // a disk worker that can't start turns the disk cache off; tokens are still fetched and kept in memory
         catch (Exception)
         {
             atomicStore(diskCacheDisabled, true);
@@ -383,6 +387,7 @@ final class Authentication
             t.refreshAfterMono = refreshWall > nowWall ? now + (refreshWall - nowWall) : now;
             return t;
         }
+        // an unreadable or malformed cache file is a cache miss: the token is fetched again
         catch (Exception)
         {
             return none;

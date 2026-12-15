@@ -257,6 +257,7 @@ string weakPublicKey(const(ubyte)[] certDer) nothrow
         for (uint top = m[0]; top; top >>= 1) n++;
         return n < 3072 ? "RSA-" ~ n.to!string : null;
     }
+    // what does not parse is not a key we can name: null (documented above)
     catch (Exception) return null;
 }
 
