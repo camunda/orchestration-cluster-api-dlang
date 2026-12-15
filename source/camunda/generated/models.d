@@ -34591,7 +34591,7 @@ struct UserTaskResult
         return this;
     }
 
-    /// The variables of this user task named in `includeVariables`, one entry per name the user task has, with the value visible to the user task (the innermost scope wins). An empty array when `includeVariables` is not set or is empty, or when the user task has none of the named variables. Only Search user tasks reads `includeVariables`: Get user task always returns an empty array.  Each `value` is the stored preview of the variable, at most 8,191 characters (4,000 on Oracle), and `isTruncated` is `true` when the full value is longer. There is no `truncateValues` parameter. A truncated object or array is not valid JSON, so do not parse it; to get the full value, call Get variable (`GET /v2/variables/{variableKey}`) with the `variableKey` of the entry.
+    /// The variables of this user task named in `includeVariables`, one entry per name the user task has, with the value visible to the user task (the innermost scope wins). An empty array when `includeVariables` is not set or is empty, or when the user task has none of the named variables. Only Search user tasks reads `includeVariables`: Get user task always returns an empty array.  Each `value` is the stored preview of the variable, at most 8,191 characters (4,000 on Oracle), and `isTruncated` is `true` when the full value is longer. There is no `truncateValues` parameter. A truncated object or array is not valid JSON, so do not parse it; to get the full value, call Search user task effective variables (`POST /v2/user-tasks/{userTaskKey}/effective-variables/search`) with `truncateValues=false`, filtered on the `name` of the entry. That endpoint resolves the innermost scope the same way.
     bool has_variables() const { return jsonHas(raw, "variables"); }
     VariableSearchResult[] variables() const { return jsonMapArray(raw, "variables", (JSONValue v) => VariableSearchResult.fromJson(v)); }
     ref UserTaskResult variables(VariableSearchResult[] value) return
@@ -34647,7 +34647,7 @@ struct UserTaskSearchQuery
         return this;
     }
 
-    /// The names of the variables to return with each user task. It never filters user tasks: every user task that matches the filter is returned, each with the named variables it has, so a user task that has only some or none of them is still returned. An empty array returns an empty `variables` array for every user task. A name repeated in the array still counts toward the limit, and its variable is returned once.  When this is set, the request is rejected with a 400 `INVALID_ARGUMENT` if it names more than 10 variables or if `page.limit` is greater than 100.
+    /// The names of the variables to return with each user task. It never filters user tasks: every user task that matches the filter is returned, each with the named variables it has, so a user task that has only some or none of them is still returned. An empty array returns an empty `variables` array for every user task. A name repeated in the array still counts toward the limit, and its variable is returned once.  The request is rejected with a 400 `INVALID_ARGUMENT` if it names more than 10 variables or if `page.limit` is greater than 100. An empty array is not limited.
     bool has_includeVariables() const { return jsonHas(raw, "includeVariables"); }
     string[] includeVariables() const { return jsonGetStringArray(raw, "includeVariables"); }
     ref UserTaskSearchQuery includeVariables(string[] value) return

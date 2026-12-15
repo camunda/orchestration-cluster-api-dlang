@@ -1,0 +1,10 @@
+# Settings for camunda/sdk-infra's agent workflows (example coverage, PR follow-up,
+# release failure analysis). Schema: camunda/sdk-infra schema/sdk-agent.schema.json.
+# The workflows read this file from the base branch or the released commit, so a
+# change here takes effect once it is merged.
+# No shared toolchain setup exists for this language, so release failures get an
+# analysis only, never a fix PR.
+language: d
+# Commands that define "verified": an agent's commits are published only if all pass.
+verify-commands: |
+  make check

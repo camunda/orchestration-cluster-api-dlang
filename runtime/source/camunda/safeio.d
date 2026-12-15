@@ -851,6 +851,43 @@ package(camunda) size_t runStopsAtExit() nothrow
 shared static ~this()
 {
     runStopsAtExit();
+    import core.atomic : atomicLoad;
+    if (atomicLoad(checkThreadsAtExit)) assertNoThreadOutlivesExitStops();
+}
+
+/// Set by the test binaries (`dub test`, `dub test :runtime`) so that a D
+/// thread still running after the exit stops fails the run with a message
+/// instead of a SIGSEGV at `gc_term` after every test passed (exit -11,
+/// camunda/orchestration-cluster-api-dlang#86). A flag, not a `version`:
+/// `dub test` builds this sub-package without `-unittest`.
+package(camunda) shared bool checkThreadsAtExit;
+
+unittest
+{
+    import core.atomic : atomicStore;
+    atomicStore(checkThreadsAtExit, true);
+}
+
+/// Wait (up to 5 s, for threads that are just returning) until no D thread
+/// but this one runs; otherwise throw.
+/// `@trusted`: `Thread.getAll`, `Thread.isRunning` and `Thread.sleep` are
+/// unattributed; they only read the runtime's thread list (still intact
+/// in a module destructor) and wait.
+private void assertNoThreadOutlivesExitStops() @trusted
+{
+    import core.time : msecs;
+    import std.conv : to;
+    size_t alive;
+    foreach (_; 0 .. 500)
+    {
+        alive = 0;
+        foreach (t; Thread.getAll)
+            if (t !is Thread.getThis && t.isRunning) ++alive;
+        if (alive == 0) return;
+        Thread.sleep(10.msecs);
+    }
+    throw new Error(alive.to!string ~ " thread(s) still running after the exit stops; "
+        ~ "a thread alive at runtime teardown crashes the process (SIGSEGV)");
 }
 
 unittest // a registration runs once; a cancelled one never
