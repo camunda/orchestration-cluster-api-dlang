@@ -48,6 +48,12 @@ struct RetryConfig
     /// `OutcomeUnknownException` after that attempt.
     /// `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`.
     bool retryUnknownOutcome = false;
+    /// Whether an initiating call (`createProcessInstance`, `deployResource`,
+    /// `publishMessage`, `broadcastSignal`) answered 429 / 503 is retried
+    /// with this backoff and `maxAttempts`. Off by default: it is sent once
+    /// and raises `BackpressureException` (#171). A spent budget raises it
+    /// too. `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`.
+    bool retryInitiationBackpressure = false;
 }
 
 /// Whether job `failJob` / `throwError` commands sent without a job lease
@@ -245,6 +251,8 @@ struct CamundaConfig
         c.retry.maxDelayMs = parseLong(get("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS"), 2000);
         c.retry.retryUnknownOutcome = parseStrictBool(get("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME"),
             "CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", false);
+        c.retry.retryInitiationBackpressure = parseStrictBool(get("CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE"),
+            "CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE", false);
         c.httpMaxConnections = cast(int) parseLong(get("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS"), 16);
 
         c.tls.cert = get("CAMUNDA_MTLS_CERT");
@@ -812,6 +820,17 @@ unittest
     assert(!CamundaConfig.fromMap(null).tls.revocationHardFail);
     assert(CamundaConfig.fromMap(["CAMUNDA_TLS_REVOCATION_HARD_FAIL": "true"]).tls.revocationHardFail);
     assert(!CamundaConfig.fromMap(["CAMUNDA_TLS_REVOCATION_HARD_FAIL": "false"]).tls.revocationHardFail);
+}
+
+// #171: the `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` setting.
+unittest
+{
+    import std.exception : assertThrown;
+    enum k = "CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE";
+    assert(!CamundaConfig.fromMap(null).retry.retryInitiationBackpressure);
+    assert(CamundaConfig.fromMap([k: "true"]).retry.retryInitiationBackpressure);
+    assert(!CamundaConfig.fromMap([k: "false"]).retry.retryInitiationBackpressure);
+    assertThrown!ConfigException(CamundaConfig.fromMap([k: "maybe"]));
 }
 
 // #168: the `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` setting.

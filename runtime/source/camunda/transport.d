@@ -304,9 +304,11 @@ final class Transport
             }
             HttpResponse unbounded() { return once(long.max); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
-            else if (isNonIdempotentCall(method, path))
-                res = withNonIdempotentRetry!HttpResponse(_config.retry, _clock, &unbounded,
-                    effectiveRetryUnknownOutcome(_config.retry.retryUnknownOutcome));
+            else if (isInitiatingCall(method, path))
+                res = withInitiatingRetry!HttpResponse(_config.retry, _clock, &unbounded,
+                    isNonIdempotentCall(method, path),
+                    effectiveRetryUnknownOutcome(_config.retry.retryUnknownOutcome),
+                    effectiveRetryInitiationBackpressure(_config.retry.retryInitiationBackpressure));
             else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded, &isRetryable);
         }
         catch (Exception e)
@@ -377,9 +379,11 @@ final class Transport
             }
             HttpResponse unbounded() { return once(long.max); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
-            else if (isNonIdempotentCall(method, path))
-                res = withNonIdempotentRetry!HttpResponse(_config.retry, _clock, &unbounded,
-                    effectiveRetryUnknownOutcome(_config.retry.retryUnknownOutcome));
+            else if (isInitiatingCall(method, path))
+                res = withInitiatingRetry!HttpResponse(_config.retry, _clock, &unbounded,
+                    isNonIdempotentCall(method, path),
+                    effectiveRetryUnknownOutcome(_config.retry.retryUnknownOutcome),
+                    effectiveRetryInitiationBackpressure(_config.retry.retryInitiationBackpressure));
             else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded, &isRetryable);
         }
         catch (Exception e)
@@ -865,6 +869,64 @@ T withRetryUnknownOutcome(T)(bool on, scope T delegate() @safe op)
 bool effectiveRetryUnknownOutcome(bool configured) nothrow @nogc
 {
     return tlsRetryUnknownOutcome < 0 ? configured : tlsRetryUnknownOutcome == 1;
+}
+
+// The per-call `retryInitiationBackpressure` override on the current
+// thread: -1 unset, 0 off, 1 on (see `withRetryInitiationBackpressure`).
+private int tlsRetryInitiationBackpressure = -1;
+
+/// Run `op` with `retryInitiationBackpressure` set to `on` for the
+/// initiating calls it makes on the current thread (#171). The override
+/// wins over the client setting and
+/// `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`; nested calls restore the
+/// outer value.
+T withRetryInitiationBackpressure(T)(bool on, scope T delegate() @safe op)
+{
+    const saved = tlsRetryInitiationBackpressure;
+    tlsRetryInitiationBackpressure = on ? 1 : 0;
+    scope (exit) tlsRetryInitiationBackpressure = saved;
+    return op();
+}
+
+/// The `retryInitiationBackpressure` in force on this thread: the per-call
+/// override when one is set, else `configured`.
+bool effectiveRetryInitiationBackpressure(bool configured) nothrow @nogc
+{
+    return tlsRetryInitiationBackpressure < 0 ? configured : tlsRetryInitiationBackpressure == 1;
+}
+
+/// Whether `method path` is an initiating call (#171): `POST
+/// /process-instances`, `/deployments`, `/messages/publication` or
+/// `/signals/broadcast`. On 429 / 503 it fails fast with
+/// `BackpressureException` unless `retryInitiationBackpressure` is on.
+bool isInitiatingCall(string method, string path) pure nothrow @nogc
+{
+    import std.algorithm.searching : findSplitBefore;
+    if (method != "POST") return false;
+    auto p = path.findSplitBefore("?")[0];
+    if (p.length && p[0] == '/') p = p[1 .. $];
+    return p == "process-instances" || p == "deployments" || p == "messages/publication"
+        || p == "signals/broadcast";
+}
+
+unittest
+{
+    foreach (p; ["/process-instances", "deployments", "/messages/publication", "/signals/broadcast?x"])
+        assert(isInitiatingCall("POST", p));
+    assert(!isInitiatingCall("GET", "/deployments"));
+    assert(!isInitiatingCall("POST", "/messages/correlation"));
+    assert(!isInitiatingCall("POST", "/process-instances/search"));
+    assert(!effectiveRetryInitiationBackpressure(false));
+    withRetryInitiationBackpressure!int(true, () @safe {
+        assert(effectiveRetryInitiationBackpressure(false));
+        withRetryInitiationBackpressure!int(false, () @safe {
+            assert(!effectiveRetryInitiationBackpressure(true));
+            return 0;
+        });
+        assert(effectiveRetryInitiationBackpressure(false));
+        return 0;
+    });
+    assert(!effectiveRetryInitiationBackpressure(false));
 }
 
 /// Whether `method path` is a non-idempotent call that must not be resent
@@ -2163,6 +2225,12 @@ version (unittest)
     /// `quit`, then puts how many requests it saw on `count`.
     private void statusServer(int status, Chan!int port, Chan!int count, Chan!int quit)
     {
+        statusThenOkServer(status, int.max, port, count, quit);
+    }
+
+    /// Like `statusServer`, but answers `200 {}` after `failures` requests.
+    private void statusThenOkServer(int status, int failures, Chan!int port, Chan!int count, Chan!int quit)
+    {
         import std.conv : to;
         import std.socket : TcpSocket, InternetAddress, Socket, SocketSet, SocketOption, SocketOptionLevel;
         import std.string : indexOf;
@@ -2192,7 +2260,11 @@ version (unittest)
             }
             if (got.indexOf("\r\n\r\n") < 0) continue;
             seen++;
-            c.send("HTTP/1.1 " ~ status.to!string ~ " X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            if (seen > failures)
+                c.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+                    ~ "Connection: close\r\n\r\n{}");
+            else
+                c.send("HTTP/1.1 " ~ status.to!string ~ " X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
         count.put(seen);
     }
@@ -2562,8 +2634,83 @@ unittest
     // The per-call override wins over the setting, both ways.
     assert(attempts(504, on, 0, err) == 1 && cast(OutcomeUnknownException) err !is null);
     assert(attempts(504, null, 1, err) == 4);
-    // Not applied: retried as before.
-    assert(attempts(503, null, -1, err) == 4);
-    auto api = cast(ApiException) err;
-    assert(api !is null && api.status == 503, err is null ? "no error" : err.msg);
+    // Not applied (503): fails fast by default (#171).
+    assert(attempts(503, null, -1, err) == 1);
+    auto bp = cast(BackpressureException) err;
+    assert(bp !is null && bp.status == 503, err is null ? "no error" : err.msg);
+}
+
+// #171: initiating calls on the wire. 429 / 503 is sent once and raises
+// `BackpressureException`; with `retryInitiationBackpressure` (config, env
+// var or per-call override, which wins) it is retried to the budget and
+// succeeds once the server recovers.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.conv : to;
+    int attempts(string path, bool raw, int status, int failures, string[string] cfg, int perCall,
+        out Exception err)
+    {
+        err = null;
+        auto port = Chan!int.make;
+        auto count = Chan!int.make;
+        auto quit = Chan!int.make;
+        auto server = spawnBackground(&statusThenOkServer, status, failures, port, count, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "4",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "1",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "1",
+        ];
+        foreach (k, v; cfg) o.config[k] = v;
+        auto t = new Transport(o.withClock(new TestClock(0)));
+        scope (exit) t.close();
+        int call()
+        {
+            if (raw) t.requestRaw("POST", path, "application/octet-stream", cast(const(ubyte)[]) "x");
+            else t.requestJson("POST", path, JSONValue.emptyObject, null);
+            return 0;
+        }
+        try
+        {
+            if (perCall < 0) call();
+            else withRetryInitiationBackpressure!int(perCall == 1, &call);
+        }
+        catch (Exception e) err = e;
+        quit.put(1);
+        server.join();
+        joined = true;
+        int sent;
+        count.take(sent);
+        return sent;
+    }
+    string[string] on = ["CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE": "true"];
+    static struct Op { string path; bool raw; }
+    foreach (op; [Op("/process-instances", false), Op("/deployments", true),
+            Op("/messages/publication", false), Op("/signals/broadcast", false)])
+        foreach (st; [429, 503])
+        {
+            Exception err;
+            assert(attempts(op.path, op.raw, st, int.max, null, -1, err) == 1, op.path);
+            auto bp = cast(BackpressureException) err;
+            assert(bp !is null && bp.status == st && bp.attempts == 1, err is null ? op.path : err.msg);
+            // Opt-in: retried with the call.retry backoff until the server recovers.
+            assert(attempts(op.path, op.raw, st, 2, on, -1, err) == 3 && err is null, op.path);
+            // Opt-in, budget spent: the typed error after maxAttempts.
+            assert(attempts(op.path, op.raw, st, int.max, on, -1, err) == 4, op.path);
+            bp = cast(BackpressureException) err;
+            assert(bp !is null && bp.attempts == 4, op.path);
+            // The per-call override wins over the setting, both ways.
+            assert(attempts(op.path, op.raw, st, int.max, on, 0, err) == 1, op.path);
+            assert(attempts(op.path, op.raw, st, 2, null, 1, err) == 3 && err is null, op.path);
+        }
+    // A non-initiating call keeps retrying 429 / 503.
+    Exception err;
+    assert(attempts("/messages/correlation", false, 503, 2, null, -1, err) == 3 && err is null);
 }

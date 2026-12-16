@@ -511,6 +511,95 @@ T withNonIdempotentRetry(T)(const ref RetryConfig cfg, Clock clock, scope T dele
     }
 }
 
+/// Run an initiating call `op` (`createProcessInstance`, `deployResource`,
+/// `publishMessage`, `broadcastSignal`; camunda/orchestration-cluster-api-dlang#171).
+/// A 429 / 503 answer is not retried unless `retryBackpressure` is on, in
+/// which case it is retried with `cfg`'s backoff and `maxAttempts`; when
+/// it stops on 429 / 503 it raises `BackpressureException` (its `next` is
+/// the last `ApiException`). Other failures follow the call's usual rule:
+/// `withNonIdempotentRetry` when `nonIdempotent` (unknown outcomes,
+/// `retryUnknownOutcome`), else `isRetryable`.
+T withInitiatingRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
+    bool nonIdempotent, bool retryUnknownOutcome, bool retryBackpressure)
+{
+    const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
+    uint attempt = 0;
+    bool unknownSeen;
+    while (true)
+    {
+        try return op();
+        catch (Exception err)
+        {
+            attempt += 1;
+            const abandoned = nonIdempotent && cast(RequestAbandonedException) err !is null;
+            const unknown = nonIdempotent && (abandoned || isCallOutcomeUnknown(err));
+            unknownSeen = unknownSeen || unknown;
+            const backpressure = isBackpressureStatus(err);
+            const retry = abandoned ? false
+                : unknown ? retryUnknownOutcome
+                : backpressure ? retryBackpressure
+                : nonIdempotent ? isJobCommandRetryable(err)
+                : isRetryable(err);
+            if (!retry || attempt >= maxAttempts)
+            {
+                auto api = cast(ApiException) err;
+                if (unknownSeen) throw new OutcomeUnknownException(api is null ? 0 : api.status, attempt, err);
+                if (backpressure) throw new BackpressureException(api.status, attempt, err);
+                throw err;
+            }
+            clock.sleep(backoffDelayMs(cfg, attempt - 1));
+        }
+    }
+}
+
+/// Whether `err` is a 429 / 503 answer: the server did not take the call.
+bool isBackpressureStatus(Exception err)
+{
+    auto api = cast(ApiException) err;
+    return api !is null && (api.status == 429 || api.status == 503);
+}
+
+// #171: initiating calls on 429 / 503 fail fast unless opted in.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    RetryConfig cfg;
+    cfg.maxAttempts = 4;
+    cfg.baseDelayMs = 1;
+    cfg.maxDelayMs = 2;
+    int calls;
+    Exception run(bool nonIdempotent, bool optIn, int status, int failures)
+    {
+        calls = 0;
+        return collectException(withInitiatingRetry!int(cfg, new TestClock, delegate int() @safe {
+            calls += 1;
+            if (calls <= failures) throw new ApiException(status, "");
+            return calls;
+        }, nonIdempotent, false, optIn));
+    }
+    foreach (ni; [true, false])
+        foreach (st; [429, 503])
+        {
+            // Default: one attempt, typed error.
+            auto e = cast(BackpressureException) run(ni, false, st, int.max);
+            assert(e !is null && e.status == st && e.attempts == 1 && calls == 1);
+            assert(cast(ApiException) e.next !is null);
+            // Opt-in: retried, succeeds when the server recovers.
+            assert(run(ni, true, st, 2) is null && calls == 3);
+            // Opt-in, budget spent: still the typed error.
+            e = cast(BackpressureException) run(ni, true, st, int.max);
+            assert(e !is null && e.attempts == 4 && calls == 4);
+        }
+    // Unknown outcomes keep their rule on the non-idempotent call.
+    assert(cast(OutcomeUnknownException) run(true, true, 504, int.max) !is null && calls == 1);
+    // Other retryable statuses keep their rule on idempotent ones.
+    assert(run(false, false, 502, 1) is null && calls == 2);
+    // A rejection is not retried and stays an ApiException.
+    auto api = cast(ApiException) run(false, true, 400, int.max);
+    assert(api !is null && calls == 1);
+}
+
 // #168: createProcessInstance after an unknown outcome.
 unittest
 {

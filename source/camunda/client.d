@@ -56,6 +56,18 @@ final class CamundaClient
         return tlsOverride!T(on, op);
     }
 
+    /// Run `op` with `retryInitiationBackpressure` overridden for the
+    /// initiating calls it makes on this thread (#171): `createProcessInstance`,
+    /// `deployResources`, `publishMessage`, `broadcastSignal`. It wins over
+    /// the client setting and `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`.
+    /// Off: a 429 / 503 raises `BackpressureException` after one attempt.
+    /// On: it is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget.
+    T withRetryInitiationBackpressure(T)(bool on, scope T delegate() @safe op)
+    {
+        import camunda.transport : tlsOverride = withRetryInitiationBackpressure;
+        return tlsOverride!T(on, op);
+    }
+
     private Transport _t;
 
     this(CamundaOptions options)
@@ -452,4 +464,6 @@ unittest
         c.createProcessInstance(ProcessInstanceCreationInstruction.init)));
     static assert(__traits(compiles, (CamundaClient c) =>
         c.withRetryUnknownOutcome(false, () => c.createProcessInstance())));
+    static assert(__traits(compiles, (CamundaClient c) =>
+        c.withRetryInitiationBackpressure(true, () => c.createProcessInstance())));
 }
