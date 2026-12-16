@@ -921,6 +921,9 @@ interface JobCommandStats
 /// them is harmless (at worst a 404/409 reported as a failure).
 bool needsFreshConnection(string method, string path, bool fenced)
 {
+    // A reused connection lets libcurl silently resend a POST when the
+    // connection closes without a response: never for createProcessInstance (#168).
+    if (isNonIdempotentCall(method, path)) return true;
     return !fenced && isJobCommand(method, path) && jobCommandKind(path) != JobCommandKind.complete;
 }
 
@@ -931,6 +934,9 @@ unittest
     assert(!needsFreshConnection("POST", "/jobs/1/failure", true));
     assert(!needsFreshConnection("POST", "/jobs/1/completion", false));
     assert(!needsFreshConnection("POST", "/jobs/activation", false));
+    assert(needsFreshConnection("POST", "/process-instances", false));
+    assert(needsFreshConnection("POST", "/process-instances", true));
+    assert(!needsFreshConnection("POST", "/process-instances/search", false));
     assert(jsonHasLeaseToken(`{"jobLeaseToken":"t"}`));
     assert(!jsonHasLeaseToken(`{"jobLeaseToken":""}`) && !jsonHasLeaseToken("") && !jsonHasLeaseToken("{nope"));
 }

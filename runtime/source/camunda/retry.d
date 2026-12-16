@@ -480,9 +480,11 @@ T withNonIdempotentRetry(T)(const ref RetryConfig cfg, Clock clock, scope T dele
         catch (Exception err)
         {
             attempt += 1;
-            const unknown = isCallOutcomeUnknown(err);
+            // Abandoned (client closing): the outcome is unknown, never resent.
+            const abandoned = cast(RequestAbandonedException) err !is null;
+            const unknown = abandoned || isCallOutcomeUnknown(err);
             unknownSeen = unknownSeen || unknown;
-            const retry = unknown ? retryUnknownOutcome : isJobCommandRetryable(err);
+            const retry = abandoned ? false : unknown ? retryUnknownOutcome : isJobCommandRetryable(err);
             if (!retry || attempt >= maxAttempts)
             {
                 if (!unknownSeen) throw err;
@@ -551,6 +553,13 @@ unittest
     // An unknown outcome followed by a not-applied one is still unknown.
     auto mixed = run(true, (n) => n == 1 ? new ApiException(504, "") : new ApiException(503, ""));
     assert(cast(OutcomeUnknownException) mixed !is null && calls == 4);
+    // Abandoned while in flight: unknown outcome, never resent, even opted in.
+    foreach (optIn; [false, true])
+    {
+        auto ab = cast(OutcomeUnknownException) run(optIn, (n) => new RequestAbandonedException("closed"));
+        assert(ab !is null && ab.status == 0 && ab.attempts == 1 && calls == 1);
+        assert(cast(RequestAbandonedException) ab.next !is null);
+    }
     // Definite rejections pass through.
     auto bad = run(false, (n) => new ApiException(400, ""));
     assert(cast(ApiException) bad !is null && cast(OutcomeUnknownException) bad is null && calls == 1);

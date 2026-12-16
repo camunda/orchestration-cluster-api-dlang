@@ -68,7 +68,8 @@ class SendDeadlineException : CamundaException
 
 /// A non-idempotent call (`createProcessInstance`) failed in a way that
 /// does not say whether the server applied it: HTTP 500, 502 or 504, or a
-/// timeout or connection reset after the request was sent. The resource
+/// timeout or connection reset after the request was sent, or the client
+/// closing while it was in flight (never resent). The resource
 /// may exist: reconcile (e.g. search for it) before trying again. Not
 /// retried unless `retryUnknownOutcome` is on. `next` is the underlying
 /// `ApiException` or `NetworkException`.

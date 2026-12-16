@@ -44,9 +44,21 @@ bool isBackpressureResponse(int status, string body_)
 
 bool isBackpressureError(Exception err)
 {
+    // An unknown-outcome wrapper (#168) is classified by its cause.
+    if (auto unk = cast(OutcomeUnknownException) err)
+        if (auto cause = cast(Exception) unk.next) return isBackpressureError(cause);
     if (auto api = cast(ApiException) err)
         return isBackpressureResponse(api.status, api.body_);
     return false;
+}
+
+unittest
+{
+    assert(isBackpressureError(new OutcomeUnknownException(503, 2, new ApiException(503, ""))));
+    assert(isBackpressureError(new OutcomeUnknownException(500, 1,
+        new ApiException(500, `{"title":"RESOURCE_EXHAUSTED"}`))));
+    assert(!isBackpressureError(new OutcomeUnknownException(504, 1, new ApiException(504, ""))));
+    assert(!isBackpressureError(new OutcomeUnknownException(0, 1, new NetworkException("x"))));
 }
 
 private enum uint MAX_WAITERS = 1000;
