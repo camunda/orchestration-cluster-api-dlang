@@ -369,8 +369,80 @@ string winHttpErrorName(uint code) pure nothrow
     case 12_029: return "could not connect";
     case 12_030: return "connection aborted";
     case 12_152: return "invalid server response";
+    case 10_051: return "network unreachable";
+    case 10_060: return "connection timed out";
+    case 10_061: return "connection refused";
+    case 10_065: return "host unreachable";
+    case 11_001: return "host not found";
+    case 11_002: return "host name lookup failed, try again";
+    case 11_004: return "no address for the host name";
     case 12_175: return "TLS failure (is the server certificate trusted in the Windows certificate store, or by CAMUNDA_MTLS_CA_PATH?)";
     default: return "error";
+    }
+}
+
+/// The phase of a WinHTTP request a Windows error code was reported in.
+enum WinHttpPhase
+{
+    /// `WinHttpSendRequest`: resolve, connect, TLS handshake, then write.
+    send,
+    /// `WinHttpReceiveResponse` and later: the request went out.
+    receive,
+}
+
+/// How far a request got, from the Windows error code and the phase it was
+/// reported in (#168). Plain code so every OS builds and tests it.
+///
+/// In the send phase, the codes that only come from name resolution,
+/// `connect()` or the TLS handshake mean no request byte went out:
+/// `notSent`, as libcurl's connect / resolve / TLS errors are on POSIX.
+/// Any other code there (a generic WinHTTP timeout or a reset) can come
+/// after the request was written: `sent`. Every error in the receive phase
+/// is `sent`.
+import camunda.errors : SendStage;
+
+SendStage winHttpSendStage(uint code, WinHttpPhase phase) pure nothrow @nogc
+{
+    if (phase != WinHttpPhase.send) return SendStage.sent;
+    switch (code)
+    {
+    case 10_051: // WSAENETUNREACH
+    case 10_060: // WSAETIMEDOUT (connect() timed out)
+    case 10_061: // WSAECONNREFUSED
+    case 10_065: // WSAEHOSTUNREACH
+    case 11_001: // WSAHOST_NOT_FOUND
+    case 11_002: // WSATRY_AGAIN
+    case 11_004: // WSANO_DATA
+    case 12_007: // ERROR_WINHTTP_NAME_NOT_RESOLVED
+    case 12_029: // ERROR_WINHTTP_CANNOT_CONNECT
+    case 12_175: // ERROR_WINHTTP_SECURE_FAILURE (TLS handshake)
+        return SendStage.notSent;
+    default:
+        return SendStage.sent;
+    }
+}
+
+unittest
+{
+    // #168: the Windows connect / resolve / TLS errors are not sent and
+    // retryable, as on POSIX; checked on every OS.
+    import camunda.errors : NetworkException;
+    import camunda.retry : isNotSent;
+    static immutable uint[] notSent = [10_051, 10_060, 10_061, 10_065, 11_001, 11_002, 11_004, 12_007, 12_029, 12_175];
+    foreach (code; notSent)
+    {
+        assert(winHttpSendStage(code, WinHttpPhase.send) == SendStage.notSent);
+        assert(winHttpSendStage(code, WinHttpPhase.receive) == SendStage.sent);
+        auto e = new NetworkException("cannot send to http://h/: WinHTTP");
+        e.stage = winHttpSendStage(code, WinHttpPhase.send);
+        assert(isNotSent(e));
+        assert(winHttpErrorName(code) != "error");
+    }
+    // A generic timeout, a reset or an unknown code may come after the write.
+    foreach (code; [12_002u, 12_030u, 10_054u, 12_152u, 0u])
+    {
+        assert(winHttpSendStage(code, WinHttpPhase.send) == SendStage.sent);
+        assert(winHttpSendStage(code, WinHttpPhase.receive) == SendStage.sent);
     }
 }
 
@@ -711,13 +783,15 @@ version (Windows)
 
         // Nested, so they share this function's @trusted boundary (their
         // attributes are inferred; both call into the C API).
-        NetworkException lastError(string what, string url)
+        NetworkException lastError(string what, string url, WinHttpPhase phase = WinHttpPhase.send)
         {
             import core.sys.windows.winbase : GetLastError;
             import std.format : format;
 
             const code = GetLastError();
-            return new NetworkException(format("%s %s: WinHTTP %s %s", what, url, code, winHttpErrorName(code)));
+            auto e = new NetworkException(format("%s %s: WinHTTP %s %s", what, url, code, winHttpErrorName(code)));
+            e.stage = winHttpSendStage(code, phase);
+            return e;
         }
 
         HINTERNET openSession()
@@ -1229,13 +1303,13 @@ version (Windows)
         }
         armTimeouts("waiting for a response from");
         if (!WinHttpReceiveResponse(h, null))
-            throw lastError("no response from", req.url);
+            throw lastError("no response from", req.url, WinHttpPhase.receive);
 
         HttpResponse res;
         DWORD status, size = DWORD.sizeof;
         if (!WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
-            throw lastError("no status line from", req.url);
+            throw lastError("no status line from", req.url, WinHttpPhase.receive);
         res.status = cast(int) status;
 
         wchar[512] ct;
@@ -1251,7 +1325,7 @@ version (Windows)
             armTimeouts("reading the response from");
             DWORD got;
             if (!WinHttpReadData(h, chunk.ptr, cast(DWORD) chunk.length, &got))
-                throw lastError("cannot read the response from", req.url);
+                throw lastError("cannot read the response from", req.url, WinHttpPhase.receive);
             if (MonoTime.currTime > deadline)
                 throw new NetworkException("timed out reading the response from " ~ req.url);
             if (got == 0) break;
