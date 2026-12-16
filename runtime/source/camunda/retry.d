@@ -9,7 +9,7 @@ module camunda.retry;
 
 import camunda.clock : Clock;
 import camunda.config : JobCommandRetryConfig, LogLevel, RetryConfig, UnfencedJobCommandRetry;
-import camunda.contract : CallClass, RetryAction, RetryCommand, isRetryableStatus, maxDelayMsLimit,
+import camunda.contract : CallClass, RetryAction, RetryCommand, isBackpressureStatus, isRetryableStatus, maxDelayMsLimit,
     contractMaxAttempts = maxAttempts, retryDelayMs, step;
 import camunda.errors;
 import camunda.safeio : unitRandom;
@@ -486,29 +486,7 @@ bool isCallOutcomeUnknown(Exception err)
 T withNonIdempotentRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
     bool retryUnknownOutcome)
 {
-    const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
-    uint attempt = 0;
-    bool unknownSeen;
-    while (true)
-    {
-        try return op();
-        catch (Exception err)
-        {
-            attempt += 1;
-            // Abandoned (client closing): the outcome is unknown, never resent.
-            const abandoned = cast(RequestAbandonedException) err !is null;
-            const unknown = abandoned || isCallOutcomeUnknown(err);
-            unknownSeen = unknownSeen || unknown;
-            const retry = abandoned ? false : unknown ? retryUnknownOutcome : isJobCommandRetryable(err);
-            if (!retry || attempt >= maxAttempts)
-            {
-                if (!unknownSeen) throw err;
-                auto api = cast(ApiException) err;
-                throw new OutcomeUnknownException(api is null ? 0 : api.status, attempt, err);
-            }
-            clock.sleep(backoffDelayMs(cfg, attempt - 1));
-        }
-    }
+    return retryLoop!T(cfg, clock, op, true, retryUnknownOutcome, true, false);
 }
 
 /// Run an initiating call `op` (`createProcessInstance`, `deployResource`,
@@ -522,6 +500,15 @@ T withNonIdempotentRetry(T)(const ref RetryConfig cfg, Clock clock, scope T dele
 T withInitiatingRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
     bool nonIdempotent, bool retryUnknownOutcome, bool retryBackpressure)
 {
+    return retryLoop!T(cfg, clock, op, nonIdempotent, retryUnknownOutcome, retryBackpressure, true);
+}
+
+/// The one loop behind `withNonIdempotentRetry` and `withInitiatingRetry`.
+/// `typedBackpressure`: a call that stops on 429 / 503 raises
+/// `BackpressureException` instead of the raw `ApiException`.
+private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
+    bool nonIdempotent, bool retryUnknownOutcome, bool retryBackpressure, bool typedBackpressure)
+{
     const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
     uint attempt = 0;
     bool unknownSeen;
@@ -534,7 +521,8 @@ T withInitiatingRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegat
             const abandoned = nonIdempotent && cast(RequestAbandonedException) err !is null;
             const unknown = nonIdempotent && (abandoned || isCallOutcomeUnknown(err));
             unknownSeen = unknownSeen || unknown;
-            const backpressure = isBackpressureStatus(err);
+            auto bpApi = cast(ApiException) err;
+            const backpressure = bpApi !is null && isBackpressureStatus(bpApi.status);
             const retry = abandoned ? false
                 : unknown ? retryUnknownOutcome
                 : backpressure ? retryBackpressure
@@ -544,19 +532,12 @@ T withInitiatingRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegat
             {
                 auto api = cast(ApiException) err;
                 if (unknownSeen) throw new OutcomeUnknownException(api is null ? 0 : api.status, attempt, err);
-                if (backpressure) throw new BackpressureException(api.status, attempt, err);
+                if (backpressure && typedBackpressure) throw new BackpressureException(api.status, attempt, err);
                 throw err;
             }
             clock.sleep(backoffDelayMs(cfg, attempt - 1));
         }
     }
-}
-
-/// Whether `err` is a 429 / 503 answer: the server did not take the call.
-bool isBackpressureStatus(Exception err)
-{
-    auto api = cast(ApiException) err;
-    return api !is null && (api.status == 429 || api.status == 503);
 }
 
 // #171: initiating calls on 429 / 503 fail fast unless opted in.
