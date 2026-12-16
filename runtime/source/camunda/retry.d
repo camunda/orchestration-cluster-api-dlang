@@ -451,13 +451,13 @@ T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe 
 }
 
 /// Whether a failed non-idempotent call (`createProcessInstance`) has an
-/// unknown outcome: HTTP 500, 502 or 504 (408 too), or a network failure
+/// unknown outcome: HTTP 500, 502 or 504, or a network failure
 /// after the request was sent. The server may have applied it.
 bool isCallOutcomeUnknown(Exception err)
 {
     if (auto net = cast(NetworkException) err) return !isNotSentNetworkError(net.msg);
     if (auto api = cast(ApiException) err)
-        return api.status == 500 || api.status == 502 || api.status == 504 || api.status == 408;
+        return api.status == 500 || api.status == 502 || api.status == 504;
     return false;
 }
 
@@ -528,6 +528,12 @@ unittest
     // Timeout after sending: the same.
     assert(cast(OutcomeUnknownException) run(false, (n) => new NetworkException("Timeout was reached")) !is null);
     assert(calls == 1);
+    // 408 is not an unknown outcome: it surfaces as the plain ApiException.
+    {
+        auto e = run(false, (n) => new ApiException(408, ""));
+        assert(cast(OutcomeUnknownException) e is null && cast(ApiException) e !is null);
+        assert(!isCallOutcomeUnknown(new ApiException(408, "")));
+    }
     // 429 / 503 / not sent: retried, then succeed.
     foreach (st; [429, 503])
     {
