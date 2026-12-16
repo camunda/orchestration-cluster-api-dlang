@@ -426,6 +426,24 @@ SendStage winHttpSendStage(uint code, WinHttpPhase phase) pure nothrow @nogc
     }
 }
 
+/// The phase a failed `WinHttpSendRequest` is classified in: if the
+/// SENDING_REQUEST callback never fired, no request byte was written, so
+/// any error (even a generic timeout during connect or TLS) is `setup`.
+WinHttpPhase sendFailurePhase(bool sendingStarted) pure nothrow @nogc
+{
+    return sendingStarted ? WinHttpPhase.send : WinHttpPhase.setup;
+}
+
+unittest
+{
+    // #168: a timeout or reset before the write started is not sent.
+    foreach (code; [12_002u, 12_030u, 10_054u, 12_152u])
+    {
+        assert(winHttpSendStage(code, sendFailurePhase(false)) == SendStage.notSent);
+        assert(winHttpSendStage(code, sendFailurePhase(true)) == SendStage.sent);
+    }
+}
+
 unittest
 {
     // #168: the Windows connect / resolve / TLS errors are not sent and
@@ -674,6 +692,7 @@ version (Windows)
         bool revocationHardFail; // CAMUNDA_TLS_REVOCATION_HARD_FAIL
         long sendBeforeMonoMs = long.max; // see `HttpRequest.sendBeforeMonoMs`
         bool sendDeadlineHit;    // the callback stopped a send that was too late
+        bool sendingStarted;     // SENDING_REQUEST fired: request bytes may be on the wire
         const(wchar)* host; // NUL-terminated, for the SSL policy
         string hostName;
         string trust;       // what the chain must end in, for messages
@@ -698,6 +717,7 @@ version (Windows)
         if (status != 0x10 /* WINHTTP_CALLBACK_STATUS_SENDING_REQUEST */ || context == 0) return 0;
         auto check = cast(TlsCheck) cast(void*) context;
         if (check.closed) return 0;
+        check.sendingStarted = true;
 
         string verify()
         {
@@ -1172,11 +1192,11 @@ version (Windows)
         if (h is null) throw lastError("cannot open a request to", req.url);
         scope (exit) if (check is null || !check.closed) WinHttpCloseHandle(h);
 
-        if (u.secure || req.sendBeforeMonoMs != long.max)
-        {
-            check = new TlsCheck;
-            check.sendBeforeMonoMs = req.sendBeforeMonoMs;
-        }
+        // Always installed: besides the TLS and send-time checks, the
+        // callback records whether the write began (#168), so a send-phase
+        // failure before it (a timeout while connecting) is `notSent`.
+        check = new TlsCheck;
+        check.sendBeforeMonoMs = req.sendBeforeMonoMs;
         if (u.secure)
         {
             // Every HTTPS request is checked in the send callback, before any
@@ -1306,7 +1326,7 @@ version (Windows)
                 throw new SendDeadlineException(check.failure);
             if (check !is null && check.failure.length)
                 throw new NetworkException("TLS: " ~ check.failure ~ " (" ~ redactUserinfo(req.url) ~ ")");
-            throw lastError("cannot send to", req.url, WinHttpPhase.send);
+            throw lastError("cannot send to", req.url, sendFailurePhase(check.sendingStarted));
         }
         armTimeouts("waiting for a response from");
         if (!WinHttpReceiveResponse(h, null))
