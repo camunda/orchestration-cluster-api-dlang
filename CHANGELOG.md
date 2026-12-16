@@ -1,3 +1,10 @@
+# [11.0.0-alpha.46](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.45...v11.0.0-alpha.46) (2026-12-16)
+
+
+### Bug Fixes
+
+* don't auto-retry createProcessInstance after an unknown outcome ([#169](https://github.com/camunda/orchestration-cluster-api-dlang/issues/169)) ([36887e6](https://github.com/camunda/orchestration-cluster-api-dlang/commit/36887e620ade82fda1407edd9d4f6f1934c9abd7)), closes [#168](https://github.com/camunda/orchestration-cluster-api-dlang/issues/168)
+
 # [11.0.0-alpha.45](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.44...v11.0.0-alpha.45) (2026-12-16)
 
 
