@@ -46,8 +46,24 @@ class RequestAbandonedException : CamundaException
     }
 }
 
+/// How far a failed request got before it failed (#168): known from the
+/// transport when it can tell, `unknown` otherwise (then the message decides).
+enum SendStage
+{
+    /// Not reported: classify by the message.
+    unknown,
+    /// Failed before any request byte went out (DNS, connect, TLS, waiting
+    /// for a pooled connection): not applied, safe to retry.
+    notSent,
+    /// Failed after the request was (or may have been) sent: the outcome is unknown.
+    sent,
+}
+
 class NetworkException : CamundaException
 {
+    /// How far the request got (`SendStage.unknown` when not reported).
+    SendStage stage;
+
     this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)
     {
         super("network error: " ~ msg, file, line, next);

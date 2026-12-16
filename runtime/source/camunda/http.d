@@ -467,6 +467,8 @@ struct HttpResult
     /// The request was never sent: its latest send time passed while it
     /// waited (`get` throws `SendDeadlineException`).
     bool notSent;
+    /// With a network `error`: how far the request got before it failed.
+    SendStage stage;
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
@@ -484,7 +486,12 @@ struct HttpResult
         if (abandoned) throw new RequestAbandonedException(error);
         if (notSent) throw new SendDeadlineException(error);
         if (configError) throw new CamundaException(error);
-        if (error.length) throw new NetworkException(error);
+        if (error.length)
+        {
+            auto n = new NetworkException(error);
+            n.stage = stage;
+            throw n;
+        }
         return cast(HttpResponse) response;
     }
 }
@@ -570,6 +577,7 @@ HttpResult queuedTimeout(ref const Submission s)
     HttpResult r;
     r.tag = s.tag;
     import std.conv : to;
+    r.stage = SendStage.notSent;
     r.error = "Timeout was reached: queued for a connection for longer than the "
         ~ s.req.timeoutMs.to!string ~ " ms timeout";
     return r;
@@ -987,7 +995,11 @@ final class HttpEngine
                     r.response = winHttpPerform(req);
                 }
                 catch (SendDeadlineException ex) r = sendDeadlineResult(s);
-                catch (NetworkException ex) r.error = ex.msg;
+                catch (NetworkException ex)
+                {
+                    r.error = ex.msg;
+                    r.stage = ex.stage;
+                }
                 catch (Exception ex)
                 {
                     r.error = ex.msg;
@@ -1692,4 +1704,59 @@ unittest
     closed.submit(req, ChanSink.of(results), 8);
     closed.close();
     assert(closed.lock.run({ return closed.exitStop == 0; }), "a closed engine is still registered");
+}
+
+// #168: a timeout is classed by stage. Against a listener that never
+// answers, a TLS handshake timeout is not sent (a create is retried), and
+// a timeout waiting for the response after the request went out is an
+// unknown outcome (a create is not resent).
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import std.exception : collectException;
+    import std.socket : InternetAddress, TcpSocket;
+    import camunda.clock : TestClock;
+    import camunda.config : RetryConfig;
+    import camunda.errors : NetworkException, OutcomeUnknownException, SendStage;
+    import camunda.retry : isNotSent, withNonIdempotentRetry;
+
+    // Accepts nothing: the kernel completes the TCP handshake and buffers
+    // the request bytes; no byte ever comes back.
+    auto listener = new TcpSocket;
+    scope (exit) listener.close();
+    listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+    listener.listen(16);
+    const port = (cast(InternetAddress) listener.localAddress).port.to!string;
+    RetryConfig cfg;
+    cfg.maxAttempts = 3;
+    cfg.baseDelayMs = 1;
+    cfg.maxDelayMs = 1;
+    Exception create(string scheme, out int calls)
+    {
+        HttpRequest req;
+        req.method = "POST";
+        req.url = scheme ~ "://127.0.0.1:" ~ port ~ "/v2/process-instances";
+        req.body_ = "{}";
+        req.contentType = "application/json";
+        req.timeoutMs = 300;
+        req.freshConnection = true;
+        int n;
+        auto e = collectException(withNonIdempotentRetry!HttpResponse(cfg, new TestClock, () @safe {
+            n += 1;
+            return perform(req);
+        }, false));
+        calls = n;
+        return e;
+    }
+    int calls;
+    // TLS handshake timeout: before the request was sent, retried to the budget.
+    auto tls = cast(NetworkException) create("https", calls);
+    assert(tls !is null && tls.stage == SendStage.notSent && isNotSent(tls), tls is null ? "no error" : tls.msg);
+    assert(calls == 3);
+    // Response timeout: sent, an unknown outcome, sent once.
+    auto u = cast(OutcomeUnknownException) create("http", calls);
+    assert(u !is null && calls == 1, u is null ? "not an unknown outcome" : u.msg);
+    auto net = cast(NetworkException) u.next;
+    assert(net !is null && net.stage == SendStage.sent && !isNotSent(net));
 }

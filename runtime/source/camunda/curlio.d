@@ -12,6 +12,7 @@ module camunda.curlio;
 version (Windows) {} else:
 
 import camunda.http;
+import camunda.errors : SendStage;
 import camunda.safeio : ThreadSafe, monoNowMs, ownText;
 import core.stdc.config : c_long;
 
@@ -485,6 +486,11 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     c_long status, opened;
     curl_easy_getinfo(t.easy, CurlInfo.response_code, &status);
     curl_easy_getinfo(t.easy, CurlInfo.num_connects, &opened);
+    // Read before the handle is recycled: used for the stage of a failure.
+    double pretransfer = 0;
+    c_long requestSize = 0;
+    curl_easy_getinfo(t.easy, CurlInfo.pretransfer_time, &pretransfer);
+    curl_easy_getinfo(t.easy, CurlInfo.request_size, &requestSize);
     connects = opened;
     curl_multi_remove_handle(multi, t.easy);
     curl_slist_free_all(cast(curl_slist*) t.headers);
@@ -497,6 +503,9 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     {
         const detail = fromStringz(t.errorBuffer.ptr);
         r.error = rcText(code) ~ (detail.length ? ": " ~ detail.idup : "");
+        // Stage (#168): no pretransfer and no request byte means the failure
+        // (a timeout included) hit during DNS, connect or TLS: not sent.
+        r.stage = sendStageOf(pretransfer, requestSize);
         return r;
     }
     r.response.status = cast(int) status;
@@ -632,4 +641,19 @@ unittest
         assert(collectException!SendDeadlineException(r.get) !is null);
     }
     assert(!sendDeadlineEnforceable());
+}
+
+/// The stage of a failed libcurl transfer (#168): before `pretransfer`
+/// (DNS, connect, TLS) and with no request byte written, it was not sent;
+/// otherwise the request may have reached the server.
+SendStage sendStageOf(double pretransferSeconds, long requestSize) pure nothrow @nogc
+{
+    return pretransferSeconds > 0 || requestSize > 0 ? SendStage.sent : SendStage.notSent;
+}
+
+unittest
+{
+    assert(sendStageOf(0, 0) == SendStage.notSent);
+    assert(sendStageOf(0.001, 0) == SendStage.sent);
+    assert(sendStageOf(0, 120) == SendStage.sent);
 }

@@ -58,6 +58,21 @@ bool isNotSentNetworkError(string msg) pure
     return false;
 }
 
+/// Whether `net` failed before the request was sent: the stage the
+/// transport reported (#168: a connect or TLS timeout is not sent, a
+/// response timeout is), else the message (`isNotSentNetworkError`).
+bool isNotSent(const NetworkException net) pure nothrow
+{
+    final switch (net.stage)
+    {
+    case SendStage.notSent: return true;
+    case SendStage.sent: return false;
+    case SendStage.unknown:
+        try return isNotSentNetworkError(net.msg);
+        catch (Exception) return false;
+    }
+}
+
 /// Retry rule for job commands (complete / fail / throw error). They are
 /// not idempotent: retry only when the server says the command was not
 /// applied (429, 503) or the request was never sent. Never on 504, 502,
@@ -65,7 +80,7 @@ bool isNotSentNetworkError(string msg) pure
 /// and a retry of an applied command gets 404.
 bool isJobCommandRetryable(Exception err)
 {
-    if (auto net = cast(NetworkException) err) return isNotSentNetworkError(net.msg);
+    if (auto net = cast(NetworkException) err) return isNotSent(net);
     if (auto api = cast(ApiException) err) return api.status == 429 || api.status == 503;
     return false;
 }
@@ -189,7 +204,7 @@ private void commandFacts(Exception err, out long status, out bool requestSent)
     if (auto net = cast(NetworkException) err)
     {
         status = 0;
-        requestSent = !isNotSentNetworkError(net.msg);
+        requestSent = !isNotSent(net);
         return;
     }
     if (auto api = cast(ApiException) err)
@@ -455,7 +470,7 @@ T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe 
 /// after the request was sent. The server may have applied it.
 bool isCallOutcomeUnknown(Exception err)
 {
-    if (auto net = cast(NetworkException) err) return !isNotSentNetworkError(net.msg);
+    if (auto net = cast(NetworkException) err) return !isNotSent(net);
     if (auto api = cast(ApiException) err)
         return api.status == 500 || api.status == 502 || api.status == 504;
     return false;
@@ -767,4 +782,42 @@ unittest
         &isRetryable, null);
     catch (Exception e) {}
     assert(calls == 10);
+}
+
+// #168: the transport's stage wins over the message. The same libcurl
+// "Timeout was reached" is not sent at connect and unknown after sending.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    NetworkException timeout(SendStage s)
+    {
+        auto n = new NetworkException("Timeout was reached");
+        n.stage = s;
+        return n;
+    }
+    assert(isNotSent(timeout(SendStage.notSent)) && isJobCommandRetryable(timeout(SendStage.notSent)));
+    assert(!isNotSent(timeout(SendStage.sent)) && isCallOutcomeUnknown(timeout(SendStage.sent)));
+    assert(!isNotSent(timeout(SendStage.unknown)));
+    // A message marker cannot override a reported `sent`.
+    auto refused = new NetworkException("Couldn't connect to server");
+    refused.stage = SendStage.sent;
+    assert(!isNotSent(refused));
+    RetryConfig cfg;
+    cfg.maxAttempts = 4;
+    cfg.baseDelayMs = 1;
+    cfg.maxDelayMs = 1;
+    int calls;
+    // Connect timeout on createProcessInstance: retried, then succeeds.
+    assert(collectException(withNonIdempotentRetry!int(cfg, new TestClock, () @safe {
+        if (++calls < 3) throw timeout(SendStage.notSent);
+        return calls;
+    }, false)) is null && calls == 3);
+    // Response timeout: unknown, not retried.
+    calls = 0;
+    auto e = cast(OutcomeUnknownException) collectException(withNonIdempotentRetry!int(cfg, new TestClock, delegate int() @safe {
+        ++calls;
+        throw timeout(SendStage.sent);
+    }, false));
+    assert(e !is null && calls == 1);
 }
