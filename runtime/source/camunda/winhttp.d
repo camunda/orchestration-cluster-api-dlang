@@ -387,7 +387,7 @@ string winHttpErrorName(uint code) pure nothrow
 enum WinHttpPhase
 {
     /// Before any request byte went on the wire: handle and option setup,
-    /// or a `WinHttpSendRequest` that failed before REQUEST_SENT.
+    /// or a `WinHttpSendRequest` that failed before SENDING_REQUEST.
     setup,
     /// `WinHttpReceiveResponse` and later, or a send that may have written
     /// the request: the outcome is unknown.
@@ -411,14 +411,16 @@ enum uint winHttpStatusRequestSent = 0x20;    // WINHTTP_CALLBACK_STATUS_REQUEST
 /// The phase a failed `WinHttpSendRequest` is classified in, from the last
 /// send callback status seen (0: none yet). It is `setup` (not sent, so
 /// retryable) only when the callback was installed and WinHTTP failed
-/// before REQUEST_SENT: no callback yet, or only SENDING_REQUEST. After
+/// before SENDING_REQUEST (no callback status yet). Once SENDING_REQUEST
+/// fired, request bytes may be on the wire even if REQUEST_SENT never
+/// follows (a timeout or reset mid-write). So after SENDING_REQUEST, after
 /// REQUEST_SENT, with any other status, or when the callback was not
 /// installed (stage unknown), it is `receive`: an unknown outcome whatever
 /// the error code, so a create is never resent.
 WinHttpPhase sendFailurePhase(bool callbackInstalled, uint lastStatus) pure nothrow @nogc
 {
     if (!callbackInstalled) return WinHttpPhase.receive;
-    if (lastStatus == 0 || lastStatus == winHttpStatusSendingRequest) return WinHttpPhase.setup;
+    if (lastStatus == 0) return WinHttpPhase.setup;
     return WinHttpPhase.receive;
 }
 
@@ -432,9 +434,10 @@ unittest
     assert(winHttpSendStage(12_029, sendFailurePhase(true, 0)) == SendStage.notSent);
     foreach (code; [12_029u, 10_061u, 12_175u, 12_002u, 12_030u, 10_054u, 12_152u, 0u])
     {
-        // Before REQUEST_SENT: not sent.
+        // No callback status yet: not sent.
         assert(winHttpSendStage(code, sendFailurePhase(true, 0)) == SendStage.notSent);
-        assert(winHttpSendStage(code, sendFailurePhase(true, winHttpStatusSendingRequest)) == SendStage.notSent);
+        // SENDING_REQUEST without REQUEST_SENT: bytes may be out, unknown outcome.
+        assert(winHttpSendStage(code, sendFailurePhase(true, winHttpStatusSendingRequest)) == SendStage.sent);
         // REQUEST_SENT fired: unknown outcome.
         assert(winHttpSendStage(code, sendFailurePhase(true, winHttpStatusRequestSent)) == SendStage.sent);
         // Any other status, or no callback (unknown stage): unknown outcome.
