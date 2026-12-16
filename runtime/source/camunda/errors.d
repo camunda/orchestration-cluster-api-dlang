@@ -66,6 +66,28 @@ class SendDeadlineException : CamundaException
     }
 }
 
+/// A non-idempotent call (`createProcessInstance`) failed in a way that
+/// does not say whether the server applied it: HTTP 500, 502 or 504, or a
+/// timeout or connection reset after the request was sent. The resource
+/// may exist: reconcile (e.g. search for it) before trying again. Not
+/// retried unless `retryUnknownOutcome` is on. `next` is the underlying
+/// `ApiException` or `NetworkException`.
+class OutcomeUnknownException : CamundaException
+{
+    /// The HTTP status of the last attempt; 0 for a network failure.
+    int status;
+    /// Attempts sent.
+    uint attempts;
+
+    this(int status, uint attempts, Throwable cause, string file = __FILE__, size_t line = __LINE__)
+    {
+        this.status = status;
+        this.attempts = attempts;
+        super(format("outcome unknown after %s attempt(s): %s", attempts, cause is null ? "" : cause.msg),
+            file, line, cause);
+    }
+}
+
 class SerializationException : CamundaException
 {
     this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)

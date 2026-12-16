@@ -304,6 +304,9 @@ final class Transport
             }
             HttpResponse unbounded() { return once(long.max); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
+            else if (isNonIdempotentCall(method, path))
+                res = withNonIdempotentRetry!HttpResponse(_config.retry, _clock, &unbounded,
+                    effectiveRetryUnknownOutcome(_config.retry.retryUnknownOutcome));
             else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded, &isRetryable);
         }
         catch (Exception e)
@@ -374,6 +377,9 @@ final class Transport
             }
             HttpResponse unbounded() { return once(long.max); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
+            else if (isNonIdempotentCall(method, path))
+                res = withNonIdempotentRetry!HttpResponse(_config.retry, _clock, &unbounded,
+                    effectiveRetryUnknownOutcome(_config.retry.retryUnknownOutcome));
             else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded, &isRetryable);
         }
         catch (Exception e)
@@ -836,6 +842,56 @@ private RetryCancellation tlsRetryCancellation;
 void setThreadRetryCancellation(RetryCancellation cancel)
 {
     tlsRetryCancellation = cancel;
+}
+
+// The per-call `retryUnknownOutcome` override on the current thread:
+// -1 unset, 0 off, 1 on (see `withRetryUnknownOutcome`).
+private int tlsRetryUnknownOutcome = -1;
+
+/// Run `op` with `retryUnknownOutcome` set to `on` for the non-idempotent
+/// calls it makes on the current thread (#168). The override wins over the
+/// client setting and `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`; nested calls
+/// restore the outer value.
+T withRetryUnknownOutcome(T)(bool on, scope T delegate() @safe op)
+{
+    const saved = tlsRetryUnknownOutcome;
+    tlsRetryUnknownOutcome = on ? 1 : 0;
+    scope (exit) tlsRetryUnknownOutcome = saved;
+    return op();
+}
+
+/// The `retryUnknownOutcome` in force on this thread: the per-call override
+/// when one is set, else `configured`.
+bool effectiveRetryUnknownOutcome(bool configured) nothrow @nogc
+{
+    return tlsRetryUnknownOutcome < 0 ? configured : tlsRetryUnknownOutcome == 1;
+}
+
+/// Whether `method path` is a non-idempotent call that must not be resent
+/// after an unknown outcome by default (#168): `POST /process-instances`.
+bool isNonIdempotentCall(string method, string path) pure nothrow @nogc
+{
+    import std.algorithm.searching : findSplitBefore;
+    if (method != "POST") return false;
+    auto p = path.findSplitBefore("?")[0];
+    if (p.length && p[0] == '/') p = p[1 .. $];
+    return p == "process-instances";
+}
+
+unittest
+{
+    assert(isNonIdempotentCall("POST", "/process-instances"));
+    assert(isNonIdempotentCall("POST", "process-instances?x=1"));
+    assert(!isNonIdempotentCall("POST", "/process-instances/search"));
+    assert(!isNonIdempotentCall("GET", "/process-instances"));
+    assert(!effectiveRetryUnknownOutcome(false) && effectiveRetryUnknownOutcome(true));
+    withRetryUnknownOutcome!int(true, () @safe {
+        assert(effectiveRetryUnknownOutcome(false));
+        withRetryUnknownOutcome!int(false, () @safe { assert(!effectiveRetryUnknownOutcome(true)); return 0; });
+        assert(effectiveRetryUnknownOutcome(false));
+        return 0;
+    });
+    assert(!effectiveRetryUnknownOutcome(false));
 }
 
 /// A cancellation hook for retry loops (see `JobLease.cancel` and
@@ -2443,4 +2499,65 @@ unittest
         assert(api !is null && api.status == 503, err is null ? "no error" : err.msg);
         assert(isJobCommandFailureFor(err, "1"));
     }
+}
+
+// #168: `POST /process-instances` on the wire. A 504 forever is sent once
+// and raises `OutcomeUnknownException`; with `retryUnknownOutcome` (config,
+// env var or per-call override, which wins) it is resent to the budget.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.conv : to;
+    import std.format : format;
+    int attempts(int status, string[string] cfg, int perCall, out Exception err)
+    {
+        auto port = Chan!int.make;
+        auto count = Chan!int.make;
+        auto quit = Chan!int.make;
+        auto server = spawnBackground(&statusServer, status, port, count, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "4",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "1",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "1",
+        ];
+        foreach (k, v; cfg) o.config[k] = v;
+        auto t = new Transport(o.withClock(new TestClock(0)));
+        scope (exit) t.close();
+        JSONValue call() { return t.requestJson("POST", "/process-instances", JSONValue.emptyObject, null); }
+        try
+        {
+            if (perCall < 0) call();
+            else withRetryUnknownOutcome!JSONValue(perCall == 1, &call);
+        }
+        catch (Exception e) err = e;
+        quit.put(1);
+        server.join();
+        joined = true;
+        int sent;
+        count.take(sent);
+        return sent;
+    }
+    Exception err;
+    foreach (st; [504, 502, 500])
+    {
+        assert(attempts(st, null, -1, err) == 1);
+        auto u = cast(OutcomeUnknownException) err;
+        assert(u !is null && u.status == st, err is null ? "no error" : err.msg);
+    }
+    string[string] on = ["CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "true"];
+    assert(attempts(504, on, -1, err) == 4 && cast(OutcomeUnknownException) err !is null);
+    // The per-call override wins over the setting, both ways.
+    assert(attempts(504, on, 0, err) == 1 && cast(OutcomeUnknownException) err !is null);
+    assert(attempts(504, null, 1, err) == 4);
+    // Not applied: retried as before.
+    assert(attempts(503, null, -1, err) == 4);
+    auto api = cast(ApiException) err;
+    assert(api !is null && api.status == 503, err is null ? "no error" : err.msg);
 }

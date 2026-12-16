@@ -450,6 +450,106 @@ T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe 
     }
 }
 
+/// Whether a failed non-idempotent call (`createProcessInstance`) has an
+/// unknown outcome: HTTP 500, 502 or 504 (408 too), or a network failure
+/// after the request was sent. The server may have applied it.
+bool isCallOutcomeUnknown(Exception err)
+{
+    if (auto net = cast(NetworkException) err) return !isNotSentNetworkError(net.msg);
+    if (auto api = cast(ApiException) err)
+        return api.status == 500 || api.status == 502 || api.status == 504 || api.status == 408;
+    return false;
+}
+
+/// Run a non-idempotent call `op` (camunda/orchestration-cluster-api-dlang#168).
+/// Not-applied failures (429, 503, never sent) are retried with backoff as
+/// `withRetry` does. After an unknown outcome (see `isCallOutcomeUnknown`)
+/// the call is not resent unless `retryUnknownOutcome`, in which case it
+/// is resent within `cfg.maxAttempts`. Either way, a call that ends after
+/// some unknown outcome raises `OutcomeUnknownException` (its `next` is
+/// the last failure).
+T withNonIdempotentRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
+    bool retryUnknownOutcome)
+{
+    const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
+    uint attempt = 0;
+    bool unknownSeen;
+    while (true)
+    {
+        try return op();
+        catch (Exception err)
+        {
+            attempt += 1;
+            const unknown = isCallOutcomeUnknown(err);
+            unknownSeen = unknownSeen || unknown;
+            const retry = unknown ? retryUnknownOutcome : isJobCommandRetryable(err);
+            if (!retry || attempt >= maxAttempts)
+            {
+                if (!unknownSeen) throw err;
+                auto api = cast(ApiException) err;
+                throw new OutcomeUnknownException(api is null ? 0 : api.status, attempt, err);
+            }
+            clock.sleep(backoffDelayMs(cfg, attempt - 1));
+        }
+    }
+}
+
+// #168: createProcessInstance after an unknown outcome.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    RetryConfig cfg;
+    cfg.maxAttempts = 4; // maxRetries: 3
+    cfg.baseDelayMs = 1;
+    cfg.maxDelayMs = 2;
+    int calls;
+    Exception run(bool optIn, Exception delegate(int) @safe failure)
+    {
+        calls = 0;
+        auto clock = new TestClock;
+        return collectException(withNonIdempotentRetry!int(cfg, clock, delegate int() @safe {
+            calls += 1;
+            if (auto e = failure(calls)) throw e;
+            return calls;
+        }, optIn));
+    }
+    // 504, 502, 500: one attempt, then the outcome-unknown error.
+    foreach (st; [504, 502, 500])
+    {
+        auto e = cast(OutcomeUnknownException) run(false, (n) => new ApiException(st, ""));
+        assert(e !is null && e.status == st && e.attempts == 1 && calls == 1);
+        assert(cast(ApiException) e.next !is null);
+    }
+    // A reset after sending: the same.
+    auto reset = cast(OutcomeUnknownException) run(false,
+        (n) => new NetworkException("Failure when receiving data from the peer"));
+    assert(reset !is null && reset.status == 0 && calls == 1);
+    // Timeout after sending: the same.
+    assert(cast(OutcomeUnknownException) run(false, (n) => new NetworkException("Timeout was reached")) !is null);
+    assert(calls == 1);
+    // 429 / 503 / not sent: retried, then succeed.
+    foreach (st; [429, 503])
+    {
+        assert(run(false, (n) => n < 3 ? new ApiException(st, "") : null) is null);
+        assert(calls == 3);
+        auto e = run(false, (n) => new ApiException(st, ""));
+        assert(cast(ApiException) e !is null && calls == 4);
+    }
+    assert(run(false, (n) => n < 2 ? new NetworkException("Couldn't connect to server") : null) is null);
+    assert(calls == 2);
+    // Opt-in: resent to the budget, then the outcome-unknown error.
+    auto opt = cast(OutcomeUnknownException) run(true, (n) => new ApiException(504, ""));
+    assert(opt !is null && opt.attempts == 4 && calls == 4);
+    assert(run(true, (n) => n < 2 ? new ApiException(504, "") : null) is null && calls == 2);
+    // An unknown outcome followed by a not-applied one is still unknown.
+    auto mixed = run(true, (n) => n == 1 ? new ApiException(504, "") : new ApiException(503, ""));
+    assert(cast(OutcomeUnknownException) mixed !is null && calls == 4);
+    // Definite rejections pass through.
+    auto bad = run(false, (n) => new ApiException(400, ""));
+    assert(cast(ApiException) bad !is null && cast(OutcomeUnknownException) bad is null && calls == 1);
+}
+
 unittest
 {
     // Post-send WinHTTP messages are never "not sent", whatever the code name.
