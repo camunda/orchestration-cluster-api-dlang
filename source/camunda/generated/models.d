@@ -9671,7 +9671,7 @@ struct CaseFilter
         return this;
     }
 
-    /// Filters cases by their stages. A case matches an entry when at least one of its stages matches all properties of that entry. The case must match all entries.
+    /// Filters cases by their stages. A case matches an entry when at least one of its stages matches all properties of that entry. The case must match all entries. At most 10 entries are allowed; a request with more is rejected with a 400 `INVALID_ARGUMENT`.
     bool has_stages() const { return jsonHas(raw, "stages"); }
     CaseStageFilter[] stages() const { return jsonMapArray(raw, "stages", (JSONValue v) => CaseStageFilter.fromJson(v)); }
     ref CaseFilter stages(CaseStageFilter[] value) return
@@ -31094,7 +31094,7 @@ struct SetVariableRequest
         return this;
     }
 
-    /// If set to `true`, the variables are merged strictly into the local scope (as specified by the `elementInstanceKey`). Otherwise, the variables are propagated to upper scopes and set at the outermost one.  Let's consider the following example: There are two scopes '1' and '2'. Scope '1' is the parent scope of '2'. The effective variables of the scopes are: 1 => { "foo" : 2 } 2 => { "bar" : 1 }  An update request with elementInstanceKey as '2', variables { "foo": 5 }, and local set to `true` leaves scope '1' unchanged and adjusts scope '2' to { "bar": 1, "foo": 5 }. By default, with local set to `false`, scope '1' will be { "foo": 5 } and scope '2' will be { "bar": 1 }.
+    /// If set to `true`, the variables are written only to the scope given by the `elementInstanceKey`. Parent scopes are not changed.  If set to `false`, each variable is written to the closest scope that already has a variable with that name. The search starts at the given scope and continues through its parent scopes up to the process instance. If no scope has such a variable, it is created in the process instance scope.  Let's consider the following example: There are two scopes '1' and '2'. Scope '1' is the parent scope of '2'. The effective variables of the scopes are: 1 => { "foo" : 2 } 2 => { "bar" : 1 }  An update request with elementInstanceKey as '2', variables { "foo": 5 }, and local set to `true` leaves scope '1' unchanged and adjusts scope '2' to { "bar": 1, "foo": 5 }. By default, with local set to `false`, scope '1' will be { "foo": 5 } and scope '2' will be { "bar": 1 }.
     bool has_local() const { return jsonHas(raw, "local"); }
     bool local() const { return jsonGetBool(raw, "local"); }
     ref SetVariableRequest local(bool value) return

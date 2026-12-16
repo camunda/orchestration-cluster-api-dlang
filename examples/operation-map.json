@@ -545,6 +545,13 @@
       "region": "GetBatchOperation"
     }
   ],
+  "getCase": [
+    {
+      "file": "case.d",
+      "label": "Get case",
+      "region": "GetCase"
+    }
+  ],
   "getClock": [
     {
       "file": "clock.d",

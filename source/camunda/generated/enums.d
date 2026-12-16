@@ -962,6 +962,7 @@ enum JobKindEnum : string
     EXECUTION_LISTENER = "EXECUTION_LISTENER",
     TASK_LISTENER = "TASK_LISTENER",
     AD_HOC_SUB_PROCESS = "AD_HOC_SUB_PROCESS",
+    CALL_ACTIVITY_STUB = "CALL_ACTIVITY_STUB",
 }
 
 JobKindEnum parseJobKindEnum(string value)
@@ -972,6 +973,7 @@ JobKindEnum parseJobKindEnum(string value)
     case "EXECUTION_LISTENER": return JobKindEnum.EXECUTION_LISTENER;
     case "TASK_LISTENER": return JobKindEnum.TASK_LISTENER;
     case "AD_HOC_SUB_PROCESS": return JobKindEnum.AD_HOC_SUB_PROCESS;
+    case "CALL_ACTIVITY_STUB": return JobKindEnum.CALL_ACTIVITY_STUB;
     default: throw new EnumDecodeError("JobKindEnum", value);
     }
 }

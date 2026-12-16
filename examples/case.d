@@ -18,4 +18,13 @@ void search_cases(CamundaClient client, CaseSearchQuery body_)
 }
 // endregion SearchCases
 
+// region GetCase
+/// Get case (`GET /cases/{caseKey}`).
+void get_case(CamundaClient client, CaseKey caseKey)
+{
+    auto result = client.getCase(caseKey);
+    cast(void) result;
+}
+// endregion GetCase
+
 void main() {}

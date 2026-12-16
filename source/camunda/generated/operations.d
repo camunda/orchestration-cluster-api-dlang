@@ -302,6 +302,15 @@ mixin template GeneratedOperations()
         return CaseSearchQueryResult.fromJson(payload);
     }
 
+    /// Get case (`GET /cases/{caseKey}`).
+    CaseResult getCase(CaseKey caseKey)
+    {
+    const caseKeyPath = caseKey.value;
+        const path_ = "/cases/" ~ encodeComponent(caseKeyPath);
+        auto payload = this.requestJson("GET", path_, JSONValue.init, null);
+        return CaseResult.fromJson(payload);
+    }
+
     /// Get internal clock (`GET /clock`).
     ClockResult getClock()
     {
