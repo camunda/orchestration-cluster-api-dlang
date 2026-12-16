@@ -95,6 +95,9 @@ class OutcomeUnknownException : CamundaException
     int status;
     /// Attempts sent.
     uint attempts;
+    /// The failure of the final attempt when it differs from `next` (the
+    /// uncertain attempt), e.g. a 503 after an earlier 504; else null.
+    Exception finalFailure;
 
     this(int status, uint attempts, Throwable cause, string file = __FILE__, size_t line = __LINE__)
     {

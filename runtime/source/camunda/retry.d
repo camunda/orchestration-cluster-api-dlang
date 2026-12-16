@@ -537,7 +537,11 @@ private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate(
                 auto api = cast(ApiException) err;
                 // The most uncertain outcome across all attempts wins.
                 if (lastUnknown !is null)
-                    throw new OutcomeUnknownException(api is null ? 0 : api.status, attempt, lastUnknown);
+                {
+                    auto u = new OutcomeUnknownException(api is null ? 0 : api.status, attempt, lastUnknown);
+                    if (lastUnknown !is err) u.finalFailure = err;
+                    throw u;
+                }
                 if (backpressure && typedBackpressure) throw new BackpressureException(api.status, attempt, err);
                 throw err;
             }
@@ -597,6 +601,8 @@ unittest
         assert(e !is null && e.status == 503 && e.attempts == 2 && calls == 2);
         assert(clock.sleeps.length == 1);
         assert(cast(ApiException) e.next !is null && (cast(ApiException) e.next).status == 504);
+        import camunda.backpressure : isBackpressureError;
+        assert(isBackpressureError(e));
     }
     // Attempt 1 times out after sending, attempt 2 gets backpressure: the
     // result is the unknown outcome carrying attempt 1, never a retryable
@@ -611,6 +617,11 @@ unittest
             assert(u !is null && cast(BackpressureException) e is null);
             assert(u.status == st && u.attempts == (optIn ? 4 : 2) && calls == u.attempts);
             assert(cast(NetworkException) u.next !is null);
+            // Admission control still sees the final backpressure.
+            auto fin = cast(ApiException) u.finalFailure;
+            assert(fin !is null && fin.status == st);
+            import camunda.backpressure : isBackpressureError;
+            assert(isBackpressureError(u));
         }
     // Abandoned during shutdown: never resent, even with both opt-ins.
     {
