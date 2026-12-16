@@ -58,6 +58,21 @@ bool isNotSentNetworkError(string msg) pure
     return false;
 }
 
+/// Whether `net` failed before the request was sent: the stage the
+/// transport reported (#168: a connect or TLS timeout is not sent, a
+/// response timeout is), else the message (`isNotSentNetworkError`).
+bool isNotSent(const NetworkException net) pure nothrow
+{
+    final switch (net.stage)
+    {
+    case SendStage.notSent: return true;
+    case SendStage.sent: return false;
+    case SendStage.unknown:
+        try return isNotSentNetworkError(net.msg);
+        catch (Exception) return false;
+    }
+}
+
 /// Retry rule for job commands (complete / fail / throw error). They are
 /// not idempotent: retry only when the server says the command was not
 /// applied (429, 503) or the request was never sent. Never on 504, 502,
@@ -65,7 +80,7 @@ bool isNotSentNetworkError(string msg) pure
 /// and a retry of an applied command gets 404.
 bool isJobCommandRetryable(Exception err)
 {
-    if (auto net = cast(NetworkException) err) return isNotSentNetworkError(net.msg);
+    if (auto net = cast(NetworkException) err) return isNotSent(net);
     if (auto api = cast(ApiException) err) return api.status == 429 || api.status == 503;
     return false;
 }
@@ -189,7 +204,7 @@ private void commandFacts(Exception err, out long status, out bool requestSent)
     if (auto net = cast(NetworkException) err)
     {
         status = 0;
-        requestSent = !isNotSentNetworkError(net.msg);
+        requestSent = !isNotSent(net);
         return;
     }
     if (auto api = cast(ApiException) err)
@@ -450,6 +465,121 @@ T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe 
     }
 }
 
+/// Whether a failed non-idempotent call (`createProcessInstance`) has an
+/// unknown outcome: HTTP 500, 502 or 504, or a network failure
+/// after the request was sent. The server may have applied it.
+bool isCallOutcomeUnknown(Exception err)
+{
+    if (auto net = cast(NetworkException) err) return !isNotSent(net);
+    if (auto api = cast(ApiException) err)
+        return api.status == 500 || api.status == 502 || api.status == 504;
+    return false;
+}
+
+/// Run a non-idempotent call `op` (camunda/orchestration-cluster-api-dlang#168).
+/// Not-applied failures (429, 503, never sent) are retried with backoff as
+/// `withRetry` does. After an unknown outcome (see `isCallOutcomeUnknown`)
+/// the call is not resent unless `retryUnknownOutcome`, in which case it
+/// is resent within `cfg.maxAttempts`. Either way, a call that ends after
+/// some unknown outcome raises `OutcomeUnknownException` (its `next` is
+/// the last failure).
+T withNonIdempotentRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
+    bool retryUnknownOutcome)
+{
+    const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
+    uint attempt = 0;
+    bool unknownSeen;
+    while (true)
+    {
+        try return op();
+        catch (Exception err)
+        {
+            attempt += 1;
+            // Abandoned (client closing): the outcome is unknown, never resent.
+            const abandoned = cast(RequestAbandonedException) err !is null;
+            const unknown = abandoned || isCallOutcomeUnknown(err);
+            unknownSeen = unknownSeen || unknown;
+            const retry = abandoned ? false : unknown ? retryUnknownOutcome : isJobCommandRetryable(err);
+            if (!retry || attempt >= maxAttempts)
+            {
+                if (!unknownSeen) throw err;
+                auto api = cast(ApiException) err;
+                throw new OutcomeUnknownException(api is null ? 0 : api.status, attempt, err);
+            }
+            clock.sleep(backoffDelayMs(cfg, attempt - 1));
+        }
+    }
+}
+
+// #168: createProcessInstance after an unknown outcome.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    RetryConfig cfg;
+    cfg.maxAttempts = 4; // maxRetries: 3
+    cfg.baseDelayMs = 1;
+    cfg.maxDelayMs = 2;
+    int calls;
+    Exception run(bool optIn, Exception delegate(int) @safe failure)
+    {
+        calls = 0;
+        auto clock = new TestClock;
+        return collectException(withNonIdempotentRetry!int(cfg, clock, delegate int() @safe {
+            calls += 1;
+            if (auto e = failure(calls)) throw e;
+            return calls;
+        }, optIn));
+    }
+    // 504, 502, 500: one attempt, then the outcome-unknown error.
+    foreach (st; [504, 502, 500])
+    {
+        auto e = cast(OutcomeUnknownException) run(false, (n) => new ApiException(st, ""));
+        assert(e !is null && e.status == st && e.attempts == 1 && calls == 1);
+        assert(cast(ApiException) e.next !is null);
+    }
+    // A reset after sending: the same.
+    auto reset = cast(OutcomeUnknownException) run(false,
+        (n) => new NetworkException("Failure when receiving data from the peer"));
+    assert(reset !is null && reset.status == 0 && calls == 1);
+    // Timeout after sending: the same.
+    assert(cast(OutcomeUnknownException) run(false, (n) => new NetworkException("Timeout was reached")) !is null);
+    assert(calls == 1);
+    // 408 is not an unknown outcome: it surfaces as the plain ApiException.
+    {
+        auto e = run(false, (n) => new ApiException(408, ""));
+        assert(cast(OutcomeUnknownException) e is null && cast(ApiException) e !is null);
+        assert(!isCallOutcomeUnknown(new ApiException(408, "")));
+    }
+    // 429 / 503 / not sent: retried, then succeed.
+    foreach (st; [429, 503])
+    {
+        assert(run(false, (n) => n < 3 ? new ApiException(st, "") : null) is null);
+        assert(calls == 3);
+        auto e = run(false, (n) => new ApiException(st, ""));
+        assert(cast(ApiException) e !is null && calls == 4);
+    }
+    assert(run(false, (n) => n < 2 ? new NetworkException("Couldn't connect to server") : null) is null);
+    assert(calls == 2);
+    // Opt-in: resent to the budget, then the outcome-unknown error.
+    auto opt = cast(OutcomeUnknownException) run(true, (n) => new ApiException(504, ""));
+    assert(opt !is null && opt.attempts == 4 && calls == 4);
+    assert(run(true, (n) => n < 2 ? new ApiException(504, "") : null) is null && calls == 2);
+    // An unknown outcome followed by a not-applied one is still unknown.
+    auto mixed = run(true, (n) => n == 1 ? new ApiException(504, "") : new ApiException(503, ""));
+    assert(cast(OutcomeUnknownException) mixed !is null && calls == 4);
+    // Abandoned while in flight: unknown outcome, never resent, even opted in.
+    foreach (optIn; [false, true])
+    {
+        auto ab = cast(OutcomeUnknownException) run(optIn, (n) => new RequestAbandonedException("closed"));
+        assert(ab !is null && ab.status == 0 && ab.attempts == 1 && calls == 1);
+        assert(cast(RequestAbandonedException) ab.next !is null);
+    }
+    // Definite rejections pass through.
+    auto bad = run(false, (n) => new ApiException(400, ""));
+    assert(cast(ApiException) bad !is null && cast(OutcomeUnknownException) bad is null && calls == 1);
+}
+
 unittest
 {
     // Post-send WinHTTP messages are never "not sent", whatever the code name.
@@ -652,4 +782,42 @@ unittest
         &isRetryable, null);
     catch (Exception e) {}
     assert(calls == 10);
+}
+
+// #168: the transport's stage wins over the message. The same libcurl
+// "Timeout was reached" is not sent at connect and unknown after sending.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    NetworkException timeout(SendStage s)
+    {
+        auto n = new NetworkException("Timeout was reached");
+        n.stage = s;
+        return n;
+    }
+    assert(isNotSent(timeout(SendStage.notSent)) && isJobCommandRetryable(timeout(SendStage.notSent)));
+    assert(!isNotSent(timeout(SendStage.sent)) && isCallOutcomeUnknown(timeout(SendStage.sent)));
+    assert(!isNotSent(timeout(SendStage.unknown)));
+    // A message marker cannot override a reported `sent`.
+    auto refused = new NetworkException("Couldn't connect to server");
+    refused.stage = SendStage.sent;
+    assert(!isNotSent(refused));
+    RetryConfig cfg;
+    cfg.maxAttempts = 4;
+    cfg.baseDelayMs = 1;
+    cfg.maxDelayMs = 1;
+    int calls;
+    // Connect timeout on createProcessInstance: retried, then succeeds.
+    assert(collectException(withNonIdempotentRetry!int(cfg, new TestClock, () @safe {
+        if (++calls < 3) throw timeout(SendStage.notSent);
+        return calls;
+    }, false)) is null && calls == 3);
+    // Response timeout: unknown, not retried.
+    calls = 0;
+    auto e = cast(OutcomeUnknownException) collectException(withNonIdempotentRetry!int(cfg, new TestClock, delegate int() @safe {
+        ++calls;
+        throw timeout(SendStage.sent);
+    }, false));
+    assert(e !is null && calls == 1);
 }

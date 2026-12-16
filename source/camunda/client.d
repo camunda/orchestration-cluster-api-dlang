@@ -33,7 +33,28 @@ public import camunda.transport : CamundaOptions;
 /// with `threadSafe`.
 final class CamundaClient
 {
-    mixin GeneratedOperations;
+    mixin GeneratedOperations generatedOps;
+    alias createProcessInstance = generatedOps.createProcessInstance;
+
+    /// `createProcessInstance` with a per-call `retryUnknownOutcome` that
+    /// wins over the client setting and `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`
+    /// (#168). Off: an unknown outcome (500, 502, 504, a timeout or reset
+    /// after sending) raises `OutcomeUnknownException` after one attempt.
+    /// On: the call is resent within the attempt budget; the instance may
+    /// then be created more than once.
+    CreateProcessInstanceResult createProcessInstance(ProcessInstanceCreationInstruction body_,
+        bool retryUnknownOutcome)
+    {
+        return withRetryUnknownOutcome(retryUnknownOutcome, () => generatedOps.createProcessInstance(body_));
+    }
+
+    /// Run `op` with `retryUnknownOutcome` overridden for the calls it makes
+    /// on this thread (see `createProcessInstance`).
+    T withRetryUnknownOutcome(T)(bool on, scope T delegate() @safe op)
+    {
+        import camunda.transport : tlsOverride = withRetryUnknownOutcome;
+        return tlsOverride!T(on, op);
+    }
 
     private Transport _t;
 
@@ -420,4 +441,15 @@ unittest
     assert(ProcessInstanceKey.fromJson(JSONValue("7")).value == "7");
     assert(BackupIdPrefix.fromJson(JSONValue(null)).value is null);
     assert(BackupIdPrefix.fromJson(JSONValue("nightly")).value == "nightly");
+}
+
+// #168: the per-call `retryUnknownOutcome` overload sits beside the generated one.
+unittest
+{
+    static assert(__traits(compiles, (CamundaClient c) =>
+        c.createProcessInstance(ProcessInstanceCreationInstruction.init, true)));
+    static assert(__traits(compiles, (CamundaClient c) =>
+        c.createProcessInstance(ProcessInstanceCreationInstruction.init)));
+    static assert(__traits(compiles, (CamundaClient c) =>
+        c.withRetryUnknownOutcome(false, () => c.createProcessInstance())));
 }

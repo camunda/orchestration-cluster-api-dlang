@@ -42,6 +42,12 @@ struct RetryConfig
     uint maxAttempts = 3;
     long baseDelayMs = 100;
     long maxDelayMs = 2000;
+    /// Whether a non-idempotent call (`createProcessInstance`) is resent,
+    /// within `maxAttempts`, after an unknown outcome (500, 502, 504, a
+    /// timeout or reset after sending). Off by default: the call raises
+    /// `OutcomeUnknownException` after that attempt.
+    /// `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`.
+    bool retryUnknownOutcome = false;
 }
 
 /// Whether job `failJob` / `throwError` commands sent without a job lease
@@ -237,6 +243,8 @@ struct CamundaConfig
         c.retry.maxAttempts = cast(uint) parseLong(get("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS"), 3);
         c.retry.baseDelayMs = parseLong(get("CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS"), 100);
         c.retry.maxDelayMs = parseLong(get("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS"), 2000);
+        c.retry.retryUnknownOutcome = parseStrictBool(get("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME"),
+            "CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", false);
         c.httpMaxConnections = cast(int) parseLong(get("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS"), 16);
 
         c.tls.cert = get("CAMUNDA_MTLS_CERT");
@@ -398,6 +406,18 @@ private bool parseBool(string s, bool fallback)
     case "1", "true", "yes", "on": return true;
     case "0", "false", "no", "off": return false;
     default: return fallback;
+    }
+}
+
+private bool parseStrictBool(string s, string name, bool fallback)
+{
+    if (s is null || !s.length) return fallback;
+    switch (s.toLower)
+    {
+    case "true": return true;
+    case "false": return false;
+    default:
+        throw new ConfigException(format("invalid %s '%s' (expected true or false)", name, s));
     }
 }
 
@@ -792,4 +812,19 @@ unittest
     assert(!CamundaConfig.fromMap(null).tls.revocationHardFail);
     assert(CamundaConfig.fromMap(["CAMUNDA_TLS_REVOCATION_HARD_FAIL": "true"]).tls.revocationHardFail);
     assert(!CamundaConfig.fromMap(["CAMUNDA_TLS_REVOCATION_HARD_FAIL": "false"]).tls.revocationHardFail);
+}
+
+// #168: the `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` setting.
+unittest
+{
+    assert(!CamundaConfig.fromMap(null).retry.retryUnknownOutcome);
+    assert(CamundaConfig.fromMap(["CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "true"]).retry.retryUnknownOutcome);
+    assert(!CamundaConfig.fromMap(["CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "FALSE"]).retry.retryUnknownOutcome);
+    auto env = function string(string k) @safe {
+        return k == "CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME" ? "true" : null;
+    };
+    assert(CamundaConfig.resolve(null, env).retry.retryUnknownOutcome);
+    assert(!CamundaConfig.resolve(["CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "false"], env).retry.retryUnknownOutcome);
+    import std.exception : assertThrown;
+    assertThrown!ConfigException(CamundaConfig.fromMap(["CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "maybe"]));
 }

@@ -46,8 +46,24 @@ class RequestAbandonedException : CamundaException
     }
 }
 
+/// How far a failed request got before it failed (#168): known from the
+/// transport when it can tell, `unknown` otherwise (then the message decides).
+enum SendStage
+{
+    /// Not reported: classify by the message.
+    unknown,
+    /// Failed before any request byte went out (DNS, connect, TLS, waiting
+    /// for a pooled connection): not applied, safe to retry.
+    notSent,
+    /// Failed after the request was (or may have been) sent: the outcome is unknown.
+    sent,
+}
+
 class NetworkException : CamundaException
 {
+    /// How far the request got (`SendStage.unknown` when not reported).
+    SendStage stage;
+
     this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)
     {
         super("network error: " ~ msg, file, line, next);
@@ -63,6 +79,29 @@ class SendDeadlineException : CamundaException
     this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)
     {
         super(msg, file, line, next);
+    }
+}
+
+/// A non-idempotent call (`createProcessInstance`) failed in a way that
+/// does not say whether the server applied it: HTTP 500, 502 or 504, or a
+/// timeout or connection reset after the request was sent, or the client
+/// closing while it was in flight (never resent). The resource
+/// may exist: reconcile (e.g. search for it) before trying again. Not
+/// retried unless `retryUnknownOutcome` is on. `next` is the underlying
+/// `ApiException` or `NetworkException`.
+class OutcomeUnknownException : CamundaException
+{
+    /// The HTTP status of the last attempt; 0 for a network failure.
+    int status;
+    /// Attempts sent.
+    uint attempts;
+
+    this(int status, uint attempts, Throwable cause, string file = __FILE__, size_t line = __LINE__)
+    {
+        this.status = status;
+        this.attempts = attempts;
+        super(format("outcome unknown after %s attempt(s): %s", attempts, cause is null ? "" : cause.msg),
+            file, line, cause);
     }
 }
 

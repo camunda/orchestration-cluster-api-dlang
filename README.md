@@ -506,6 +506,27 @@ or on the command line with
 slots) this cut worker RSS from 60 MB to 47 MB with no measurable throughput
 cost. `MALLOC_ARENA_MAX=2` and `gc:precise` made no difference.
 
+## Unknown outcomes
+
+`createProcessInstance` is not idempotent. When it fails with HTTP 500, 502
+or 504, or a timeout or connection reset after the request was sent, the
+instance may already exist, so the SDK does **not** resend it. The call
+raises `OutcomeUnknownException` (a `CamundaException`, not an
+`ApiException`; `status` is the HTTP status, or 0 for a network failure,
+and `next` is the underlying error). Reconcile before you try again, for
+example by searching for the instance. 429, 503 and failures before the
+request was sent are still retried with backoff.
+
+To resend after an unknown outcome anyway (within the normal attempt
+budget, `CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS`), turn on
+`retryUnknownOutcome`. A duplicate instance can then be created.
+
+- the client setting `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` (`true` / `false`,
+  default `false`), from `CamundaOptions.create.withKey` or the environment;
+- per call, which wins over both:
+  `client.createProcessInstance(instruction, true)`, or
+  `client.withRetryUnknownOutcome(true, () => ...)` for the calls a delegate makes.
+
 ## Eventual consistency
 
 Reads against secondary storage may lag a write. `eventual` polls until the
@@ -551,6 +572,7 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS` | `3` | Total HTTP attempts for transient failures (429, 502, 503, 504, network). |
 | `CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS` | `100` | Base backoff delay, in milliseconds. |
 | `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | `2000` | Backoff cap, in milliseconds. |
+| `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `false` | `true` or `false`: whether `createProcessInstance` is resent (within the attempt budget) after an unknown outcome (500, 502, 504, a timeout or reset after sending). Off: it raises `OutcomeUnknownException` after one attempt. A per-call override wins (see "Unknown outcomes"). |
 | `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` | `16` | Most requests a client has in flight at once (they run on its I/O thread), which bounds its connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` come on top, so they never hold back a job completion. |
 | `CAMUNDA_SDK_EVENTUAL_POLL_DEFAULT_MS` | `10000` | Default overall timeout for `eventual` polling, in milliseconds. |
 | `CAMUNDA_SDK_LOG_LEVEL` | `info` | `off`, `error`, `warn`, `info`, `debug`, or `trace`. |
