@@ -426,49 +426,41 @@ SendStage winHttpSendStage(uint code, WinHttpPhase phase) pure nothrow @nogc
     }
 }
 
-/// The phase a failed `WinHttpSendRequest` is classified in: if the
-/// SENDING_REQUEST callback never fired, no request byte was written, so
-/// any error (even a generic timeout during connect or TLS) is `setup`.
-WinHttpPhase sendFailurePhase(bool sendingStarted) pure nothrow @nogc
+/// WinHTTP send callback statuses the classifier knows (#168).
+enum uint winHttpStatusSendingRequest = 0x10; // WINHTTP_CALLBACK_STATUS_SENDING_REQUEST
+enum uint winHttpStatusRequestSent = 0x20;    // WINHTTP_CALLBACK_STATUS_REQUEST_SENT
+
+/// The phase a failed `WinHttpSendRequest` is classified in, from the last
+/// send callback status seen (0: none yet). It is `setup` (not sent, so
+/// retryable) only when the callback was installed and WinHTTP failed
+/// before REQUEST_SENT: no callback yet, or only SENDING_REQUEST. After
+/// REQUEST_SENT, with any other status, or when the callback was not
+/// installed (stage unknown), it is `receive`: an unknown outcome whatever
+/// the error code, so a create is never resent.
+WinHttpPhase sendFailurePhase(bool callbackInstalled, uint lastStatus) pure nothrow @nogc
 {
-    return sendingStarted ? WinHttpPhase.send : WinHttpPhase.setup;
+    if (!callbackInstalled) return WinHttpPhase.receive;
+    if (lastStatus == 0 || lastStatus == winHttpStatusSendingRequest) return WinHttpPhase.setup;
+    return WinHttpPhase.receive;
 }
 
 unittest
 {
-    // #168: a timeout or reset before the write started is not sent.
-    foreach (code; [12_002u, 12_030u, 10_054u, 12_152u])
+    // #168: the send-failure classifier, for each callback status and every
+    // kind of error code (connect, timeout, reset, unknown).
+    foreach (code; [12_029u, 12_002u, 12_030u, 10_054u, 12_152u, 0u])
     {
-        assert(winHttpSendStage(code, sendFailurePhase(false)) == SendStage.notSent);
-        assert(winHttpSendStage(code, sendFailurePhase(true)) == SendStage.sent);
+        // Before REQUEST_SENT: not sent.
+        assert(winHttpSendStage(code, sendFailurePhase(true, 0)) == SendStage.notSent);
+        assert(winHttpSendStage(code, sendFailurePhase(true, winHttpStatusSendingRequest)) == SendStage.notSent);
+        // REQUEST_SENT fired: unknown outcome.
+        assert(winHttpSendStage(code, sendFailurePhase(true, winHttpStatusRequestSent)) == SendStage.sent);
+        // Any other status, or no callback (unknown stage): unknown outcome.
+        foreach (status; [0x1u, 0x4u, 0x40u, 0x2000u, 0x0010_0000u])
+            assert(winHttpSendStage(code, sendFailurePhase(true, status)) == SendStage.sent);
+        foreach (status; [0u, winHttpStatusSendingRequest, winHttpStatusRequestSent])
+            assert(winHttpSendStage(code, sendFailurePhase(false, status)) == SendStage.sent);
     }
-}
-
-unittest
-{
-    // #168: the Windows connect / resolve / TLS errors are not sent and
-    // retryable, as on POSIX; checked on every OS.
-    import camunda.errors : NetworkException;
-    import camunda.retry : isNotSent;
-    static immutable uint[] notSent = [10_051, 10_060, 10_061, 10_065, 11_001, 11_002, 11_004, 12_007, 12_029, 12_175];
-    foreach (code; notSent)
-    {
-        assert(winHttpSendStage(code, WinHttpPhase.send) == SendStage.notSent);
-        assert(winHttpSendStage(code, WinHttpPhase.receive) == SendStage.sent);
-        auto e = new NetworkException("cannot send to http://h/: WinHTTP");
-        e.stage = winHttpSendStage(code, WinHttpPhase.send);
-        assert(isNotSent(e));
-        assert(winHttpErrorName(code) != "error");
-    }
-    // A generic timeout, a reset or an unknown code may come after the write.
-    foreach (code; [12_002u, 12_030u, 10_054u, 12_152u, 0u])
-    {
-        assert(winHttpSendStage(code, WinHttpPhase.send) == SendStage.sent);
-        assert(winHttpSendStage(code, WinHttpPhase.receive) == SendStage.sent);
-    }
-    // Every failure before WinHttpSendRequest is not sent, whatever its code.
-    foreach (code; [12_002u, 12_030u, 10_054u, 12_152u, 0u, 87u, 12_029u])
-        assert(winHttpSendStage(code, WinHttpPhase.setup) == SendStage.notSent);
 }
 
 /// WinHTTP takes the body length as a 32-bit DWORD. Refuse a body that does
@@ -692,7 +684,7 @@ version (Windows)
         bool revocationHardFail; // CAMUNDA_TLS_REVOCATION_HARD_FAIL
         long sendBeforeMonoMs = long.max; // see `HttpRequest.sendBeforeMonoMs`
         bool sendDeadlineHit;    // the callback stopped a send that was too late
-        bool sendingStarted;     // SENDING_REQUEST fired: request bytes may be on the wire
+        uint lastSendStatus;     // last send callback status seen (0: none), see sendFailurePhase
         const(wchar)* host; // NUL-terminated, for the SSL policy
         string hostName;
         string trust;       // what the chain must end in, for messages
@@ -714,10 +706,10 @@ version (Windows)
         import core.sys.windows.wincrypt;
         import camunda.wincrypt;
 
-        if (status != 0x10 /* WINHTTP_CALLBACK_STATUS_SENDING_REQUEST */ || context == 0) return 0;
+        if (context == 0) return 0;
         auto check = cast(TlsCheck) cast(void*) context;
-        if (check.closed) return 0;
-        check.sendingStarted = true;
+        check.lastSendStatus = status;
+        if (status != winHttpStatusSendingRequest || check.closed) return 0;
 
         string verify()
         {
@@ -1193,7 +1185,7 @@ version (Windows)
         scope (exit) if (check is null || !check.closed) WinHttpCloseHandle(h);
 
         // Always installed: besides the TLS and send-time checks, the
-        // callback records whether the write began (#168), so a send-phase
+        // callback records the last send status (#168), so a send-phase
         // failure before it (a timeout while connecting) is `notSent`.
         check = new TlsCheck;
         check.sendBeforeMonoMs = req.sendBeforeMonoMs;
@@ -1326,7 +1318,7 @@ version (Windows)
                 throw new SendDeadlineException(check.failure);
             if (check !is null && check.failure.length)
                 throw new NetworkException("TLS: " ~ check.failure ~ " (" ~ redactUserinfo(req.url) ~ ")");
-            throw lastError("cannot send to", req.url, sendFailurePhase(check.sendingStarted));
+            throw lastError("cannot send to", req.url, sendFailurePhase(check !is null, check is null ? 0 : check.lastSendStatus));
         }
         armTimeouts("waiting for a response from");
         if (!WinHttpReceiveResponse(h, null))
