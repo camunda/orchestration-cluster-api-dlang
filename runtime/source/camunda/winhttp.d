@@ -382,48 +382,26 @@ string winHttpErrorName(uint code) pure nothrow
 }
 
 /// The phase of a WinHTTP request a Windows error code was reported in.
+/// A failed `WinHttpSendRequest` is mapped to one of these by
+/// `sendFailurePhase`, from the last send callback status.
 enum WinHttpPhase
 {
-    /// Session, connect handle, request handle and option setup, before
-    /// `WinHttpSendRequest`: nothing went on the wire.
+    /// Before any request byte went on the wire: handle and option setup,
+    /// or a `WinHttpSendRequest` that failed before REQUEST_SENT.
     setup,
-    /// `WinHttpSendRequest`: resolve, connect, TLS handshake, then write.
-    send,
-    /// `WinHttpReceiveResponse` and later: the request went out.
+    /// `WinHttpReceiveResponse` and later, or a send that may have written
+    /// the request: the outcome is unknown.
     receive,
 }
 
-/// How far a request got, from the Windows error code and the phase it was
-/// reported in (#168). Plain code so every OS builds and tests it.
-///
-/// In the send phase, the codes that only come from name resolution,
-/// `connect()` or the TLS handshake mean no request byte went out:
-/// `notSent`, as libcurl's connect / resolve / TLS errors are on POSIX.
-/// Any other code there (a generic WinHTTP timeout or a reset) can come
-/// after the request was written: `sent`. Every error in the receive phase
-/// is `sent`; every error in the setup phase is `notSent`.
+/// How far a request got, from the phase its error was reported in (#168).
+/// Plain code so every OS builds and tests it. The error code does not
+/// decide it: a connect or TLS code after REQUEST_SENT is still `sent`.
 import camunda.errors : SendStage;
 
 SendStage winHttpSendStage(uint code, WinHttpPhase phase) pure nothrow @nogc
 {
-    if (phase == WinHttpPhase.setup) return SendStage.notSent;
-    if (phase != WinHttpPhase.send) return SendStage.sent;
-    switch (code)
-    {
-    case 10_051: // WSAENETUNREACH
-    case 10_060: // WSAETIMEDOUT (connect() timed out)
-    case 10_061: // WSAECONNREFUSED
-    case 10_065: // WSAEHOSTUNREACH
-    case 11_001: // WSAHOST_NOT_FOUND
-    case 11_002: // WSATRY_AGAIN
-    case 11_004: // WSANO_DATA
-    case 12_007: // ERROR_WINHTTP_NAME_NOT_RESOLVED
-    case 12_029: // ERROR_WINHTTP_CANNOT_CONNECT
-    case 12_175: // ERROR_WINHTTP_SECURE_FAILURE (TLS handshake)
-        return SendStage.notSent;
-    default:
-        return SendStage.sent;
-    }
+    return phase == WinHttpPhase.setup ? SendStage.notSent : SendStage.sent;
 }
 
 /// WinHTTP send callback statuses the classifier knows (#168).
@@ -448,7 +426,11 @@ unittest
 {
     // #168: the send-failure classifier, for each callback status and every
     // kind of error code (connect, timeout, reset, unknown).
-    foreach (code; [12_029u, 12_002u, 12_030u, 10_054u, 12_152u, 0u])
+    // A connect error (12029) after REQUEST_SENT is sent; with no callback
+    // status yet it is not sent.
+    assert(winHttpSendStage(12_029, sendFailurePhase(true, winHttpStatusRequestSent)) == SendStage.sent);
+    assert(winHttpSendStage(12_029, sendFailurePhase(true, 0)) == SendStage.notSent);
+    foreach (code; [12_029u, 10_061u, 12_175u, 12_002u, 12_030u, 10_054u, 12_152u, 0u])
     {
         // Before REQUEST_SENT: not sent.
         assert(winHttpSendStage(code, sendFailurePhase(true, 0)) == SendStage.notSent);
