@@ -384,6 +384,9 @@ string winHttpErrorName(uint code) pure nothrow
 /// The phase of a WinHTTP request a Windows error code was reported in.
 enum WinHttpPhase
 {
+    /// Session, connect handle, request handle and option setup, before
+    /// `WinHttpSendRequest`: nothing went on the wire.
+    setup,
     /// `WinHttpSendRequest`: resolve, connect, TLS handshake, then write.
     send,
     /// `WinHttpReceiveResponse` and later: the request went out.
@@ -398,11 +401,12 @@ enum WinHttpPhase
 /// `notSent`, as libcurl's connect / resolve / TLS errors are on POSIX.
 /// Any other code there (a generic WinHTTP timeout or a reset) can come
 /// after the request was written: `sent`. Every error in the receive phase
-/// is `sent`.
+/// is `sent`; every error in the setup phase is `notSent`.
 import camunda.errors : SendStage;
 
 SendStage winHttpSendStage(uint code, WinHttpPhase phase) pure nothrow @nogc
 {
+    if (phase == WinHttpPhase.setup) return SendStage.notSent;
     if (phase != WinHttpPhase.send) return SendStage.sent;
     switch (code)
     {
@@ -444,6 +448,9 @@ unittest
         assert(winHttpSendStage(code, WinHttpPhase.send) == SendStage.sent);
         assert(winHttpSendStage(code, WinHttpPhase.receive) == SendStage.sent);
     }
+    // Every failure before WinHttpSendRequest is not sent, whatever its code.
+    foreach (code; [12_002u, 12_030u, 10_054u, 12_152u, 0u, 87u, 12_029u])
+        assert(winHttpSendStage(code, WinHttpPhase.setup) == SendStage.notSent);
 }
 
 /// WinHTTP takes the body length as a 32-bit DWORD. Refuse a body that does
@@ -783,7 +790,7 @@ version (Windows)
 
         // Nested, so they share this function's @trusted boundary (their
         // attributes are inferred; both call into the C API).
-        NetworkException lastError(string what, string url, WinHttpPhase phase = WinHttpPhase.send)
+        NetworkException lastError(string what, string url, WinHttpPhase phase = WinHttpPhase.setup)
         {
             import core.sys.windows.winbase : GetLastError;
             import std.format : format;
@@ -1299,7 +1306,7 @@ version (Windows)
                 throw new SendDeadlineException(check.failure);
             if (check !is null && check.failure.length)
                 throw new NetworkException("TLS: " ~ check.failure ~ " (" ~ redactUserinfo(req.url) ~ ")");
-            throw lastError("cannot send to", req.url);
+            throw lastError("cannot send to", req.url, WinHttpPhase.send);
         }
         armTimeouts("waiting for a response from");
         if (!WinHttpReceiveResponse(h, null))
