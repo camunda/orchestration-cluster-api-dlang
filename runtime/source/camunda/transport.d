@@ -2604,6 +2604,9 @@ unittest
             "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "4",
             "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "1",
             "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "1",
+            // Pin the defaults so the environment cannot change the expectations.
+            "CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE": "false",
+            "CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "false",
         ];
         foreach (k, v; cfg) o.config[k] = v;
         auto t = new Transport(o.withClock(new TestClock(0)));
@@ -2667,6 +2670,9 @@ unittest
             "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "4",
             "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "1",
             "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "1",
+            // Pin the defaults so the environment cannot change the expectations.
+            "CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE": "false",
+            "CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "false",
         ];
         foreach (k, v; cfg) o.config[k] = v;
         auto t = new Transport(o.withClock(new TestClock(0)));

@@ -532,16 +532,23 @@ budget, `CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS`), turn on
 
 Initiating calls are `createProcessInstance`, `deployResources`,
 `publishMessage` and `broadcastSignal`. When the cluster answers one with
-HTTP 429 or 503, the SDK does **not** retry it by default: the call is sent
-once and raises `BackpressureException` (a `CamundaException`, not an
-`ApiException`; `status` is 429 or 503, `attempts` the attempts sent, and
-`next` the underlying `ApiException`). The server did not apply the call,
-so it is safe to send again: your application decides when. The SDK keeps
-no hidden queue on the producer path.
+HTTP 429 or 503, the SDK does **not** retry it by default: the call raises
+`BackpressureException` (a `CamundaException`, not an `ApiException`;
+`status` is 429 or 503 from the last attempt, `attempts` the attempts made,
+including any that failed before the request was sent, and `next` the
+underlying `ApiException`). The server did not apply the last attempt, so
+it is safe to send again when that was the only attempt: your application
+decides when. The SDK adds no retry backoff for these calls; the client's
+adaptive admission control (`CAMUNDA_SDK_BACKPRESSURE_PROFILE`) still applies, so a call can wait
+for a permit before it is sent.
 
 To have the SDK retry them instead, with the normal backoff and attempt
 budget (`CAMUNDA_SDK_HTTP_RETRY_*`), turn on `retryInitiationBackpressure`.
 When the budget is spent the call still raises `BackpressureException`.
+The 429 / 503 says only that the last attempt was not applied: when
+earlier attempts ended otherwise (for example an unknown outcome on a
+retried call), resending can duplicate the effect, such as a published
+message.
 
 - the client setting `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`
   (`true` / `false`, default `false`), from `CamundaOptions.create.withKey`

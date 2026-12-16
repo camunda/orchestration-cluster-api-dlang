@@ -569,14 +569,21 @@ unittest
     cfg.baseDelayMs = 1;
     cfg.maxDelayMs = 2;
     int calls;
-    Exception run(bool nonIdempotent, bool optIn, int status, int failures)
+    TestClock clock;
+    Exception runWith(bool nonIdempotent, bool unknownOptIn, bool optIn, Exception delegate(int) @safe failure)
     {
         calls = 0;
-        return collectException(withInitiatingRetry!int(cfg, new TestClock, delegate int() @safe {
+        clock = new TestClock;
+        return collectException(withInitiatingRetry!int(cfg, clock, delegate int() @safe {
             calls += 1;
-            if (calls <= failures) throw new ApiException(status, "");
+            if (auto e = failure(calls)) throw e;
             return calls;
-        }, nonIdempotent, false, optIn));
+        }, nonIdempotent, unknownOptIn, optIn));
+    }
+    Exception run(bool nonIdempotent, bool optIn, int status, int failures)
+    {
+        return runWith(nonIdempotent, false, optIn,
+            (n) => n <= failures ? new ApiException(status, "") : null);
     }
     foreach (ni; [true, false])
         foreach (st; [429, 503])
@@ -585,12 +592,30 @@ unittest
             auto e = cast(BackpressureException) run(ni, false, st, int.max);
             assert(e !is null && e.status == st && e.attempts == 1 && calls == 1);
             assert(cast(ApiException) e.next !is null);
-            // Opt-in: retried, succeeds when the server recovers.
+            assert(clock.sleeps.length == 0); // fail fast: no backoff
+            // Opt-in: retried with backoff, succeeds when the server recovers.
             assert(run(ni, true, st, 2) is null && calls == 3);
-            // Opt-in, budget spent: still the typed error.
+            assert(clock.sleeps.length == 2);
+            foreach (i, d; clock.sleeps) assert(d >= 0 && d <= backoffCapMs(cfg, cast(uint) i));
+            // Opt-in, budget spent: still the typed error, one sleep per retry.
             e = cast(BackpressureException) run(ni, true, st, int.max);
             assert(e !is null && e.attempts == 4 && calls == 4);
+            assert(clock.sleeps.length == 3);
         }
+    // Mixed: 504 then 503 on a create with only retryUnknownOutcome on stops
+    // on the 503 and still reports the unknown outcome.
+    {
+        auto e = cast(OutcomeUnknownException) runWith(true, true, false,
+            (n) => new ApiException(n == 1 ? 504 : 503, ""));
+        assert(e !is null && e.status == 503 && e.attempts == 2 && calls == 2);
+        assert(clock.sleeps.length == 1);
+    }
+    // Abandoned during shutdown: never resent, even with both opt-ins.
+    {
+        auto e = cast(OutcomeUnknownException) runWith(true, true, true,
+            (n) => new RequestAbandonedException("closing"));
+        assert(e !is null && e.attempts == 1 && calls == 1 && clock.sleeps.length == 0);
+    }
     // Unknown outcomes keep their rule on the non-idempotent call.
     assert(cast(OutcomeUnknownException) run(true, true, 504, int.max) !is null && calls == 1);
     // Other retryable statuses keep their rule on idempotent ones.
