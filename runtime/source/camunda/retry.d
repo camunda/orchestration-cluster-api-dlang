@@ -481,8 +481,10 @@ bool isCallOutcomeUnknown(Exception err)
 /// `withRetry` does. After an unknown outcome (see `isCallOutcomeUnknown`)
 /// the call is not resent unless `retryUnknownOutcome`, in which case it
 /// is resent within `cfg.maxAttempts`. Either way, a call that ends after
-/// some unknown outcome raises `OutcomeUnknownException` (its `next` is
-/// the last failure).
+/// some unknown outcome raises `OutcomeUnknownException`, even when the
+/// last attempt was not applied (429, 503): the most uncertain outcome
+/// wins. Its `next` is the last attempt whose outcome is unknown, and its
+/// `status` that of the last attempt.
 T withNonIdempotentRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
     bool retryUnknownOutcome)
 {
@@ -494,7 +496,9 @@ T withNonIdempotentRetry(T)(const ref RetryConfig cfg, Clock clock, scope T dele
 /// A 429 / 503 answer is not retried unless `retryBackpressure` is on, in
 /// which case it is retried with `cfg`'s backoff and `maxAttempts`; when
 /// it stops on 429 / 503 it raises `BackpressureException` (its `next` is
-/// the last `ApiException`). Other failures follow the call's usual rule:
+/// the last `ApiException`), unless an earlier attempt's outcome is
+/// unknown: then it raises `OutcomeUnknownException` carrying that
+/// attempt. Other failures follow the call's usual rule:
 /// `withNonIdempotentRetry` when `nonIdempotent` (unknown outcomes,
 /// `retryUnknownOutcome`), else `isRetryable`.
 T withInitiatingRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
@@ -511,7 +515,7 @@ private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate(
 {
     const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
     uint attempt = 0;
-    bool unknownSeen;
+    Exception lastUnknown; // the last attempt that may have been applied
     while (true)
     {
         try return op();
@@ -520,7 +524,7 @@ private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate(
             attempt += 1;
             const abandoned = nonIdempotent && cast(RequestAbandonedException) err !is null;
             const unknown = nonIdempotent && (abandoned || isCallOutcomeUnknown(err));
-            unknownSeen = unknownSeen || unknown;
+            if (unknown) lastUnknown = err;
             auto bpApi = cast(ApiException) err;
             const backpressure = bpApi !is null && isBackpressureStatus(bpApi.status);
             const retry = abandoned ? false
@@ -531,7 +535,9 @@ private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate(
             if (!retry || attempt >= maxAttempts)
             {
                 auto api = cast(ApiException) err;
-                if (unknownSeen) throw new OutcomeUnknownException(api is null ? 0 : api.status, attempt, err);
+                // The most uncertain outcome across all attempts wins.
+                if (lastUnknown !is null)
+                    throw new OutcomeUnknownException(api is null ? 0 : api.status, attempt, lastUnknown);
                 if (backpressure && typedBackpressure) throw new BackpressureException(api.status, attempt, err);
                 throw err;
             }
@@ -590,7 +596,22 @@ unittest
             (n) => new ApiException(n == 1 ? 504 : 503, ""));
         assert(e !is null && e.status == 503 && e.attempts == 2 && calls == 2);
         assert(clock.sleeps.length == 1);
+        assert(cast(ApiException) e.next !is null && (cast(ApiException) e.next).status == 504);
     }
+    // Attempt 1 times out after sending, attempt 2 gets backpressure: the
+    // result is the unknown outcome carrying attempt 1, never a retryable
+    // BackpressureException, with or without the backpressure opt-in.
+    foreach (st; [429, 503])
+        foreach (optIn; [false, true])
+        {
+            auto e = runWith(true, true, optIn, (n) => n == 1
+                ? cast(Exception) new NetworkException("Timeout was reached")
+                : new ApiException(st, ""));
+            auto u = cast(OutcomeUnknownException) e;
+            assert(u !is null && cast(BackpressureException) e is null);
+            assert(u.status == st && u.attempts == (optIn ? 4 : 2) && calls == u.attempts);
+            assert(cast(NetworkException) u.next !is null);
+        }
     // Abandoned during shutdown: never resent, even with both opt-ins.
     {
         auto e = cast(OutcomeUnknownException) runWith(true, true, true,
