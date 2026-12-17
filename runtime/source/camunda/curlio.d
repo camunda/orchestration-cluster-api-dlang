@@ -83,6 +83,11 @@ private final class Transfer
     /// The prereq callback stopped it: connection setup ran past the latest
     /// send time, so no request byte went out.
     bool sendDeadlineHit;
+    /// How often the prereq callback let the request go out.
+    int sends;
+    /// The prereq callback stopped a second (hidden) send of a
+    /// `singleSend` request: the first one went out.
+    bool resendStopped;
 }
 
 version (unittest) private shared long prereqDelayMs; // test hook: slow connection setup
@@ -104,10 +109,21 @@ private extern (C) int onPrereq(void* data, char* primaryIp, char* localIp, int 
         if (const d = atomicLoad(prereqDelayMs)) try sleepMs(d); catch (Exception) {}
     }
     auto t = cast(Transfer) data;
+    if (t.sub.req.singleSend && t.sends > 0)
+    {
+        // libcurl is re-sending on a new connection after the reused one
+        // closed without an answer: not counted by any retry loop (#176).
+        t.resendStopped = true;
+        return 1; // CURL_PREREQFUNC_ABORT
+    }
     bool late = true; // fail closed: a clock that can't be read means "too late"
     try late = t.sub.sendDeadlinePassed(monoNowMs);
     catch (Exception) {}
-    if (!late) return 0; // CURL_PREREQFUNC_OK
+    if (!late)
+    {
+        t.sends++;
+        return 0; // CURL_PREREQFUNC_OK
+    }
     t.sendDeadlineHit = true;
     return 1; // CURL_PREREQFUNC_ABORT
 }
@@ -380,6 +396,30 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
             return false;
         }
     }
+    else if (req.singleSend)
+    {
+        // At most one send (see `WireRequest.singleSend`). A fresh
+        // connection alone does not rule out a hidden re-send: libcurl also
+        // re-sends a POST on a new HTTP/2 connection after REFUSED_STREAM or
+        // HTTP_1_1_REQUIRED. So the prereq hook is installed whatever the
+        // connection policy; without it (libcurl before 7.80) the request
+        // goes over a new HTTP/1.1 connection, where libcurl has no re-send
+        // path at all.
+        import camunda.http : currentSendHookMode, SendHookMode;
+        bool hooked;
+        if (currentSendHookMode() != SendHookMode.missing
+            && curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, &onPrereq) == 0)
+            hooked = curl_easy_setopt(e, cast(CurlOption) curlOptPrereqData, cast(void*) t) == 0;
+        if (!hooked)
+        {
+            curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
+            curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
+            if (curl_easy_setopt(e, CurlOption.http_version,
+                    cast(c_long) 2 /* CURL_HTTP_VERSION_1_1 */) != 0)
+                return fail("single-send job command: cannot force HTTP/1.1 on a libcurl"
+                    ~ " without the pre-send hook (7.80 or later is needed)");
+        }
+    }
 
     // TLS.
     if (req.caPath.length) str(CurlOption.cainfo, req.caPath);
@@ -499,6 +539,13 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     t.easy = null;
     if (code != 0 && t.sendDeadlineHit)
         return sendDeadlineResult(t.sub);
+    if (code != 0 && t.resendStopped)
+    {
+        // The request went out once; the connection closed before any answer.
+        r.error = "connection closed after the request was sent, before any response";
+        r.stage = SendStage.sent;
+        return r;
+    }
     if (code != 0)
     {
         const detail = fromStringz(t.errorBuffer.ptr);

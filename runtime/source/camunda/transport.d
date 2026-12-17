@@ -299,6 +299,7 @@ final class Transport
                 req.contentType = contentType;
                 req.rawBody = payload.dup;
                 req.freshConnection = needsFreshConnection(method, path, fenced);
+                req.singleSend = isJobCommand(method, path);
                 applySendBefore(req, sendBeforeMs);
                 return send(req);
             }
@@ -374,6 +375,7 @@ final class Transport
                 }
                 req.longPoll = req.longPoll || isLongWait(method, path, req.body_);
                 req.freshConnection = needsFreshConnection(method, path, fenced);
+                req.singleSend = isJobCommand(method, path);
                 applySendBefore(req, sendBeforeMs);
                 return send(req);
             }
@@ -701,6 +703,7 @@ final class Transport
         // completion never needs a fresh connection.
         req.freshConnection = needsFreshConnection(p.method, p.path, false)
             && !jsonHasLeaseToken(p.jsonBody);
+        req.singleSend = isJobCommand(p.method, p.path);
         try applySendBefore(req, p.sendBeforeMs);
         catch (SendDeadlineException e)
         {
@@ -979,8 +982,9 @@ interface JobCommandStats
 /// again, and libcurl re-sends a request whose reused connection closed
 /// before any answer. `completeJob` and fenced commands may be retried, so
 /// they keep reusing connections: forcing a new connection per completion
-/// would lift the worker's connection bound (#54), and a hidden re-send of
-/// them is harmless (at worst a 404/409 reported as a failure).
+/// would lift the worker's connection bound (#54). A hidden re-send of any
+/// job command is stopped by `HttpRequest.singleSend` instead, so it never
+/// goes out more often than the retry budget allows (#176).
 bool needsFreshConnection(string method, string path, bool fenced)
 {
     // A reused connection lets libcurl silently resend a POST when the
@@ -2719,4 +2723,98 @@ unittest
     // A non-initiating call keeps retrying 429 / 503.
     Exception err;
     assert(attempts("/messages/correlation", false, 503, 2, null, -1, err) == 3 && err is null);
+}
+
+version (Windows) {} else version (unittest)
+{
+    /// Drop server for #176: answers `GET` with `200 {}` on a keep-alive
+    /// connection and closes the connection after reading any `POST`,
+    /// without answering. Sends its port on `port`, then, once no
+    /// connection came for a second, the number of `POST`s it read.
+    private void dropAfterSendServer(Chan!int port, Chan!int posts)
+    {
+        import core.time : dur;
+        import std.algorithm.searching : startsWith;
+        import std.socket : InternetAddress, Socket, SocketOption, SocketOptionLevel, SocketSet, TcpSocket;
+        import std.string : indexOf;
+        auto listener = new TcpSocket;
+        scope (exit) listener.close();
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(8);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        int n;
+        scope (exit) posts.put(n);
+        for (;;)
+        {
+            auto ready = new SocketSet;
+            ready.add(listener);
+            if (Socket.select(ready, null, null, dur!"msecs"(1_000)) <= 0) return;
+            auto conn = listener.accept();
+            scope (exit) conn.close();
+            conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(2_000));
+            string got;
+            ubyte[4096] chunk;
+            for (;;)
+            {
+                const head = got.indexOf("\r\n\r\n");
+                if (head >= 0)
+                {
+                    // Every request here is small; a POST body (`{}` or a
+                    // few bytes) comes with or right after its head.
+                    const isPost = got.startsWith("POST");
+                    got = null;
+                    if (isPost)
+                    {
+                        n++;
+                        break; // the connection drops after the send
+                    }
+                    conn.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+                    continue;
+                }
+                const r = conn.receive(chunk[]);
+                if (r <= 0) break;
+                got ~= cast(const(char)[]) chunk[0 .. r];
+            }
+        }
+    }
+}
+
+// #176: a completeJob whose connection drops after the request was sent is
+// sent exactly as often as the attempt budget allows, not once more: the
+// first attempt goes on the (reused) keep-alive connection, where libcurl
+// would silently re-send it on a new connection.
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import std.exception : collectException;
+    import camunda.clock : TestClock;
+    import camunda.safeio : spawn;
+    foreach (path; ["/jobs/2251799813690000/completion", "/jobs/2251799813690000/failure"])
+    {
+        auto port = Chan!int.make;
+        auto posts = Chan!int.make;
+        auto server = spawn(&dropAfterSendServer, port, posts);
+        int p;
+        port.take(p);
+        auto t = new Transport(CamundaOptions.create
+            .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:" ~ p.to!string)
+            .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+            .withKey("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", "3")
+            .withKey("CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS", "1")
+            .withKey("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", "1")
+            .withClock(new TestClock));
+        // Warm up a keep-alive connection, so the command reuses it.
+        t.requestJson("GET", "/topology", JSONValue.init, null);
+        auto e = collectException(t.requestJson("POST", path, parseJSON(`{}`), null));
+        t.close();
+        int n;
+        posts.take(n);
+        server.join();
+        assert(e !is null, path ~ ": the dropped command succeeded");
+        // completeJob retries an unknown outcome up to the budget; an
+        // unfenced failJob is not retried after it.
+        const want = path[$ - 11 .. $] == "/completion" ? 3 : 1;
+        assert(n == want, path ~ ": sent " ~ n.to!string ~ " times, want " ~ want.to!string);
+    }
 }
