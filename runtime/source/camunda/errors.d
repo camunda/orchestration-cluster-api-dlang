@@ -22,12 +22,24 @@ class ConfigException : CamundaException
     }
 }
 
+/// Whether a token endpoint answer with HTTP `status` is an outage
+/// (worth retrying) rather than a credential rejection.
+bool isTokenEndpointOutageStatus(long status) pure nothrow @nogc
+{
+    return status == 408 || status == 429 || (status >= 500 && status <= 599);
+}
+
 class AuthException : CamundaException
 {
     /// The token request was cut short because the client is closing
     /// (#91). A safe marker: callers can name the shutdown without
     /// reading (or logging) the OAuth error text.
     bool closing;
+    /// The token endpoint was unavailable (unreachable, timed out, a 5xx,
+    /// 408 or 429, or an unusable success response), not a credential
+    /// rejection (other 4xx such as 400/401 `invalid_client` /
+    /// `invalid_grant`). An outage is worth retrying with growing backoff.
+    bool outage;
 
     this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)
     {

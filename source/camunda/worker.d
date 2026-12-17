@@ -675,12 +675,13 @@ private JobAction actionForHandlerException(Exception e, int jobRetries)
 }
 
 /// The status of a failed activation for the error backoff: the HTTP
-/// status of an API error, else 0 (transport error, malformed response),
-/// or 401 for an authentication failure (it holds the streak).
+/// status of an API error, else 0 (transport error, malformed response,
+/// or an OAuth token endpoint outage: it grows the streak), or 401 for a
+/// credential rejection by the token endpoint (it holds the streak).
 package int activationFailureStatus(Exception e)
 {
     if (auto api = cast(ApiException) e) return api.status;
-    if (cast(AuthException) e) return 401;
+    if (auto a = cast(AuthException) e) return a.outage ? 0 : 401;
     return 0;
 }
 
@@ -690,6 +691,38 @@ unittest
     assert(activationFailureStatus(new ApiException(503, "")) == 503);
     assert(activationFailureStatus(new AuthException("no token")) == 401);
     assert(activationFailureStatus(new NetworkException("reset")) == 0);
+}
+
+// OAuth failures by class: a token endpoint outage grows the activation
+// backoff streak; a credential rejection holds it.
+unittest
+{
+    import camunda.contract : isTransientActivationStatus;
+    import camunda.http : HttpResult;
+    import std.exception : collectException;
+    static struct Case { string name; bool outage; bool transient; }
+    static immutable Case[] cases = [
+        Case("connection error", true, true),
+        Case("timeout", true, true),
+        Case("HTTP 500", true, true),
+        Case("HTTP 503", true, true),
+        Case("HTTP 400 invalid_grant", false, false),
+        Case("HTTP 401 invalid_client", false, false),
+    ];
+    foreach (c; cases)
+    {
+        auto a = new AuthException(c.name);
+        a.outage = c.outage;
+        assert(isTransientActivationStatus(activationFailureStatus(a)) == c.transient, c.name);
+        // The class survives delivery through an `HttpResult`.
+        HttpResult r;
+        r.authError = true;
+        r.authOutage = c.outage;
+        r.error = a.msg;
+        auto e = cast(AuthException) collectException(r.get());
+        assert(e !is null && e.outage == c.outage, c.name);
+        assert(isTransientActivationStatus(activationFailureStatus(e)) == c.transient, c.name);
+    }
 }
 
 /// A job handler. It runs on the worker's handler threads, so it is a plain

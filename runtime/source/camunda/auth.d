@@ -429,16 +429,28 @@ final class Authentication
             ? tokenPerformOverride(req) : engine.perform(req));
 
         if (res.status < 200 || res.status >= 300)
-            throw new AuthException(format("token endpoint returned HTTP %s: %s", res.status, res.body_));
+        {
+            auto a = new AuthException(format("token endpoint returned HTTP %s: %s", res.status, res.body_));
+            a.outage = isTokenEndpointOutageStatus(res.status);
+            throw a;
+        }
 
         JSONValue payload;
         try payload = parseJSON(res.body_);
         catch (Exception e)
-            throw new AuthException("failed to parse token response: " ~ e.msg, __FILE__, __LINE__, e);
+        {
+            auto a = new AuthException("failed to parse token response: " ~ e.msg, __FILE__, __LINE__, e);
+            a.outage = true;
+            throw a;
+        }
 
         auto token = jsonGetString(payload, "access_token");
         if (!token.length)
-            throw new AuthException("OAuth token response did not contain an access_token.");
+        {
+            auto a = new AuthException("OAuth token response did not contain an access_token.");
+            a.outage = true;
+            throw a;
+        }
         auto expiresIn = jsonGetLong(payload, "expires_in");
         if (expiresIn <= 0) expiresIn = 60;
         auto lead = expiresIn > 30 ? expiresIn - 30 : 1;
@@ -466,7 +478,11 @@ private HttpResponse performTokenRequest(scope HttpResponse delegate() @safe op)
         throw a;
     }
     catch (NetworkException e)
-        throw new AuthException("Failed to reach the OAuth token endpoint: " ~ e.msg, __FILE__, __LINE__, e);
+    {
+        auto a = new AuthException("Failed to reach the OAuth token endpoint: " ~ e.msg, __FILE__, __LINE__, e);
+        a.outage = true;
+        throw a;
+    }
     catch (CamundaException e)
     {
         // A refused or queued token request on a closed engine.
@@ -573,5 +589,56 @@ unittest
         };
         auth.headers();
         assert(seen == hard);
+    }
+}
+
+// Token endpoint failures by class: an outage (connection error, timeout,
+// 5xx, 408/429, unusable 2xx) is marked `outage` so callers retry it with
+// growing backoff; a credential rejection (400/401/403) is not.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.conv : to;
+    static struct Case { string name; int status; string body_; bool network; bool timeout; bool outage; }
+    static immutable Case[] cases = [
+        Case("connection error", 0, "", true, false, true),
+        Case("timeout", 0, "", false, true, true),
+        Case("HTTP 500", 500, "oops", false, false, true),
+        Case("HTTP 502", 502, "", false, false, true),
+        Case("HTTP 503", 503, "", false, false, true),
+        Case("HTTP 408", 408, "", false, false, true),
+        Case("HTTP 429", 429, "", false, false, true),
+        Case("2xx not JSON", 200, "<html>", false, false, true),
+        Case("2xx no token", 200, `{}`, false, false, true),
+        Case("HTTP 400 invalid_grant", 400, `{"error":"invalid_grant"}`, false, false, false),
+        Case("HTTP 401 invalid_client", 401, `{"error":"invalid_client"}`, false, false, false),
+        Case("HTTP 403", 403, "", false, false, false),
+    ];
+    const dir = buildPath(tempDir, "camunda-auth-outage-" ~ thisProcessID.to!string);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    foreach (c; cases)
+    {
+        auto cfg = CamundaConfig.fromMap([
+            "CAMUNDA_AUTH_STRATEGY": "OAUTH", "CAMUNDA_OAUTH_URL": "https://idp.example/token",
+            "CAMUNDA_CLIENT_ID": "id", "CAMUNDA_CLIENT_SECRET": "secret",
+            "CAMUNDA_OAUTH_CACHE_DIR": dir]);
+        auto auth = new Authentication(cfg, new TestClock);
+        auth.tokenPerformOverride = (HttpRequest req) {
+            if (c.network) throw new NetworkException("connection refused");
+            if (c.timeout) throw new NetworkException("operation timed out");
+            HttpResponse r;
+            r.status = c.status;
+            r.body_ = c.body_;
+            return r;
+        };
+        auto e = cast(AuthException) collectException(auth.headers());
+        assert(e !is null, c.name);
+        assert(e.outage == c.outage, c.name);
+        assert(!e.closing, c.name);
     }
 }
