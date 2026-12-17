@@ -1,3 +1,10 @@
+# [11.0.0-alpha.47](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.46...v11.0.0-alpha.47) (2026-12-17)
+
+
+### Features
+
+* fail fast on 429/503 for initiating calls, opt-in retry ([#172](https://github.com/camunda/orchestration-cluster-api-dlang/issues/172)) ([5d21974](https://github.com/camunda/orchestration-cluster-api-dlang/commit/5d219745c5c07df6b2eee40448ba69cc3fbdb6bb)), closes [#171](https://github.com/camunda/orchestration-cluster-api-dlang/issues/171) [#173](https://github.com/camunda/orchestration-cluster-api-dlang/issues/173)
+
 # [11.0.0-alpha.46](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.45...v11.0.0-alpha.46) (2026-12-16)
 
 
