@@ -674,6 +674,24 @@ private JobAction actionForHandlerException(Exception e, int jobRetries)
     return a;
 }
 
+/// The status of a failed activation for the error backoff: the HTTP
+/// status of an API error, else 0 (transport error, malformed response),
+/// or 401 for an authentication failure (it holds the streak).
+package int activationFailureStatus(Exception e)
+{
+    if (auto api = cast(ApiException) e) return api.status;
+    if (cast(AuthException) e) return 401;
+    return 0;
+}
+
+unittest
+{
+    assert(activationFailureStatus(null) == 0);
+    assert(activationFailureStatus(new ApiException(503, "")) == 503);
+    assert(activationFailureStatus(new AuthException("no token")) == 401);
+    assert(activationFailureStatus(new NetworkException("reset")) == 0);
+}
+
 /// A job handler. It runs on the worker's handler threads, so it is a plain
 /// function: give it state through the `run` context argument, which must
 /// be sendable (immutable data, `shared`, `Chan`, `ThreadSafe`, ...).
@@ -686,13 +704,31 @@ final class JobWorker
     private JobWorkerConfig config;
     private WorkerControl ctl;
 
-    private enum long backoffMinMs = 50;
-    private enum long backoffMaxMs = 5_000;
     /// The tag of the activation request; commands get 1, 2, ...
     private enum long activationTag = 0;
     /// Tests only: a fixed command retry delay instead of the jittered
     /// backoff, so a retry's due time is deterministic.
     version (unittest) private long fixedRetryDelayMs = -1;
+    /// Tests only: a fixed jitter in `[0, 1)` for the activation error
+    /// backoff instead of a random one.
+    version (unittest) private double fixedActivationJitter = double.nan;
+    /// Tests only: a smaller activation error backoff base (ms) so a
+    /// scripted run of throttles stays short; 0 keeps the default.
+    version (unittest) private long testActivationBackoffBaseMs = 0;
+
+    private long activationBackoffBase()
+    {
+        import camunda.contract : activationBackoffBaseMs;
+        version (unittest) if (testActivationBackoffBaseMs > 0) return testActivationBackoffBaseMs;
+        return activationBackoffBaseMs;
+    }
+
+    private double activationJitter()
+    {
+        import camunda.safeio : unitRandom;
+        version (unittest) if (fixedActivationJitter == fixedActivationJitter) return fixedActivationJitter;
+        return unitRandom();
+    }
 
     this(CamundaClient client, JobWorkerConfig config)
     {
@@ -752,7 +788,8 @@ final class JobWorker
         if (isSendable!Ctx)
     {
         import camunda.contract : BackpressureState, CommandSettle, RpcKind, SettleEvent, SettleTransport,
-            WorkerSlotState, activationFloor, admitsRpc, isBackpressureStatus, retryDelayMs, usesBackpressureGate;
+            WorkerSlotState, activationErrorBackoff, activationFloor, admitsRpc, isBackpressureStatus,
+            isTransientActivationStatus, pickDelayMs, usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
             jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage, shouldRetryJobCommand,
             unknownOutcomeMessage;
@@ -953,8 +990,12 @@ final class JobWorker
             ctl.count!"activationFailures";
             if (auto api = cast(ApiException) e)
                 if (adaptive && isBackpressureStatus(api.status)) aimd.onBackpressure();
-            if (failedActivations < 100) failedActivations++;
-            nextActivationMs = clock.nowMs + retryDelayMs(failedActivations, backoffMinMs, backoffMaxMs);
+            // activate.error-backoff: a transient failure (status 0, 5xx,
+            // 429) grows the streak; any other (401/403, other 4xx) holds it.
+            if (isTransientActivationStatus(activationFailureStatus(e)) && failedActivations < 100)
+                failedActivations++;
+            nextActivationMs = clock.nowMs + pickDelayMs(activationErrorBackoff(
+                max(1, failedActivations), config.pollIntervalMs, activationBackoffBase()), activationJitter());
         }
         void activate()
         {
@@ -968,7 +1009,7 @@ final class JobWorker
                     activationTag, true, timeout);
                 activating = true;
             }
-            catch (Exception e) activationFailed();
+            catch (Exception e) activationFailed(e);
         }
         void activated(HttpResult r)
         {
@@ -988,7 +1029,7 @@ final class JobWorker
                 return;
             }
             transport.recordOutcome(null);
-            failedActivations = 0;
+            failedActivations = 0; // activate.backoff-reset: any success, with or without jobs
             if (adaptive) aimd.onHealthy();
             ctl.count!"activated"(jobs.length);
             if (config.withLease)
@@ -4015,7 +4056,7 @@ version (unittest)
     /// Run a worker of capacity `maxJobs` against `scriptedJobServer`;
     /// return the server's log split into entries, and the worker's stats.
     private string[] scriptedRun(immutable(string)[] script, int settle, int finalAsk, int maxJobs, long pauseMs,
-        out WorkerStats stats, string profile = "BALANCED")
+        out WorkerStats stats, string profile = "BALANCED", long backoffBaseMs = 50, double jitter = 0.999_999)
     {
         import std.array : split;
         import std.conv : to;
@@ -4035,6 +4076,10 @@ version (unittest)
         auto worker = client.createJobWorker(
             JobWorkerConfig.create("t").maxJobs(maxJobs).threads(maxJobs).shutdownTimeout(2_000));
         worker.config.pollIntervalMs = 1;
+        // The upper end of a 50 ms-based window: the exact delays 50,
+        // 100, 200, ... the assertions below measure.
+        worker.testActivationBackoffBaseMs = backoffBaseMs;
+        worker.fixedActivationJitter = jitter;
         auto stopper = spawn(&stopOnLog, done, relay, worker.control);
         worker.run(&pausingHandler, pauseMs);
         stopper.join();
@@ -4095,6 +4140,24 @@ unittest
     const gap = a[20][1] - a[19][1];
     assert(gap >= 50 && gap < a[3][1] - a[2][1], format("backoff not reset (%d ms): %s", gap, log));
     assert(s.activationFailures == 4, format("%s", s));
+}
+
+// activate.error-backoff with the default base (poll.json
+// errors-success-empty-polls): one transient error (503) waits in
+// [1000, 2000] ms; activate.backoff-reset: the empty success between two
+// errors resets the streak, so the second error waits
+// in the base range again, not [2000, 4000] ms.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto log = scriptedRun(["503", "0", "503", "0"], 0, 0, 4, 0, s, "BALANCED", 2_000, 0);
+    auto a = activations(log);
+    assert(a.length >= 4, format("%s", log));
+    const g1 = a[1][1] - a[0][1], g3 = a[3][1] - a[2][1];
+    assert(g1 >= 1_000 && g1 < 2_000, format("first error gap %d: %s", g1, log));
+    assert(g3 >= 1_000 && g3 < 2_000, format("streak not reset (%d ms): %s", g3, log));
+    assert(a[2][1] - a[1][1] < 1_000, format("a success backed off: %s", log));
 }
 
 // Activation backoff gates only activation: jobs already held complete

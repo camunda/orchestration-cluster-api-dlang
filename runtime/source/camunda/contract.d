@@ -196,6 +196,67 @@ int retryDelayMs(long attempt, long baseMs, long maxDelayMs)
     return d;
 }
 
+/// Default base and cap of the job worker's activation error backoff
+/// (`activate.error-backoff`, Ada `spec/traces/poll.json`).
+enum int activationBackoffBaseMs = 2_000;
+/// ditto
+enum int activationBackoffCapMs = 60_000;
+
+/// Whether a failed activation counts towards the error backoff streak
+/// (`activate.error-backoff`): a transport error (status 0), a 5xx or a
+/// 429. Other statuses (401/403, other 4xx) neither grow nor reset it.
+bool isTransientActivationStatus(long status)
+{
+    return status == 0 || status == 429 || (status >= 500 && status <= 599);
+}
+
+/// The window of the delay before the next activation after the `streak`-th
+/// consecutive transient activation failure (`activate.error-backoff`):
+/// `[max(D - D/2, P), max(D, P)]` with `D = min(cap, base * 2^(streak-1))`
+/// and `P` the poll interval (equal jitter). Never 0 after an error.
+struct DelayWindow
+{
+    long loMs; /// inclusive
+    long hiMs; /// inclusive
+}
+
+/// ditto
+DelayWindow activationErrorBackoff(long streak, long pollIntervalMs,
+    long baseMs = activationBackoffBaseMs, long capMs = activationBackoffCapMs)
+{
+    const d = retryDelayMs(streak, baseMs, capMs);
+    const p = clampInt(pollIntervalMs, 0, maxDelayMsLimit);
+    const lo = d - d / 2;
+    return DelayWindow(lo > p ? lo : p, d > p ? d : p);
+}
+
+/// A delay in `w` for a uniform `u` in `[0, 1)` (clamped).
+long pickDelayMs(DelayWindow w, double u)
+{
+    if (!(u > 0)) u = 0; // also NaN
+    if (u >= 1) u = 0.999_999;
+    const span = w.hiMs - w.loMs;
+    return w.loMs + cast(long)((span + 1) * u);
+}
+
+unittest // activate.error-backoff windows (poll.json)
+{
+    assert(activationErrorBackoff(1, 250) == DelayWindow(1000, 2000));
+    assert(activationErrorBackoff(2, 250) == DelayWindow(2000, 4000));
+    assert(activationErrorBackoff(3, 0) == DelayWindow(4000, 8000));
+    assert(activationErrorBackoff(100, 0) == DelayWindow(30_000, 60_000)); // cap
+    assert(activationErrorBackoff(1, 5000) == DelayWindow(5000, 5000)); // floor above backoff
+    assert(activationErrorBackoff(2, 3000) == DelayWindow(3000, 4000));
+    assert(pickDelayMs(DelayWindow(1000, 2000), 0) == 1000);
+    assert(pickDelayMs(DelayWindow(1000, 2000), 0.999_999_9) == 2000);
+    assert(pickDelayMs(DelayWindow(5000, 5000), 0.5) == 5000);
+    assert(pickDelayMs(DelayWindow(1, 2), double.nan) == 1);
+    assert(isTransientActivationStatus(0) && isTransientActivationStatus(503)
+        && isTransientActivationStatus(500) && isTransientActivationStatus(429));
+    assert(!isTransientActivationStatus(401) && !isTransientActivationStatus(403)
+        && !isTransientActivationStatus(400) && !isTransientActivationStatus(404));
+}
+
 // ─── 4. Job lease ───────────────────────────────────────────────────────────
 
 enum LeaseState
