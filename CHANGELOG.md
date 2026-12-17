@@ -1,3 +1,10 @@
+# [11.0.0-alpha.49](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.48...v11.0.0-alpha.49) (2026-12-17)
+
+
+### Bug Fixes
+
+* stop libcurl's hidden re-send of job commands ([#179](https://github.com/camunda/orchestration-cluster-api-dlang/issues/179)) ([991de13](https://github.com/camunda/orchestration-cluster-api-dlang/commit/991de13830e0a28ef8eb7cb6666ca5c9f85003ff)), closes [#176](https://github.com/camunda/orchestration-cluster-api-dlang/issues/176)
+
 # [11.0.0-alpha.48](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.47...v11.0.0-alpha.48) (2026-12-17)
 
 
