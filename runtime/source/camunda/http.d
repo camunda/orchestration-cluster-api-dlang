@@ -461,9 +461,6 @@ struct HttpResult
     /// With `authError`: the token request was cut short because the
     /// client is closing (`AuthException.closing`; #91).
     bool authClosing;
-    /// With `authError`: the token endpoint was unavailable, not a
-    /// credential rejection (`AuthException.outage`).
-    bool authOutage;
     /// `error` ends a request that was in flight when the engine closed:
     /// `get` throws `RequestAbandonedException` (the outcome is unknown).
     bool abandoned;
@@ -472,6 +469,10 @@ struct HttpResult
     bool notSent;
     /// With a network `error`: how far the request got before it failed.
     SendStage stage;
+    /// With `authError`: the token endpoint was unavailable, not a
+    /// credential rejection (`AuthException.outage`). Appended last so
+    /// positional `HttpResult` literals keep their meaning.
+    bool authOutage;
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
