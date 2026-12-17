@@ -224,11 +224,16 @@ struct DelayWindow
 DelayWindow activationErrorBackoff(long streak, long pollIntervalMs,
     long baseMs = activationBackoffBaseMs, long capMs = activationBackoffCapMs)
 {
-    const d = retryDelayMs(streak, baseMs, capMs);
+    // Capped doubling in long arithmetic: the supplied cap wins, not the
+    // retry helper's maxDelayMsLimit ceiling.
+    enum long maxFloorMs = long.max / 4;
+    long cap = capMs < 0 ? 0 : (capMs > maxFloorMs ? maxFloorMs : capMs);
+    long d = baseMs < 0 ? 0 : (baseMs > cap ? cap : baseMs);
+    for (long i = 1; i < streak && d < cap; ++i)
+        d = d > cap / 2 ? cap : d * 2;
     // The poll interval is a floor of its own and may exceed the backoff
     // cap (and maxDelayMsLimit): keep it whole, bounded only to stay
     // overflow-safe when added to a clock.
-    enum long maxFloorMs = long.max / 4;
     const long p = pollIntervalMs < 0 ? 0 : (pollIntervalMs > maxFloorMs ? maxFloorMs : pollIntervalMs);
     const lo = d - d / 2;
     return DelayWindow(lo > p ? lo : p, d > p ? d : p);
@@ -239,8 +244,12 @@ long pickDelayMs(DelayWindow w, double u)
 {
     if (!(u > 0)) u = 0; // also NaN
     if (u >= 1) u = 0.999_999;
-    const span = w.hiMs - w.loMs;
-    return w.loMs + cast(long)((span + 1) * u);
+    if (w.hiMs <= w.loMs) return w.loMs;
+    // Width as ulong: hi - lo cannot overflow unsigned, and +1 is done in
+    // double so [0, long.max] stays in range. Clamp to the inclusive hi.
+    const ulong span = cast(ulong) w.hiMs - cast(ulong) w.loMs;
+    const ulong off = cast(ulong)((cast(double) span + 1.0) * u);
+    return off >= span ? w.hiMs : cast(long)(cast(ulong) w.loMs + off);
 }
 
 unittest // activate.error-backoff windows (poll.json)
@@ -258,6 +267,16 @@ unittest // activate.error-backoff windows (poll.json)
     assert(pickDelayMs(DelayWindow(1000, 2000), 0.999_999_9) == 2000);
     assert(pickDelayMs(DelayWindow(5000, 5000), 0.5) == 5000);
     assert(pickDelayMs(DelayWindow(1, 2), double.nan) == 1);
+    // Caps above maxDelayMsLimit are honoured.
+    assert(activationErrorBackoff(1, 0, 900_000, 900_000) == DelayWindow(450_000, 900_000));
+    assert(activationErrorBackoff(3, 0, 300_000, 900_000) == DelayWindow(450_000, 900_000));
+    assert(activationErrorBackoff(long.max, 0) == DelayWindow(30_000, 60_000));
+    // No signed overflow for extreme windows.
+    assert(pickDelayMs(DelayWindow(0, long.max), 0.5) >= 0);
+    assert(pickDelayMs(DelayWindow(0, long.max), 0.999_999_9) > long.max / 2);
+    assert(pickDelayMs(DelayWindow(long.max - 1, long.max), 0.999_999_9) == long.max);
+    assert(pickDelayMs(DelayWindow(long.min, long.max), 0.5) >= long.min);
+    assert(pickDelayMs(DelayWindow(10, 5), 0.5) == 10);
     assert(isTransientActivationStatus(0) && isTransientActivationStatus(503)
         && isTransientActivationStatus(500) && isTransientActivationStatus(429));
     assert(!isTransientActivationStatus(401) && !isTransientActivationStatus(403)
