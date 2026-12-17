@@ -481,6 +481,10 @@ struct HttpResult
     bool notSent;
     /// With a network `error`: how far the request got before it failed.
     SendStage stage;
+    /// With `authError`: the token endpoint was unavailable, not a
+    /// credential rejection (`AuthException.outage`). Appended last so
+    /// positional `HttpResult` literals keep their meaning.
+    bool authOutage;
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
@@ -493,6 +497,7 @@ struct HttpResult
         {
             auto a = new AuthException(error.startsWith(authPrefix) ? error[authPrefix.length .. $] : error);
             a.closing = authClosing;
+            a.outage = authOutage;
             throw a;
         }
         if (abandoned) throw new RequestAbandonedException(error);

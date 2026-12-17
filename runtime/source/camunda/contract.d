@@ -196,6 +196,103 @@ int retryDelayMs(long attempt, long baseMs, long maxDelayMs)
     return d;
 }
 
+/// Default base and cap of the job worker's activation error backoff
+/// (`activate.error-backoff`, Ada `spec/traces/poll.json`).
+enum int activationBackoffBaseMs = 2_000;
+/// ditto
+enum int activationBackoffCapMs = 60_000;
+
+/// Whether a failed activation counts towards the error backoff streak
+/// (`activate.error-backoff`): a transport error (status 0), a 5xx or a
+/// 429. Other statuses (401/403, other 4xx) neither grow nor reset it.
+bool isTransientActivationStatus(long status)
+{
+    return status == 0 || status == 429 || (status >= 500 && status <= 599);
+}
+
+/// The window of the delay before the next activation after the `streak`-th
+/// consecutive transient activation failure (`activate.error-backoff`):
+/// `[max(D - D/2, P), max(D, P)]` with `D = min(cap, base * 2^(streak-1))`
+/// and `P` the poll interval (equal jitter). Never 0 after an error.
+struct DelayWindow
+{
+    long loMs; /// inclusive
+    long hiMs; /// inclusive
+}
+
+/// ditto
+DelayWindow activationErrorBackoff(long streak, long pollIntervalMs,
+    long baseMs = activationBackoffBaseMs, long capMs = activationBackoffCapMs)
+{
+    // Capped doubling in long arithmetic: the supplied cap wins, not the
+    // retry helper's maxDelayMsLimit ceiling.
+    enum long maxFloorMs = long.max / 4;
+    // Base and cap are clamped to at least 1 ms (as retryDelayMs does): a
+    // zero base could never double towards the cap, and the window must
+    // stay nonzero even with a zero poll interval.
+    long cap = capMs < 1 ? 1 : (capMs > maxFloorMs ? maxFloorMs : capMs);
+    long d = baseMs < 1 ? 1 : (baseMs > cap ? cap : baseMs);
+    for (long i = 1; i < streak && d < cap; ++i)
+        d = d > cap / 2 ? cap : d * 2;
+    // The poll interval is a floor of its own and may exceed the backoff
+    // cap (and maxDelayMsLimit): keep it whole, bounded only to stay
+    // overflow-safe when added to a clock.
+    const long p = pollIntervalMs < 0 ? 0 : (pollIntervalMs > maxFloorMs ? maxFloorMs : pollIntervalMs);
+    const lo = d - d / 2;
+    return DelayWindow(lo > p ? lo : p, d > p ? d : p);
+}
+
+/// A delay in `w` for a uniform `u` in `[0, 1)` (clamped).
+long pickDelayMs(DelayWindow w, double u)
+{
+    if (!(u > 0)) u = 0; // also NaN
+    if (u >= 1) u = 0.999_999;
+    if (w.hiMs <= w.loMs) return w.loMs;
+    // Width as ulong: hi - lo cannot overflow unsigned, and +1 is done in
+    // double so [0, long.max] stays in range. Clamp to the inclusive hi.
+    const ulong span = cast(ulong) w.hiMs - cast(ulong) w.loMs;
+    const ulong off = cast(ulong)((cast(double) span + 1.0) * u);
+    return off >= span ? w.hiMs : cast(long)(cast(ulong) w.loMs + off);
+}
+
+unittest // activate.error-backoff windows (poll.json)
+{
+    assert(activationErrorBackoff(1, 250) == DelayWindow(1000, 2000));
+    assert(activationErrorBackoff(2, 250) == DelayWindow(2000, 4000));
+    assert(activationErrorBackoff(3, 0) == DelayWindow(4000, 8000));
+    assert(activationErrorBackoff(100, 0) == DelayWindow(30_000, 60_000)); // cap
+    assert(activationErrorBackoff(1, 5000) == DelayWindow(5000, 5000)); // floor above backoff
+    assert(activationErrorBackoff(2, 3000) == DelayWindow(3000, 4000));
+    assert(activationErrorBackoff(1, 900_000) == DelayWindow(900_000, 900_000)); // floor above 10 min
+    assert(activationErrorBackoff(1, long.max).loMs == long.max / 4);
+    assert(activationErrorBackoff(1, -5) == DelayWindow(1000, 2000));
+    assert(pickDelayMs(DelayWindow(1000, 2000), 0) == 1000);
+    assert(pickDelayMs(DelayWindow(1000, 2000), 0.999_999_9) == 2000);
+    assert(pickDelayMs(DelayWindow(5000, 5000), 0.5) == 5000);
+    assert(pickDelayMs(DelayWindow(1, 2), double.nan) == 1);
+    // Caps above maxDelayMsLimit are honoured.
+    assert(activationErrorBackoff(1, 0, 900_000, 900_000) == DelayWindow(450_000, 900_000));
+    assert(activationErrorBackoff(3, 0, 300_000, 900_000) == DelayWindow(450_000, 900_000));
+    assert(activationErrorBackoff(long.max, 0) == DelayWindow(30_000, 60_000));
+    // No signed overflow for extreme windows.
+    assert(pickDelayMs(DelayWindow(0, long.max), 0.5) >= 0);
+    assert(pickDelayMs(DelayWindow(0, long.max), 0.999_999_9) > long.max / 2);
+    assert(pickDelayMs(DelayWindow(long.max - 1, long.max), 0.999_999_9) == long.max);
+    assert(pickDelayMs(DelayWindow(long.min, long.max), 0.5) >= long.min);
+    assert(pickDelayMs(DelayWindow(10, 5), 0.5) == 10);
+    // Nonpositive base or cap: never a zero delay, and doubling still reaches the cap.
+    assert(activationErrorBackoff(1, 0, 0, 60_000) == DelayWindow(1, 1));
+    assert(activationErrorBackoff(1, 0, -5, 60_000) == DelayWindow(1, 1));
+    assert(activationErrorBackoff(long.max, 0, 0, 60_000) == DelayWindow(30_000, 60_000));
+    assert(activationErrorBackoff(5, 0, 2_000, 0) == DelayWindow(1, 1));
+    assert(activationErrorBackoff(5, 0, 0, -1) == DelayWindow(1, 1));
+    assert(activationErrorBackoff(5, 0, long.min, long.min).loMs >= 1);
+    assert(isTransientActivationStatus(0) && isTransientActivationStatus(503)
+        && isTransientActivationStatus(500) && isTransientActivationStatus(429));
+    assert(!isTransientActivationStatus(401) && !isTransientActivationStatus(403)
+        && !isTransientActivationStatus(400) && !isTransientActivationStatus(404));
+}
+
 // ─── 4. Job lease ───────────────────────────────────────────────────────────
 
 enum LeaseState
