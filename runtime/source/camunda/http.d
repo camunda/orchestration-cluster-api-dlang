@@ -56,6 +56,8 @@ struct HttpRequest
     /// offline (CAMUNDA_TLS_REVOCATION_HARD_FAIL). WinHTTP only; off by default.
     /// Last, so the public field layout only grows.
     bool revocationHardFail;
+    /// Send the request bytes at most once: see `WireRequest.singleSend`.
+    bool singleSend;
 }
 
 struct HttpResponse
@@ -363,6 +365,14 @@ struct WireRequest
     /// still unsent then is delivered as `HttpResult.notSent`.
     long sendBeforeMonoMs = long.max;
     bool revocationHardFail; // last: the public field layout only grows
+    /// Send the request at most once on the wire. libcurl silently re-sends
+    /// a request whose reused connection closed before any answer; that
+    /// hidden send is not counted by any retry loop, so a retried command
+    /// would go out more often than its attempt budget allows (#176). With
+    /// this set, a second send is stopped (the attempt ends as a network
+    /// error after sending); without libcurl's pre-send hook (before 7.80)
+    /// the request goes on a new connection instead.
+    bool singleSend;
 
     /// The request this was made from.
     HttpRequest toRequest() const
@@ -388,6 +398,7 @@ struct WireRequest
         r.longPoll = longPoll;
         r.freshConnection = freshConnection;
         r.sendBeforeMonoMs = sendBeforeMonoMs;
+        r.singleSend = singleSend;
         return r;
     }
 }
@@ -440,6 +451,7 @@ WireRequest toWire(const ref HttpRequest req)
     w.longPoll = req.longPoll;
     w.freshConnection = req.freshConnection;
     w.sendBeforeMonoMs = req.sendBeforeMonoMs;
+    w.singleSend = req.singleSend;
     return w;
 }
 
