@@ -13067,6 +13067,15 @@ struct CreateProcessInstanceResult
         return this;
     }
 
+    /// The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN.
+    bool has_processName() const { return jsonHas(raw, "processName"); }
+    string processName() const { return jsonGetString(raw, "processName"); }
+    ref CreateProcessInstanceResult processName(string value) return
+    {
+        jsonSet(raw, "processName", JSONValue(value));
+        return this;
+    }
+
 }
 /// `CursorBackwardPagination`
 struct CursorBackwardPagination
@@ -15253,6 +15262,15 @@ struct DeploymentProcessResult
     ref DeploymentProcessResult resourceName(string value) return
     {
         jsonSet(raw, "resourceName", JSONValue(value));
+        return this;
+    }
+
+    /// The name of the process.
+    bool has_processName() const { return jsonHas(raw, "processName"); }
+    string processName() const { return jsonGetString(raw, "processName"); }
+    ref DeploymentProcessResult processName(string value) return
+    {
+        jsonSet(raw, "processName", JSONValue(value));
         return this;
     }
 
