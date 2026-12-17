@@ -3963,7 +3963,7 @@ private
 version (unittest)
 {
     /// A fake job API that answers activations from `script`, one entry
-    /// per request: "429" or "503" answer with that status, a number N
+    /// per request: "429", "503" or "401" answer with that status, a number N
     /// answers with N jobs whatever was asked for (so it can over-activate);
     /// once the script is used up, activations get no jobs. It logs each
     /// activation as "A<maxJobsToActivate>@<ms>" (or "A...!<status>" when
@@ -4037,9 +4037,10 @@ version (unittest)
                         const want = parseJSON(body_)["maxJobsToActivate"].integer;
                         if (next >= script.length && want == finalAsk) askedFinal = true;
                         const step = next < script.length ? script[next++] : "0";
-                        if (step == "429" || step == "503")
+                        if (step == "429" || step == "503" || step == "401")
                         {
-                            status = step == "429" ? "429 Too Many Requests" : "503 Service Unavailable";
+                            status = step == "429" ? "429 Too Many Requests"
+                                : step == "503" ? "503 Service Unavailable" : "401 Unauthorized";
                             reply = `{"title":"throttled","status":` ~ step ~ `}`;
                             log ~= format("A%d@%d!%s", want, at, step);
                         }
@@ -4194,6 +4195,22 @@ unittest
     assert(g1 >= 1_000 && g1 < 2_000, format("first error gap %d: %s", g1, log));
     assert(g3 >= 1_000 && g3 < 2_000, format("streak not reset (%d ms): %s", g3, log));
     assert(a[2][1] - a[1][1] < 1_000, format("a success backed off: %s", log));
+}
+
+// A 401 on activation holds the failure streak: it neither grows nor
+// resets it. With a 100 ms base and fixed jitter, the wait after the
+// second 503 is streak two (200 ms); a 401 that grew the streak would
+// make it 400 ms, one that reset it 100 ms. The wait after the 401 itself
+// is not asserted.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto log = scriptedRun(["503", "401", "503", "0"], 0, 0, 4, 0, s, "BALANCED", 100);
+    auto a = activations(log);
+    assert(a.length >= 4 && a[0][2] == 503 && a[1][2] == 401 && a[2][2] == 503, format("%s", log));
+    const g = a[3][1] - a[2][1];
+    assert(g >= 200 && g < 400, format("401 changed the streak (%d ms): %s", g, log));
 }
 
 // Activation backoff gates only activation: jobs already held complete

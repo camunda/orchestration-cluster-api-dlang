@@ -375,7 +375,9 @@ final class Authentication
         {
             auto j = parseJSON(r.text);
             CachedToken t;
-            t.token = jsonGetString(j, "access_token");
+            auto tv = jsonGet(j, "access_token");
+            if (tv.type != JSONType.string || !tv.str.length) return none;
+            t.token = tv.str;
             auto refreshWall = jsonGetLong(j, "refresh_after_unix_ms");
             auto nowWall = clock.nowWallMs();
             auto now = clock.nowMs();
@@ -444,7 +446,11 @@ final class Authentication
             throw a;
         }
 
-        auto token = jsonGetString(payload, "access_token");
+        // Only a nonempty JSON string is a token: `jsonGetString` would
+        // stringify a number or object, and caching that sends a bearer the
+        // server can only reject.
+        const tokenValue = jsonGet(payload, "access_token");
+        const token = tokenValue.type == JSONType.string ? tokenValue.str : null;
         if (!token.length)
         {
             auto a = new AuthException("OAuth token response did not contain an access_token.");
@@ -614,6 +620,9 @@ unittest
         Case("HTTP 429", 429, "", false, false, true),
         Case("2xx not JSON", 200, "<html>", false, false, true),
         Case("2xx no token", 200, `{}`, false, false, true),
+        Case("2xx numeric token", 200, `{"access_token":12345}`, false, false, true),
+        Case("2xx object token", 200, `{"access_token":{"a":1}}`, false, false, true),
+        Case("2xx empty token", 200, `{"access_token":""}`, false, false, true),
         Case("HTTP 400 invalid_grant", 400, `{"error":"invalid_grant"}`, false, false, false),
         Case("HTTP 401 invalid_client", 401, `{"error":"invalid_client"}`, false, false, false),
         Case("HTTP 403", 403, "", false, false, false),
