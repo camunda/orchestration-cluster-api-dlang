@@ -1,3 +1,10 @@
+# [11.0.0-alpha.50](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.49...v11.0.0-alpha.50) (2026-12-17)
+
+
+### Bug Fixes
+
+* **worker:** activation error backoff and streak reset per the poll contract ([#178](https://github.com/camunda/orchestration-cluster-api-dlang/issues/178)) ([5883821](https://github.com/camunda/orchestration-cluster-api-dlang/commit/5883821a890e61e1e04f92e2dfe13bc1b9e88aa4)), closes [#175](https://github.com/camunda/orchestration-cluster-api-dlang/issues/175)
+
 # [11.0.0-alpha.49](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.48...v11.0.0-alpha.49) (2026-12-17)
 
 
