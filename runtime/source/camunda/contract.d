@@ -225,7 +225,11 @@ DelayWindow activationErrorBackoff(long streak, long pollIntervalMs,
     long baseMs = activationBackoffBaseMs, long capMs = activationBackoffCapMs)
 {
     const d = retryDelayMs(streak, baseMs, capMs);
-    const p = clampInt(pollIntervalMs, 0, maxDelayMsLimit);
+    // The poll interval is a floor of its own and may exceed the backoff
+    // cap (and maxDelayMsLimit): keep it whole, bounded only to stay
+    // overflow-safe when added to a clock.
+    enum long maxFloorMs = long.max / 4;
+    const long p = pollIntervalMs < 0 ? 0 : (pollIntervalMs > maxFloorMs ? maxFloorMs : pollIntervalMs);
     const lo = d - d / 2;
     return DelayWindow(lo > p ? lo : p, d > p ? d : p);
 }
@@ -247,6 +251,9 @@ unittest // activate.error-backoff windows (poll.json)
     assert(activationErrorBackoff(100, 0) == DelayWindow(30_000, 60_000)); // cap
     assert(activationErrorBackoff(1, 5000) == DelayWindow(5000, 5000)); // floor above backoff
     assert(activationErrorBackoff(2, 3000) == DelayWindow(3000, 4000));
+    assert(activationErrorBackoff(1, 900_000) == DelayWindow(900_000, 900_000)); // floor above 10 min
+    assert(activationErrorBackoff(1, long.max).loMs == long.max / 4);
+    assert(activationErrorBackoff(1, -5) == DelayWindow(1000, 2000));
     assert(pickDelayMs(DelayWindow(1000, 2000), 0) == 1000);
     assert(pickDelayMs(DelayWindow(1000, 2000), 0.999_999_9) == 2000);
     assert(pickDelayMs(DelayWindow(5000, 5000), 0.5) == 5000);

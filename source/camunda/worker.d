@@ -776,7 +776,8 @@ final class JobWorker
     /// without being fully busy). A handler that throws fails its job with
     /// one retry fewer. A complete/fail/error call that fails transiently
     /// is retried per `CAMUNDA_SDK_HTTP_RETRY_*`. Failed activations back
-    /// off (50 ms up to 5 s). Rethrows `LeaseNotHonored`, after the jobs
+    /// off: the first transient failure waits 1–2 s by default, later ones
+    /// double up to a 60 s cap, and `pollIntervalMs` is a floor. Rethrows `LeaseNotHonored`, after the jobs
     /// already held finish.
     void run(JobHandler handler)
     {
@@ -994,8 +995,10 @@ final class JobWorker
             // 429) grows the streak; any other (401/403, other 4xx) holds it.
             if (isTransientActivationStatus(activationFailureStatus(e)) && failedActivations < 100)
                 failedActivations++;
-            nextActivationMs = clock.nowMs + pickDelayMs(activationErrorBackoff(
+            const delay = pickDelayMs(activationErrorBackoff(
                 max(1, failedActivations), config.pollIntervalMs, activationBackoffBase()), activationJitter());
+            const now = clock.nowMs;
+            nextActivationMs = delay > long.max - now ? long.max : now + delay;
         }
         void activate()
         {
@@ -4151,7 +4154,7 @@ unittest
 {
     import std.format : format;
     WorkerStats s;
-    auto log = scriptedRun(["503", "0", "503", "0"], 0, 0, 4, 0, s, "BALANCED", 2_000, 0);
+    auto log = scriptedRun(["503", "0", "503", "0"], 0, 0, 4, 0, s, "BALANCED", 0, 0);
     auto a = activations(log);
     assert(a.length >= 4, format("%s", log));
     const g1 = a[1][1] - a[0][1], g3 = a[3][1] - a[2][1];

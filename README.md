@@ -270,7 +270,7 @@ arrives and no thread is free, and retires the extra threads once the pool
 has not been fully busy for `idleTimeoutMs` (default 30 s). An idle worker
 therefore holds only its core threads.
 `worker.pool` reports the live, peak, spawned and retired thread counts. A handler that throws fails its job with one retry
-fewer; failed activations back off from 50 ms to 5 s. `stop()` (or
+fewer; a failed activation backs off: the first transient failure waits 1–2 s by default, later ones double up to a 60 s cap, and the poll interval is a floor. `stop()` (or
 `job.stopWorker()`, or `worker.control.get.stop()` from another thread) ends
 `run` after the jobs in hand finish; `worker.stats` counts what happened.
 To shut down, stop the workers, then call `client.close()`: it ends any
