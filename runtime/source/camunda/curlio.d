@@ -396,10 +396,15 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
             return false;
         }
     }
-    else if (req.singleSend && !req.freshConnection)
+    else if (req.singleSend)
     {
-        // At most one send (see `WireRequest.singleSend`): the prereq hook
-        // stops a hidden re-send; without it, a new connection rules it out.
+        // At most one send (see `WireRequest.singleSend`). A fresh
+        // connection alone does not rule out a hidden re-send: libcurl also
+        // re-sends a POST on a new HTTP/2 connection after REFUSED_STREAM or
+        // HTTP_1_1_REQUIRED. So the prereq hook is installed whatever the
+        // connection policy; without it (libcurl before 7.80) the request
+        // goes over a new HTTP/1.1 connection, where libcurl has no re-send
+        // path at all.
         import camunda.http : currentSendHookMode, SendHookMode;
         bool hooked;
         if (currentSendHookMode() != SendHookMode.missing
@@ -409,6 +414,10 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
         {
             curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
             curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
+            if (curl_easy_setopt(e, CurlOption.http_version,
+                    cast(c_long) 2 /* CURL_HTTP_VERSION_1_1 */) != 0)
+                return fail("single-send job command: cannot force HTTP/1.1 on a libcurl"
+                    ~ " without the pre-send hook (7.80 or later is needed)");
         }
     }
 
