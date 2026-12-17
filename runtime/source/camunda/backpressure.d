@@ -44,9 +44,16 @@ bool isBackpressureResponse(int status, string body_)
 
 bool isBackpressureError(Exception err)
 {
-    // An unknown-outcome wrapper (#168) is classified by its cause.
+    // An unknown-outcome wrapper (#168) is classified by the final
+    // attempt's failure when recorded, else by its cause.
     if (auto unk = cast(OutcomeUnknownException) err)
+    {
+        if (unk.finalFailure !is null) return isBackpressureError(unk.finalFailure);
         if (auto cause = cast(Exception) unk.next) return isBackpressureError(cause);
+    }
+    // So is a fail-fast initiating call's error (#171).
+    if (auto bp = cast(BackpressureException) err)
+        if (auto cause = cast(Exception) bp.next) return isBackpressureError(cause);
     if (auto api = cast(ApiException) err)
         return isBackpressureResponse(api.status, api.body_);
     return false;
@@ -58,7 +65,16 @@ unittest
     assert(isBackpressureError(new OutcomeUnknownException(500, 1,
         new ApiException(500, `{"title":"RESOURCE_EXHAUSTED"}`))));
     assert(!isBackpressureError(new OutcomeUnknownException(504, 1, new ApiException(504, ""))));
+    assert(isBackpressureError(new BackpressureException(429, 1, new ApiException(429, ""))));
+    assert(!isBackpressureError(new BackpressureException("waiter queue at capacity")));
     assert(!isBackpressureError(new OutcomeUnknownException(0, 1, new NetworkException("x"))));
+    // A 504 then a final 503: classified by the final failure.
+    auto mixed = new OutcomeUnknownException(503, 2, new ApiException(504, ""));
+    assert(!isBackpressureError(mixed));
+    mixed.finalFailure = new ApiException(503, "");
+    assert(isBackpressureError(mixed));
+    mixed.finalFailure = new ApiException(500, `{"title":"RESOURCE_EXHAUSTED"}`);
+    assert(isBackpressureError(mixed));
 }
 
 private enum uint MAX_WAITERS = 1000;

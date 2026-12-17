@@ -95,6 +95,9 @@ class OutcomeUnknownException : CamundaException
     int status;
     /// Attempts sent.
     uint attempts;
+    /// The failure of the final attempt when it differs from `next` (the
+    /// uncertain attempt), e.g. a 503 after an earlier 504; else null.
+    Exception finalFailure;
 
     this(int status, uint attempts, Throwable cause, string file = __FILE__, size_t line = __LINE__)
     {
@@ -121,11 +124,33 @@ class ValidationException : CamundaException
     }
 }
 
+/// The cluster is under backpressure. Raised when the SDK's own waiter
+/// queue is full, and by an initiating call (`createProcessInstance`,
+/// `deployResource`, `publishMessage`, `broadcastSignal`) answered 429 or
+/// 503: such a call is not retried unless `retryInitiationBackpressure` is
+/// on, and raises this once it stops (#171). A 429 / 503 says only that the
+/// rejected (last) attempt was not applied; resending is safe only when no
+/// earlier attempt may have taken effect (`attempts == 1`). A local queue
+/// refusal (`status == 0`) sent nothing. `next` is the last `ApiException`.
 class BackpressureException : CamundaException
 {
+    /// The HTTP status of the last attempt (429 or 503); 0 when the SDK's
+    /// own queue refused the call.
+    int status;
+    /// Attempts sent; 0 when the SDK's own queue refused the call.
+    uint attempts;
+
     this(string msg, string file = __FILE__, size_t line = __LINE__)
     {
         super("backpressure error: " ~ msg, file, line);
+    }
+
+    this(int status, uint attempts, Throwable cause, string file = __FILE__, size_t line = __LINE__)
+    {
+        this.status = status;
+        this.attempts = attempts;
+        super(format("backpressure error: HTTP %s after %s attempt(s): %s", status, attempts,
+            cause is null ? "" : cause.msg), file, line, cause);
     }
 }
 

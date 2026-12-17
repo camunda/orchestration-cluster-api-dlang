@@ -56,6 +56,20 @@ final class CamundaClient
         return tlsOverride!T(on, op);
     }
 
+    /// Run `op` with `retryInitiationBackpressure` overridden for the
+    /// initiating calls it makes on this thread (#171): `createProcessInstance`,
+    /// `deployResources`, `publishMessage`, `broadcastSignal`. It wins over
+    /// the client setting and `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`.
+    /// Off: the first 429 / 503 raises `BackpressureException` (earlier
+    /// attempts that failed before sending still count; after an earlier
+    /// unknown outcome it raises `OutcomeUnknownException` instead).
+    /// On: it is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget.
+    T withRetryInitiationBackpressure(T)(bool on, scope T delegate() @safe op)
+    {
+        import camunda.transport : tlsOverride = withRetryInitiationBackpressure;
+        return tlsOverride!T(on, op);
+    }
+
     private Transport _t;
 
     this(CamundaOptions options)
@@ -452,4 +466,28 @@ unittest
         c.createProcessInstance(ProcessInstanceCreationInstruction.init)));
     static assert(__traits(compiles, (CamundaClient c) =>
         c.withRetryUnknownOutcome(false, () => c.createProcessInstance())));
+    static assert(__traits(compiles, (CamundaClient c) =>
+        c.withRetryInitiationBackpressure(true, () => c.createProcessInstance())));
+}
+
+// #171 / #168: the public client overrides reach the transport at runtime,
+// each way and against the opposite configured value.
+unittest
+{
+    import camunda.transport : effectiveRetryInitiationBackpressure, effectiveRetryUnknownOutcome;
+    foreach (configured; [false, true])
+    {
+        auto c = CamundaClient.create(CamundaOptions.create
+            .withKey("CAMUNDA_REST_ADDRESS", "http://localhost:8080")
+            .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+            .withKey("CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE", configured ? "true" : "false")
+            .withKey("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", configured ? "true" : "false"));
+        scope (exit) c.close();
+        assert(c.withRetryInitiationBackpressure!bool(!configured,
+            () @safe => effectiveRetryInitiationBackpressure(configured)) == !configured);
+        assert(c.withRetryUnknownOutcome!bool(!configured,
+            () @safe => effectiveRetryUnknownOutcome(configured)) == !configured);
+        assert(effectiveRetryInitiationBackpressure(configured) == configured);
+        assert(effectiveRetryUnknownOutcome(configured) == configured);
+    }
 }

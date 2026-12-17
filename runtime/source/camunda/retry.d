@@ -9,7 +9,7 @@ module camunda.retry;
 
 import camunda.clock : Clock;
 import camunda.config : JobCommandRetryConfig, LogLevel, RetryConfig, UnfencedJobCommandRetry;
-import camunda.contract : CallClass, RetryAction, RetryCommand, isRetryableStatus, maxDelayMsLimit,
+import camunda.contract : CallClass, RetryAction, RetryCommand, isBackpressureStatus, isRetryableStatus, maxDelayMsLimit,
     contractMaxAttempts = maxAttempts, retryDelayMs, step;
 import camunda.errors;
 import camunda.safeio : unitRandom;
@@ -481,34 +481,161 @@ bool isCallOutcomeUnknown(Exception err)
 /// `withRetry` does. After an unknown outcome (see `isCallOutcomeUnknown`)
 /// the call is not resent unless `retryUnknownOutcome`, in which case it
 /// is resent within `cfg.maxAttempts`. Either way, a call that ends after
-/// some unknown outcome raises `OutcomeUnknownException` (its `next` is
-/// the last failure).
+/// some unknown outcome raises `OutcomeUnknownException`, even when the
+/// last attempt was not applied (429, 503): the most uncertain outcome
+/// wins. Its `next` is the last attempt whose outcome is unknown, and its
+/// `status` that of the last attempt.
 T withNonIdempotentRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
     bool retryUnknownOutcome)
 {
+    return retryLoop!T(cfg, clock, op, true, retryUnknownOutcome, true, false);
+}
+
+/// Run an initiating call `op` (`createProcessInstance`, `deployResource`,
+/// `publishMessage`, `broadcastSignal`; camunda/orchestration-cluster-api-dlang#171).
+/// A 429 / 503 answer is not retried unless `retryBackpressure` is on, in
+/// which case it is retried with `cfg`'s backoff and `maxAttempts`; when
+/// it stops on 429 / 503 it raises `BackpressureException` (its `next` is
+/// the last `ApiException`), unless an earlier attempt's outcome is
+/// unknown: then it raises `OutcomeUnknownException` carrying that
+/// attempt. Other failures follow the call's usual rule:
+/// `withNonIdempotentRetry` when `nonIdempotent` (unknown outcomes,
+/// `retryUnknownOutcome`), else `isRetryable`.
+T withInitiatingRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
+    bool nonIdempotent, bool retryUnknownOutcome, bool retryBackpressure)
+{
+    return retryLoop!T(cfg, clock, op, nonIdempotent, retryUnknownOutcome, retryBackpressure, true);
+}
+
+/// The one loop behind `withNonIdempotentRetry` and `withInitiatingRetry`.
+/// `typedBackpressure`: a call that stops on 429 / 503 raises
+/// `BackpressureException` instead of the raw `ApiException`.
+private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
+    bool nonIdempotent, bool retryUnknownOutcome, bool retryBackpressure, bool typedBackpressure)
+{
     const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
     uint attempt = 0;
-    bool unknownSeen;
+    Exception lastUnknown; // the last attempt that may have been applied
     while (true)
     {
         try return op();
         catch (Exception err)
         {
             attempt += 1;
-            // Abandoned (client closing): the outcome is unknown, never resent.
-            const abandoned = cast(RequestAbandonedException) err !is null;
-            const unknown = abandoned || isCallOutcomeUnknown(err);
-            unknownSeen = unknownSeen || unknown;
-            const retry = abandoned ? false : unknown ? retryUnknownOutcome : isJobCommandRetryable(err);
+            const abandoned = nonIdempotent && cast(RequestAbandonedException) err !is null;
+            const unknown = nonIdempotent && (abandoned || isCallOutcomeUnknown(err));
+            if (unknown) lastUnknown = err;
+            auto bpApi = cast(ApiException) err;
+            const backpressure = bpApi !is null && isBackpressureStatus(bpApi.status);
+            const retry = abandoned ? false
+                : unknown ? retryUnknownOutcome
+                : backpressure ? retryBackpressure
+                : nonIdempotent ? isJobCommandRetryable(err)
+                : isRetryable(err);
             if (!retry || attempt >= maxAttempts)
             {
-                if (!unknownSeen) throw err;
                 auto api = cast(ApiException) err;
-                throw new OutcomeUnknownException(api is null ? 0 : api.status, attempt, err);
+                // The most uncertain outcome across all attempts wins.
+                if (lastUnknown !is null)
+                {
+                    auto u = new OutcomeUnknownException(api is null ? 0 : api.status, attempt, lastUnknown);
+                    if (lastUnknown !is err) u.finalFailure = err;
+                    throw u;
+                }
+                if (backpressure && typedBackpressure) throw new BackpressureException(api.status, attempt, err);
+                throw err;
             }
             clock.sleep(backoffDelayMs(cfg, attempt - 1));
         }
     }
+}
+
+// #171: initiating calls on 429 / 503 fail fast unless opted in.
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    RetryConfig cfg;
+    cfg.maxAttempts = 4;
+    cfg.baseDelayMs = 1;
+    cfg.maxDelayMs = 2;
+    int calls;
+    TestClock clock;
+    Exception runWith(bool nonIdempotent, bool unknownOptIn, bool optIn, Exception delegate(int) @safe failure)
+    {
+        calls = 0;
+        clock = new TestClock;
+        return collectException(withInitiatingRetry!int(cfg, clock, delegate int() @safe {
+            calls += 1;
+            if (auto e = failure(calls)) throw e;
+            return calls;
+        }, nonIdempotent, unknownOptIn, optIn));
+    }
+    Exception run(bool nonIdempotent, bool optIn, int status, int failures)
+    {
+        return runWith(nonIdempotent, false, optIn,
+            (n) => n <= failures ? new ApiException(status, "") : null);
+    }
+    foreach (ni; [true, false])
+        foreach (st; [429, 503])
+        {
+            // Default: one attempt, typed error.
+            auto e = cast(BackpressureException) run(ni, false, st, int.max);
+            assert(e !is null && e.status == st && e.attempts == 1 && calls == 1);
+            assert(cast(ApiException) e.next !is null);
+            assert(clock.sleeps.length == 0); // fail fast: no backoff
+            // Opt-in: retried with backoff, succeeds when the server recovers.
+            assert(run(ni, true, st, 2) is null && calls == 3);
+            assert(clock.sleeps.length == 2);
+            foreach (i, d; clock.sleeps) assert(d >= 0 && d <= backoffCapMs(cfg, cast(uint) i));
+            // Opt-in, budget spent: still the typed error, one sleep per retry.
+            e = cast(BackpressureException) run(ni, true, st, int.max);
+            assert(e !is null && e.attempts == 4 && calls == 4);
+            assert(clock.sleeps.length == 3);
+        }
+    // Mixed: 504 then 503 on a create with only retryUnknownOutcome on stops
+    // on the 503 and still reports the unknown outcome.
+    {
+        auto e = cast(OutcomeUnknownException) runWith(true, true, false,
+            (n) => new ApiException(n == 1 ? 504 : 503, ""));
+        assert(e !is null && e.status == 503 && e.attempts == 2 && calls == 2);
+        assert(clock.sleeps.length == 1);
+        assert(cast(ApiException) e.next !is null && (cast(ApiException) e.next).status == 504);
+        import camunda.backpressure : isBackpressureError;
+        assert(isBackpressureError(e));
+    }
+    // Attempt 1 times out after sending, attempt 2 gets backpressure: the
+    // result is the unknown outcome carrying attempt 1, never a retryable
+    // BackpressureException, with or without the backpressure opt-in.
+    foreach (st; [429, 503])
+        foreach (optIn; [false, true])
+        {
+            auto e = runWith(true, true, optIn, (n) => n == 1
+                ? cast(Exception) new NetworkException("Timeout was reached")
+                : new ApiException(st, ""));
+            auto u = cast(OutcomeUnknownException) e;
+            assert(u !is null && cast(BackpressureException) e is null);
+            assert(u.status == st && u.attempts == (optIn ? 4 : 2) && calls == u.attempts);
+            assert(cast(NetworkException) u.next !is null);
+            // Admission control still sees the final backpressure.
+            auto fin = cast(ApiException) u.finalFailure;
+            assert(fin !is null && fin.status == st);
+            import camunda.backpressure : isBackpressureError;
+            assert(isBackpressureError(u));
+        }
+    // Abandoned during shutdown: never resent, even with both opt-ins.
+    {
+        auto e = cast(OutcomeUnknownException) runWith(true, true, true,
+            (n) => new RequestAbandonedException("closing"));
+        assert(e !is null && e.attempts == 1 && calls == 1 && clock.sleeps.length == 0);
+    }
+    // Unknown outcomes keep their rule on the non-idempotent call.
+    assert(cast(OutcomeUnknownException) run(true, true, 504, int.max) !is null && calls == 1);
+    // Other retryable statuses keep their rule on idempotent ones.
+    assert(run(false, false, 502, 1) is null && calls == 2);
+    // A rejection is not retried and stays an ApiException.
+    auto api = cast(ApiException) run(false, true, 400, int.max);
+    assert(api !is null && calls == 1);
 }
 
 // #168: createProcessInstance after an unknown outcome.
