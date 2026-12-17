@@ -536,13 +536,15 @@ HTTP 429 or 503, the SDK does **not** retry it by default: the call raises
 `BackpressureException` (a `CamundaException`, not an `ApiException`;
 `status` is 429 or 503 from the last attempt, `attempts` the attempts made,
 including any that failed before the request was sent, and `next` the
-underlying `ApiException`). Turning the option off stops at the first 429
-or 503, but attempts that failed earlier (for example before sending) still
-count, and if an earlier attempt had an unknown outcome the call raises
-`OutcomeUnknownException` instead. The server did not apply the rejected
-attempt, so it is safe to send again only when that was the only attempt
-(`attempts == 1`); `status == 0` means the SDK's own queue refused it and
-nothing was sent. Your application decides when. The SDK adds no retry backoff for these calls; the client's
+underlying `ApiException`). The exception means the final attempt was
+answered 429 or 503; turning the option off only skips the backoff after
+such an answer. Attempts that failed earlier (for example before sending)
+still count, and for `createProcessInstance` an earlier unknown outcome
+raises `OutcomeUnknownException` instead. The server did not apply the
+rejected attempt, but `attempts` does not prove nothing else was applied:
+libcurl can resend a POST on a reused connection within one SDK attempt, so
+resending can duplicate the effect. `status == 0` means the SDK's own queue
+refused it and nothing was sent. Your application decides when. The SDK adds no retry backoff for these calls; the client's
 adaptive admission control (`CAMUNDA_SDK_BACKPRESSURE_PROFILE`) still applies, so a call can wait
 for a permit before it is sent.
 
