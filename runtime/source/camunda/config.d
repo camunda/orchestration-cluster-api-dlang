@@ -52,7 +52,10 @@ struct RetryConfig
     /// `publishMessage`, `broadcastSignal`) answered 429 / 503 is retried
     /// with this backoff and `maxAttempts`. Off by default: it is sent once
     /// and raises `BackpressureException` (#171). A spent budget raises it
-    /// too. `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`.
+    /// too. Off stops at the first 429 / 503, but attempts that failed
+    /// before it (e.g. before sending) still count. When an earlier attempt
+    /// had an unknown outcome, the call raises `OutcomeUnknownException`
+    /// instead. `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`.
     bool retryInitiationBackpressure = false;
 }
 

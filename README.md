@@ -536,9 +536,13 @@ HTTP 429 or 503, the SDK does **not** retry it by default: the call raises
 `BackpressureException` (a `CamundaException`, not an `ApiException`;
 `status` is 429 or 503 from the last attempt, `attempts` the attempts made,
 including any that failed before the request was sent, and `next` the
-underlying `ApiException`). The server did not apply the last attempt, so
-it is safe to send again when that was the only attempt: your application
-decides when. The SDK adds no retry backoff for these calls; the client's
+underlying `ApiException`). Turning the option off stops at the first 429
+or 503, but attempts that failed earlier (for example before sending) still
+count, and if an earlier attempt had an unknown outcome the call raises
+`OutcomeUnknownException` instead. The server did not apply the rejected
+attempt, so it is safe to send again only when that was the only attempt
+(`attempts == 1`); `status == 0` means the SDK's own queue refused it and
+nothing was sent. Your application decides when. The SDK adds no retry backoff for these calls; the client's
 adaptive admission control (`CAMUNDA_SDK_BACKPRESSURE_PROFILE`) still applies, so a call can wait
 for a permit before it is sent.
 
@@ -606,7 +610,7 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS` | `100` | Base backoff delay, in milliseconds. |
 | `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | `2000` | Backoff cap, in milliseconds. |
 | `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `false` | `true` or `false`: whether `createProcessInstance` is resent (within the attempt budget) after an unknown outcome (500, 502, 504, a timeout or reset after sending). Off: it raises `OutcomeUnknownException` after one attempt. A per-call override wins (see "Unknown outcomes"). |
-| `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `false` | `true` or `false`: whether an initiating call (`createProcessInstance`, `deployResources`, `publishMessage`, `broadcastSignal`) answered 429 or 503 is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: it raises `BackpressureException` after one attempt. A per-call override wins (see "Backpressure on initiating calls"). |
+| `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `false` | `true` or `false`: whether an initiating call (`createProcessInstance`, `deployResources`, `publishMessage`, `broadcastSignal`) answered 429 or 503 is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: the first 429 or 503 raises `BackpressureException` (or `OutcomeUnknownException` if an earlier attempt had an unknown outcome). A per-call override wins (see "Backpressure on initiating calls"). |
 | `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` | `16` | Most requests a client has in flight at once (they run on its I/O thread), which bounds its connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` come on top, so they never hold back a job completion. |
 | `CAMUNDA_SDK_EVENTUAL_POLL_DEFAULT_MS` | `10000` | Default overall timeout for `eventual` polling, in milliseconds. |
 | `CAMUNDA_SDK_LOG_LEVEL` | `info` | `off`, `error`, `warn`, `info`, `debug`, or `trace`. |

@@ -128,8 +128,10 @@ class ValidationException : CamundaException
 /// queue is full, and by an initiating call (`createProcessInstance`,
 /// `deployResource`, `publishMessage`, `broadcastSignal`) answered 429 or
 /// 503: such a call is not retried unless `retryInitiationBackpressure` is
-/// on, and raises this once it stops (#171). The server did not apply it:
-/// it is safe to send again later. `next` is the last `ApiException`.
+/// on, and raises this once it stops (#171). A 429 / 503 says only that the
+/// rejected (last) attempt was not applied; resending is safe only when no
+/// earlier attempt may have taken effect (`attempts == 1`). A local queue
+/// refusal (`status == 0`) sent nothing. `next` is the last `ApiException`.
 class BackpressureException : CamundaException
 {
     /// The HTTP status of the last attempt (429 or 503); 0 when the SDK's

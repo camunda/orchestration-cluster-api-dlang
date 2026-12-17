@@ -80,8 +80,8 @@ immutable Var[] CONFIG_REFERENCE = [
     Var("CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE", "false",
         "`true` or `false`: whether an initiating call (`createProcessInstance`, `deployResources`, "
         ~ "`publishMessage`, `broadcastSignal`) answered 429 or 503 is retried with the "
-        ~ "`CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: it raises `BackpressureException` after one "
-        ~ "attempt. A per-call override wins (see \"Backpressure on initiating calls\")."),
+        ~ "`CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: the first 429 or 503 raises `BackpressureException` "
+        ~ "(or `OutcomeUnknownException` if an earlier attempt had an unknown outcome). A per-call override wins (see \"Backpressure on initiating calls\")."),
     Var("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", "16",
         "Most requests a client has in flight at once (they run on its I/O thread), which bounds its "
         ~ "connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` come on top, so they never hold back a job completion."),
