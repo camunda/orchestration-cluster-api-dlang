@@ -227,8 +227,11 @@ DelayWindow activationErrorBackoff(long streak, long pollIntervalMs,
     // Capped doubling in long arithmetic: the supplied cap wins, not the
     // retry helper's maxDelayMsLimit ceiling.
     enum long maxFloorMs = long.max / 4;
-    long cap = capMs < 0 ? 0 : (capMs > maxFloorMs ? maxFloorMs : capMs);
-    long d = baseMs < 0 ? 0 : (baseMs > cap ? cap : baseMs);
+    // Base and cap are clamped to at least 1 ms (as retryDelayMs does): a
+    // zero base could never double towards the cap, and the window must
+    // stay nonzero even with a zero poll interval.
+    long cap = capMs < 1 ? 1 : (capMs > maxFloorMs ? maxFloorMs : capMs);
+    long d = baseMs < 1 ? 1 : (baseMs > cap ? cap : baseMs);
     for (long i = 1; i < streak && d < cap; ++i)
         d = d > cap / 2 ? cap : d * 2;
     // The poll interval is a floor of its own and may exceed the backoff
@@ -277,6 +280,13 @@ unittest // activate.error-backoff windows (poll.json)
     assert(pickDelayMs(DelayWindow(long.max - 1, long.max), 0.999_999_9) == long.max);
     assert(pickDelayMs(DelayWindow(long.min, long.max), 0.5) >= long.min);
     assert(pickDelayMs(DelayWindow(10, 5), 0.5) == 10);
+    // Nonpositive base or cap: never a zero delay, and doubling still reaches the cap.
+    assert(activationErrorBackoff(1, 0, 0, 60_000) == DelayWindow(1, 1));
+    assert(activationErrorBackoff(1, 0, -5, 60_000) == DelayWindow(1, 1));
+    assert(activationErrorBackoff(long.max, 0, 0, 60_000) == DelayWindow(30_000, 60_000));
+    assert(activationErrorBackoff(5, 0, 2_000, 0) == DelayWindow(1, 1));
+    assert(activationErrorBackoff(5, 0, 0, -1) == DelayWindow(1, 1));
+    assert(activationErrorBackoff(5, 0, long.min, long.min).loMs >= 1);
     assert(isTransientActivationStatus(0) && isTransientActivationStatus(503)
         && isTransientActivationStatus(500) && isTransientActivationStatus(429));
     assert(!isTransientActivationStatus(401) && !isTransientActivationStatus(403)
