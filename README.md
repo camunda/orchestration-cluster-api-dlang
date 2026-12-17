@@ -531,30 +531,44 @@ budget, `CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS`), turn on
 ## Backpressure on initiating calls
 
 Initiating calls are `createProcessInstance`, `deployResources`,
-`publishMessage` and `broadcastSignal`. When the cluster answers one with
-HTTP 429 or 503, the SDK does **not** retry it by default: the call raises
-`BackpressureException` (a `CamundaException`, not an `ApiException`;
-`status` is 429 or 503 from the last attempt, `attempts` the attempts made,
-including any that failed before the request was sent, and `next` the
-underlying `ApiException`). The exception means the final attempt was
-answered 429 or 503; turning the option off only skips the backoff after
-such an answer. Attempts that failed earlier (for example before sending)
-still count, and for `createProcessInstance` an earlier unknown outcome
-raises `OutcomeUnknownException` instead. The server did not apply the
-rejected attempt, but `attempts` does not prove nothing else was applied:
-libcurl can resend a POST on a reused connection within one SDK attempt, so
-resending can duplicate the effect. `status == 0` means the SDK's own queue
-refused it and nothing was sent. Your application decides when. The SDK adds no retry backoff for these calls; the client's
-adaptive admission control (`CAMUNDA_SDK_BACKPRESSURE_PROFILE`) still applies, so a call can wait
-for a permit before it is sent.
+`publishMessage` and `broadcastSignal`. Each failed attempt is handled by
+the kind of failure:
 
-To have the SDK retry them instead, with the normal backoff and attempt
-budget (`CAMUNDA_SDK_HTTP_RETRY_*`), turn on `retryInitiationBackpressure`.
-When the budget is spent the call still raises `BackpressureException`.
-The 429 / 503 says only that the last attempt was not applied: when
-earlier attempts ended otherwise (for example an unknown outcome on a
-retried call), resending can duplicate the effect, such as a published
-message.
+- **429 or 503, option off (the default):** the SDK stops at once, with no
+  backoff and no further attempt. This is the only case where the SDK skips
+  the retry backoff.
+- **429 or 503, option on:** the SDK waits the normal backoff and tries
+  again, up to the attempt budget (`CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS`).
+- **Any other failure** follows the call's usual retry rule whatever the
+  option says (for example a connection error before sending is retried
+  with backoff; for `createProcessInstance` an unknown outcome follows
+  `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`).
+
+When the call stops, what it raises depends only on the attempts made:
+
+- if any attempt of `createProcessInstance` had an unknown outcome, it
+  raises `OutcomeUnknownException`, even when the last attempt was a 429
+  or 503;
+- otherwise, if the last attempt was answered 429 or 503 (the option is
+  off, or the budget ran out on a 429 or 503), it raises
+  `BackpressureException`;
+- otherwise (the budget ran out on another failure) it raises that
+  failure, usually an `ApiException`.
+
+`BackpressureException` is a `CamundaException`, not an `ApiException`.
+`status` is 429 or 503 from the last attempt, `attempts` the attempts made
+(including any that failed before the request was sent), and `next` the
+underlying `ApiException`. `status == 0` means the SDK's own queue refused
+the call and nothing was sent. The 429 / 503 says only that the last
+attempt was not applied: libcurl can resend a POST on a reused connection
+within one SDK attempt, and earlier attempts may have ended otherwise, so
+resending can duplicate the effect (for example a published message).
+Your application decides when to resend. The client's adaptive admission
+control (`CAMUNDA_SDK_BACKPRESSURE_PROFILE`) applies either way, so a call
+can wait for a permit before it is sent.
+
+To have the SDK retry 429 / 503 with the normal backoff and budget
+(`CAMUNDA_SDK_HTTP_RETRY_*`), turn on `retryInitiationBackpressure`:
 
 - the client setting `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`
   (`true` / `false`, default `false`), from `CamundaOptions.create.withKey`
@@ -612,7 +626,7 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS` | `100` | Base backoff delay, in milliseconds. |
 | `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | `2000` | Backoff cap, in milliseconds. |
 | `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `false` | `true` or `false`: whether `createProcessInstance` is resent (within the attempt budget) after an unknown outcome (500, 502, 504, a timeout or reset after sending). Off: it raises `OutcomeUnknownException` after one attempt. A per-call override wins (see "Unknown outcomes"). |
-| `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `false` | `true` or `false`: whether an initiating call (`createProcessInstance`, `deployResources`, `publishMessage`, `broadcastSignal`) answered 429 or 503 is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: the first 429 or 503 raises `BackpressureException` (or `OutcomeUnknownException` if an earlier attempt had an unknown outcome). A per-call override wins (see "Backpressure on initiating calls"). |
+| `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `false` | `true` or `false`: whether an initiating call (`createProcessInstance`, `deployResources`, `publishMessage`, `broadcastSignal`) answered 429 or 503 is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: a 429 or 503 stops the call with no backoff and raises `BackpressureException` (or `OutcomeUnknownException` if an earlier `createProcessInstance` attempt had an unknown outcome). A per-call override wins (see "Backpressure on initiating calls"). |
 | `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` | `16` | Most requests a client has in flight at once (they run on its I/O thread), which bounds its connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` come on top, so they never hold back a job completion. |
 | `CAMUNDA_SDK_EVENTUAL_POLL_DEFAULT_MS` | `10000` | Default overall timeout for `eventual` polling, in milliseconds. |
 | `CAMUNDA_SDK_LOG_LEVEL` | `info` | `off`, `error`, `warn`, `info`, `debug`, or `trace`. |
