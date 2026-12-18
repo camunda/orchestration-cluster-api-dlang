@@ -27358,6 +27358,10 @@ struct ProcessInstanceCreationRuntimeInstruction
     {
         return fromJson(value.toJson());
     }
+    static ProcessInstanceCreationRuntimeInstruction fromProcessInstanceCreationStubCallActivitiesInstruction(ProcessInstanceCreationStubCallActivitiesInstruction value)
+    {
+        return fromJson(value.toJson());
+    }
     string discriminator() const { return jsonGetString(raw, "type"); }
 }
 /// `ProcessInstanceCreationStartInstruction`
@@ -27389,6 +27393,44 @@ struct ProcessInstanceCreationStartInstruction
     }
 
 }
+/// Stubs every call activity in the process instance tree that calls one of the listed processes. Instead of starting the called process, the engine creates a job of kind `CALL_ACTIVITY_STUB` for the call activity, which waits until a job worker completes it. The job type is `io.camunda.zeebe:callActivityStub:<called process id>`, for example `io.camunda.zeebe:callActivityStub:child-a`.  This instruction is an alpha feature and may be subject to change in future releases.  Requests that combine this instruction with `awaitCompletion` set to `true` are rejected.
+struct ProcessInstanceCreationStubCallActivitiesInstruction
+{
+    JSONValue raw;
+
+    static ProcessInstanceCreationStubCallActivitiesInstruction fromJson(JSONValue value)
+    {
+        ProcessInstanceCreationStubCallActivitiesInstruction m;
+        m.raw = value.type == JSONType.null_ ? emptyObject() : value;
+        return m;
+    }
+    JSONValue toJson() const { return raw; }
+    static ProcessInstanceCreationStubCallActivitiesInstruction initEmpty()
+    {
+        ProcessInstanceCreationStubCallActivitiesInstruction m;
+        m.raw = emptyObject();
+        return m;
+    }
+
+    /// The type of the runtime instruction, `STUB_CALL_ACTIVITIES`.
+    bool has_type() const { return jsonHas(raw, "type"); }
+    string type() const { return jsonGetString(raw, "type"); }
+    ref ProcessInstanceCreationStubCallActivitiesInstruction type(string value) return
+    {
+        jsonSet(raw, "type", JSONValue(value));
+        return this;
+    }
+
+    /// The ids of the called processes (BPMN process ids). Every call activity that calls one of them is stubbed.
+    bool has_processDefinitionIds() const { return jsonHas(raw, "processDefinitionIds"); }
+    ProcessDefinitionId[] processDefinitionIds() const { return jsonMapArray(raw, "processDefinitionIds", (JSONValue v) => ProcessDefinitionId.fromJson(v)); }
+    ref ProcessInstanceCreationStubCallActivitiesInstruction processDefinitionIds(ProcessDefinitionId[] value) return
+    {
+        jsonSet(raw, "processDefinitionIds", jsonFromMapped(value, (ProcessDefinitionId x) => x.toJson()));
+        return this;
+    }
+
+}
 /// Terminates the process instance after a specific BPMN element is completed or terminated.
 struct ProcessInstanceCreationTerminateInstruction
 {
@@ -27408,7 +27450,7 @@ struct ProcessInstanceCreationTerminateInstruction
         return m;
     }
 
-    /// The type of the runtime instruction
+    /// The type of the runtime instruction. Optional since 8.9: an instruction without `type` is treated as `TERMINATE_PROCESS_INSTANCE`. The discriminator cannot express this default.
     bool has_type() const { return jsonHas(raw, "type"); }
     string type() const { return jsonGetString(raw, "type"); }
     ref ProcessInstanceCreationTerminateInstruction type(string value) return
