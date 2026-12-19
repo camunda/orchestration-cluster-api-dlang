@@ -1,3 +1,10 @@
+# [11.0.0-alpha.54](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.53...v11.0.0-alpha.54) (2026-12-19)
+
+
+### Bug Fixes
+
+* **worker:** pace activation backpressure at the poll floor, not the error backoff ([#186](https://github.com/camunda/orchestration-cluster-api-dlang/issues/186)) ([a563854](https://github.com/camunda/orchestration-cluster-api-dlang/commit/a563854cc41db564f5103a76341e06a231592bd2)), closes [camunda/orchestration-cluster-api-ada#115](https://github.com/camunda/orchestration-cluster-api-ada/issues/115) [#185](https://github.com/camunda/orchestration-cluster-api-dlang/issues/185)
+
 # [11.0.0-alpha.53](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.52...v11.0.0-alpha.53) (2026-12-19)
 
 
