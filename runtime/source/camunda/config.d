@@ -43,9 +43,10 @@ struct RetryConfig
     long baseDelayMs = 100;
     long maxDelayMs = 2000;
     /// Whether a non-idempotent call (`createProcessInstance`) is resent,
-    /// within `maxAttempts`, after an unknown outcome (500, 502, 504, a
-    /// timeout or reset after sending). Off by default: the call raises
-    /// `OutcomeUnknownException` after that attempt.
+    /// within `maxAttempts`, after an unknown outcome (a 5xx other than 503, a
+    /// timeout or reset after sending). On: only a retryable one (502, 504, a
+    /// timeout or reset after sending) is resent; 500, 501 and 505 still stop.
+    /// Off by default: the call raises `OutcomeUnknownException` after that attempt.
     /// `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`.
     bool retryUnknownOutcome = false;
     /// Whether an initiating call (`createProcessInstance`, `deployResource`,

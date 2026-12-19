@@ -1,6 +1,6 @@
 /// Golden-trace replay of `camunda.contract` against the traces generated
 /// from the SPARK-proved `Camunda_Contract` package (vendored under
-/// `tests/contract-traces/`, see its README): all eight machines. Test-only.
+/// `tests/contract-traces/`, see its README): all eleven machines. Test-only.
 module camunda.contract_traces;
 
 @safe:
@@ -135,6 +135,8 @@ unittest // retry.json: status classification and backoff parity
                 const status = num(ev, "status");
                 assert(isRetryableStatus(status) == flag(output, "isRetryable"), where);
                 assert(isBackpressureStatus(status) == flag(output, "isBackpressure"), where);
+                assert(isNotAppliedStatus(status) == flag(output, "notApplied"), where);
+                assert(isOutcomeUnknownStatus(status) == flag(output, "outcomeUnknown"), where);
                 break;
             case "retryDelay":
                 assert(retryDelayMs(num(ev, "attempt"), num(init, "baseMs"), num(init, "maxDelayMs"))
@@ -150,11 +152,9 @@ unittest // retry.json: status classification and backoff parity
                 auto decision = step(callClass(init), num(ev, "attempt"), num(ev, "status"),
                     flag(ev, "requestSent"), num(init, "maxAttempts"), num(init, "baseMs"),
                     num(init, "maxDelayMs"), retryCommand(ev), flag(ev, "fenced"),
-                    flag(ev, "sawUnknown"), flag(ev, "withinCutoff"));
-                assert(actionName(decision.action) == output["action"].str, where);
-                assert(reasonName(decision.reason) == output["reason"].str, where);
-                assert(decision.delayMs == num(output, "delayMs"), where);
-                assert(decision.nextAttempt == num(output, "nextAttempt"), where);
+                    flag(ev, "sawUnknown"), flag(ev, "withinCutoff"), flag(ev, "idempotent"),
+                    flag(ev, "retryUnknownOutcome"));
+                expectDecision(decision, output, where);
                 break;
             default:
                 assert(false, where ~ ": unknown event " ~ ev["type"].str);
@@ -164,6 +164,14 @@ unittest // retry.json: status classification and backoff parity
         }
     }
     assert(steps > 0);
+}
+
+private void expectDecision(const RetryDecision decision, const JSONValue output, string where)
+{
+    assert(actionName(decision.action) == output["action"].str, where);
+    assert(reasonName(decision.reason) == output["reason"].str, where);
+    assert(decision.delayMs == num(output, "delayMs"), where);
+    assert(decision.nextAttempt == num(output, "nextAttempt"), where);
 }
 
 private CallClass callClass(const JSONValue init)
@@ -367,6 +375,12 @@ unittest // http_gate.json: permit acquire/release, including generation-tagged 
                 g.onHttpHealthy(num(ev, "nowMs"));
                 expectEmpty(output, where);
                 break;
+            case "floorBackoff":
+                const fb = gateFloorBackoff(g);
+                assert(atFloor(g) == flag(output, "atFloor"), where);
+                assert(fb.minMs == num(output, "minMs"), where);
+                assert(fb.maxMs == num(output, "maxMs"), where);
+                break;
             default:
                 assert(false, where ~ ": unknown event " ~ ev["type"].str);
             }
@@ -385,6 +399,10 @@ unittest // http_gate.json: permit acquire/release, including generation-tagged 
             assert(g.healthySinceMs == num(st, "healthySinceMs"), where);
             assert(g.hasHealthySince == flag(st, "hasHealthySince"), where);
             assert(g.generation == num(st, "generation"), where);
+            assert(g.windowBackpressure == num(st, "windowBackpressure"), where);
+            assert(g.windowHealthy == num(st, "windowHealthy"), where);
+            assert(g.lastOutcomeMs == num(st, "lastOutcomeMs"), where);
+            assert(g.hasLastOutcome == flag(st, "hasLastOutcome"), where);
             steps++;
         }
     }
@@ -536,6 +554,237 @@ unittest // settle.json: Settle_Step parity for CommandSettle
             assert(k.attempted == flag(st, "attempted"), where);
             assert(k.released == flag(st, "released"), where);
             assert(k.completed == flag(st, "completed"), where);
+            steps++;
+        }
+    }
+    assert(steps > 0);
+}
+
+private string pacingName(PollPacing p)
+{
+    final switch (p)
+    {
+    case PollPacing.immediate: return "immediate";
+    case PollPacing.empty: return "empty";
+    case PollPacing.error: return "error";
+    case PollPacing.authHold: return "authHold";
+    }
+}
+
+private ActivateErrorClass errorClassOf(string name)
+{
+    switch (name)
+    {
+    case "transient": return ActivateErrorClass.transient;
+    case "auth": return ActivateErrorClass.auth;
+    default: assert(false, "unknown error class " ~ name);
+    }
+}
+
+unittest // poll.json: activation pacing parity for PollState and shouldRepoll
+{
+    size_t steps;
+    foreach (c; casesOf(import("poll.json"), "poll"))
+    {
+        const name = c["name"].str;
+        auto init = c["initial"];
+        auto p = PollState.make(num(init, "pollIntervalMs"), num(init, "errorBaseMs"), num(init, "errorCapMs"));
+        foreach (i, evStep; c["steps"].arrayNoRef)
+        {
+            const where = name ~ "#" ~ i.to!string;
+            auto ev = evStep["event"];
+            auto output = evStep["output"];
+            PollOutput o;
+            switch (ev["type"].str)
+            {
+            case "activateOk":
+                o = p.step(PollEvent.activateOk, num(ev, "nJobs"));
+                break;
+            case "activateError":
+                const cls = errorClassOf(ev["class"].str);
+                assert(classifyActivateError(num(ev, "status")) == cls, where);
+                o = p.step(PollEvent.activateError, 0, cls);
+                break;
+            case "tick":
+                o = p.step(PollEvent.tick, 0, ActivateErrorClass.transient, num(ev, "elapsedMs"));
+                break;
+            case "shouldRepoll":
+                auto s = WorkerSlotState.make(num(ev, "capacity"));
+                s.reserveSlots(num(ev, "inFlight"));
+                if (flag(ev, "stopped")) s.markStopped();
+                assert(shouldRepoll(s) == flag(output, "shouldRepoll"), where);
+                break;
+            default:
+                assert(false, where ~ ": unknown event " ~ ev["type"].str);
+            }
+            if (ev["type"].str != "shouldRepoll")
+            {
+                assert(o.minMs == num(output, "minMs"), where);
+                assert(o.maxMs == num(output, "maxMs"), where);
+                assert(pacingName(o.pacing) == output["pacing"].str, where);
+                assert(o.ready == flag(output, "ready"), where);
+            }
+            auto st = evStep["state"];
+            assert(p.pollIntervalMs == num(st, "pollIntervalMs"), where);
+            assert(p.errorBaseMs == num(st, "errorBaseMs"), where);
+            assert(p.errorCapMs == num(st, "errorCapMs"), where);
+            assert(p.streak == num(st, "streak"), where);
+            assert(p.backoffMs == num(st, "backoffMs"), where);
+            assert(pacingName(p.pacing) == st["pacing"].str, where);
+            assert(p.waitMinMs == num(st, "waitMinMs"), where);
+            assert(p.waitMaxMs == num(st, "waitMaxMs"), where);
+            steps++;
+        }
+    }
+    assert(steps > 0);
+}
+
+private AuthEvent authEventOf(string name)
+{
+    switch (name)
+    {
+    case "rejected": return AuthEvent.rejected;
+    case "requestOk": return AuthEvent.requestOk;
+    case "transientError": return AuthEvent.transientError;
+    case "probe": return AuthEvent.probe;
+    case "tick": return AuthEvent.tick;
+    default: assert(false, "unknown auth event " ~ name);
+    }
+}
+
+unittest // auth.json: client-scoped auth backoff parity for AuthBackoffState
+{
+    size_t steps;
+    foreach (c; casesOf(import("auth.json"), "auth"))
+    {
+        const name = c["name"].str;
+        auto init = c["initial"];
+        auto a = AuthBackoffState.make(num(init, "baseMs"), num(init, "capMs"), num(init, "reminderMs"));
+        foreach (i, evStep; c["steps"].arrayNoRef)
+        {
+            const where = name ~ "#" ~ i.to!string;
+            auto ev = evStep["event"];
+            auto output = evStep["output"];
+            const o = a.step(authEventOf(ev["type"].str), num(ev, "nowMs"));
+            assert(o.probeAllowed == flag(output, "probeAllowed"), where);
+            assert(o.logRejected == flag(output, "logRejected"), where);
+            assert(o.logRecovered == flag(output, "logRecovered"), where);
+            assert(o.logReminder == flag(output, "logReminder"), where);
+            assert(o.waitMs == num(output, "waitMs"), where);
+            auto st = evStep["state"];
+            assert(a.isRejected == flag(st, "isRejected"), where);
+            assert(a.streak == num(st, "streak"), where);
+            assert(a.windowMs == num(st, "windowMs"), where);
+            assert(a.windowStartMs == num(st, "windowStartMs"), where);
+            assert(a.probeTaken == flag(st, "probeTaken"), where);
+            assert(a.lastLogMs == num(st, "lastLogMs"), where);
+            steps++;
+        }
+    }
+    assert(steps > 0);
+}
+
+private InitiationOverflow overflowOf(string name)
+{
+    switch (name)
+    {
+    case "failFast": return InitiationOverflow.failFast;
+    case "block": return InitiationOverflow.block;
+    default: assert(false, "unknown overflow " ~ name);
+    }
+}
+
+private string overflowName(InitiationOverflow o)
+{
+    final switch (o)
+    {
+    case InitiationOverflow.failFast: return "failFast";
+    case InitiationOverflow.block: return "block";
+    }
+}
+
+private string admissionName(InitiationAdmission a)
+{
+    final switch (a)
+    {
+    case InitiationAdmission.admitted: return "admitted";
+    case InitiationAdmission.wait: return "wait";
+    case InitiationAdmission.rejected: return "rejected";
+    }
+}
+
+private SignalClass signalClassOf(string name)
+{
+    switch (name)
+    {
+    case "activation": return SignalClass.activation;
+    case "initiation": return SignalClass.initiation;
+    case "exempt": return SignalClass.exempt;
+    default: assert(false, "unknown signal class " ~ name);
+    }
+}
+
+private string routeName(SignalRoute r)
+{
+    final switch (r)
+    {
+    case SignalRoute.toHttpGate: return "httpGate";
+    case SignalRoute.toCaller: return "caller";
+    case SignalRoute.nowhere: return "none";
+    }
+}
+
+unittest // initiation.json: initiation limiter, initiationStep and call-class routing
+{
+    size_t steps;
+    foreach (c; casesOf(import("initiation.json"), "initiation"))
+    {
+        const name = c["name"].str;
+        auto init = c["initial"];
+        auto l = flag(init, "enabled")
+            ? InitiationLimiterState.make(num(init, "cap"), overflowOf(init["overflow"].str), num(init, "maxWaitMs"))
+            : InitiationLimiterState.make();
+        auto g = HttpGateState.make();
+        foreach (i, evStep; c["steps"].arrayNoRef)
+        {
+            const where = name ~ "#" ~ i.to!string;
+            auto ev = evStep["event"];
+            auto output = evStep["output"];
+            switch (ev["type"].str)
+            {
+            case "acquire":
+                assert(admissionName(l.acquire(num(ev, "waitedMs"))) == output["admission"].str, where);
+                break;
+            case "release":
+                l.release();
+                expectEmpty(output, where);
+                break;
+            case "step":
+                expectDecision(initiationStep(num(ev, "attempt"), num(ev, "status"), flag(ev, "requestSent"),
+                    num(init, "maxAttempts"), num(init, "baseMs"), num(init, "maxDelayMs"), flag(ev, "sawUnknown"),
+                    optFlag(ev, "idempotent"), flag(ev, "retryUnknownOutcome"), flag(ev, "retryBackpressure")),
+                    output, where);
+                break;
+            case "outcome":
+                const cls = signalClassOf(ev["class"].str);
+                assert(routeName(routeOf(cls)) == output["route"].str, where);
+                routeOutcome(g, cls, num(ev, "status"), num(ev, "nowMs"));
+                break;
+            default:
+                assert(false, where ~ ": unknown event " ~ ev["type"].str);
+            }
+            auto st = evStep["state"];
+            assert(l.enabled == flag(st, "enabled"), where);
+            assert(l.cap == num(st, "cap"), where);
+            assert(overflowName(l.overflow) == st["overflow"].str, where);
+            assert(l.maxWaitMs == num(st, "maxWaitMs"), where);
+            assert(l.inFlight == num(st, "inFlight"), where);
+            auto ag = st["activationGate"];
+            assert(g.unlimited == flag(ag, "unlimited"), where);
+            assert(g.reportedPermitsMax == num(ag, "permitsMax"), where);
+            assert(g.inFlight == num(ag, "inFlight"), where);
+            assert(severityName(g.severity) == ag["severity"].str, where);
+            assert(g.consecutive == num(ag, "consecutive"), where);
             steps++;
         }
     }

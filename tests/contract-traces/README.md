@@ -1,11 +1,15 @@
 # Camunda_Contract golden traces (vendored)
 
 Copied unchanged from
-https://github.com/camunda/orchestration-cluster-api-ada/tree/d9f9bb04f4169495fab79ff06b3e465b7def2b3b/spec
+https://github.com/camunda/orchestration-cluster-api-ada/tree/73f2d5999358bc5237595f630a50d010be9f26b4/spec
 (`spec/traces/*.json` and `spec/schema.json`), a commit on `main`. It has
-eight machines: `slots`, `backpressure`, `lease`, `rpc_gate`, `retry`,
-`http_gate`, `handler` (`Decide_Handler`) and `settle` (`Settle_Step`, the
-REST + Falcon job-command settle lifecycle). Do not edit the files by hand:
+eleven machines: `slots`, `backpressure`, `lease`, `rpc_gate`, `retry`
+(including the non-idempotent `idempotent` / `retryUnknownOutcome` inputs),
+`http_gate` (windowed recovery and the floor backoff), `handler`
+(`Decide_Handler`), `settle` (`Settle_Step`, the REST + Falcon job-command
+settle lifecycle), `poll` (activation pacing), `auth` (client-scoped auth
+backoff) and `initiation` (initiation limiter, `Initiation_Step` and
+call-class routing). Do not edit the files by hand:
 they are generated from the SPARK-proved `Camunda_Contract` package. To
 update, copy them from a newer commit of that repository and update the link.
 
