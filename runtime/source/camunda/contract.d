@@ -222,11 +222,14 @@ enum int activationBackoffBaseMs = 2_000;
 enum int activationBackoffCapMs = 60_000;
 
 /// Whether a failed activation counts towards the error backoff streak
-/// (`activate.error-backoff`): a transport error (status 0), a 5xx or a
-/// 429. Other statuses (401/403, other 4xx) neither grow nor reset it.
-bool isTransientActivationStatus(long status)
+/// (`activate.error-backoff`): a transport error (status 0) or a 5xx other
+/// than a 503 `RESOURCE_EXHAUSTED`. Backpressure (429, 503
+/// `RESOURCE_EXHAUSTED`; `activate.backpressure-pacing`) and other statuses
+/// (401/403, other 4xx) neither grow nor reset it.
+bool isTransientActivationStatus(long status, scope const(char)[] title = null)
 {
-    return status == 0 || status == 429 || (status >= 500 && status <= 599);
+    if (classifyActivateError(status, title) == ActivateErrorClass.backpressure) return false;
+    return status == 0 || (status >= 500 && status <= 599);
 }
 
 /// The window of the delay before the next activation after the `streak`-th
@@ -307,7 +310,8 @@ unittest // activate.error-backoff windows (poll.json)
     assert(activationErrorBackoff(5, 0, 0, -1) == DelayWindow(1, 1));
     assert(activationErrorBackoff(5, 0, long.min, long.min).loMs >= 1);
     assert(isTransientActivationStatus(0) && isTransientActivationStatus(503)
-        && isTransientActivationStatus(500) && isTransientActivationStatus(429));
+        && isTransientActivationStatus(500) && !isTransientActivationStatus(429)
+        && !isTransientActivationStatus(503, "RESOURCE_EXHAUSTED"));
     assert(!isTransientActivationStatus(401) && !isTransientActivationStatus(403)
         && !isTransientActivationStatus(400) && !isTransientActivationStatus(404));
 }
@@ -949,18 +953,40 @@ enum int pollMsLast = 600_000;
 /// ditto
 enum int errorStreakLast = 100;
 
+/// Lower bound of the wait after a backpressure answer to an activation
+/// (`activate.backpressure-pacing`, Ada `Min_Backpressure_Hold_Ms`): the
+/// default poll interval, so a zero poll interval never hot-loops.
+enum int minBackpressureHoldMs = 100;
+
 /// An activation failure: `auth` (401, 403) holds at the poll interval,
-/// `transient` grows the error backoff.
+/// `backpressure` (429, or 503 with problem title `RESOURCE_EXHAUSTED`)
+/// holds at `max(pollInterval, minBackpressureHoldMs)` and keeps the error
+/// streak, `transient` grows the error backoff.
 enum ActivateErrorClass
 {
     transient,
     auth,
+    backpressure,
 }
 
 /// ditto
-ActivateErrorClass classifyActivateError(long status)
+ActivateErrorClass classifyActivateError(long status, scope const(char)[] title = null)
 {
+    if (status == 429 || (status == 503 && title == "RESOURCE_EXHAUSTED"))
+        return ActivateErrorClass.backpressure;
     return status == 401 || status == 403 ? ActivateErrorClass.auth : ActivateErrorClass.transient;
+}
+
+unittest // activate.backpressure-pacing classification (poll.json)
+{
+    assert(classifyActivateError(429) == ActivateErrorClass.backpressure);
+    assert(classifyActivateError(503, "RESOURCE_EXHAUSTED") == ActivateErrorClass.backpressure);
+    assert(classifyActivateError(503, "SERVICE_UNAVAILABLE") == ActivateErrorClass.transient);
+    assert(classifyActivateError(503) == ActivateErrorClass.transient);
+    assert(classifyActivateError(500, "RESOURCE_EXHAUSTED") == ActivateErrorClass.transient);
+    assert(classifyActivateError(401) == ActivateErrorClass.auth);
+    assert(classifyActivateError(403) == ActivateErrorClass.auth);
+    assert(classifyActivateError(0) == ActivateErrorClass.transient);
 }
 
 enum PollEvent
@@ -976,6 +1002,7 @@ enum PollPacing
     empty,
     error,
     authHold,
+    backpressureHold,
 }
 
 struct PollOutput
@@ -989,7 +1016,8 @@ struct PollOutput
 /// When the next activation may be sent. A full batch re-polls at once, an
 /// empty one waits the poll interval, a transient error doubles the backoff
 /// from `errorBaseMs` up to `errorCapMs` (floored at the poll interval), an
-/// auth error holds at the poll interval. `tick` asks whether `elapsedMs`
+/// auth error holds at the poll interval, backpressure holds at
+/// `max(pollInterval, minBackpressureHoldMs)` and keeps the streak. `tick` asks whether `elapsedMs`
 /// since the last result is enough.
 struct PollState
 {
@@ -1045,6 +1073,15 @@ pure nothrow @nogc:
                 pacing = PollPacing.authHold;
                 waitMinMs = floor_;
                 waitMaxMs = floor_;
+            }
+            else if (class_ == ActivateErrorClass.backpressure)
+            {
+                // Neither advances nor resets the streak: the HTTP gate is
+                // the throttle, the floor only stops a hot loop.
+                const hold = floor_ > minBackpressureHoldMs ? floor_ : minBackpressureHoldMs;
+                pacing = PollPacing.backpressureHold;
+                waitMinMs = hold;
+                waitMaxMs = hold;
             }
             else
             {
