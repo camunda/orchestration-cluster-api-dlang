@@ -299,7 +299,7 @@ final class Transport
                 req.contentType = contentType;
                 req.rawBody = payload.dup;
                 req.freshConnection = needsFreshConnection(method, path, fenced);
-                req.singleSend = isJobCommand(method, path);
+                req.singleSend = needsSingleSend(method, path);
                 applySendBefore(req, sendBeforeMs);
                 return send(req);
             }
@@ -375,7 +375,7 @@ final class Transport
                 }
                 req.longPoll = req.longPoll || isLongWait(method, path, req.body_);
                 req.freshConnection = needsFreshConnection(method, path, fenced);
-                req.singleSend = isJobCommand(method, path);
+                req.singleSend = needsSingleSend(method, path);
                 applySendBefore(req, sendBeforeMs);
                 return send(req);
             }
@@ -703,7 +703,7 @@ final class Transport
         // completion never needs a fresh connection.
         req.freshConnection = needsFreshConnection(p.method, p.path, false)
             && !jsonHasLeaseToken(p.jsonBody);
-        req.singleSend = isJobCommand(p.method, p.path);
+        req.singleSend = needsSingleSend(p.method, p.path);
         try applySendBefore(req, p.sendBeforeMs);
         catch (SendDeadlineException e)
         {
@@ -810,6 +810,30 @@ bool isJobActivation(string method, string path) pure nothrow @nogc
     auto p = path.findSplitBefore("?")[0];
     if (p.length && p[0] == '/') p = p[1 .. $];
     return p == "jobs/activation";
+}
+
+/// Whether a request must go on the wire at most once (`HttpRequest.singleSend`).
+/// Job commands: a hidden re-send is not counted by their retry budget (#176).
+/// Job activations: libcurl re-sends an activation whose reused connection
+/// closed before any answer, which hides the status-0 error from the job
+/// worker's poll backoff (#177). The stopped re-send ends as a network error
+/// after sending, so the worker backs off. A fresh connection per poll would
+/// cost a TCP/TLS handshake each time, so activations keep reusing connections.
+bool needsSingleSend(string method, string path) pure nothrow @nogc
+{
+    return isJobCommand(method, path) || isJobActivation(method, path);
+}
+
+unittest
+{
+    assert(needsSingleSend("POST", "/jobs/activation"));
+    assert(needsSingleSend("POST", "jobs/activation?x=1"));
+    assert(needsSingleSend("POST", "/jobs/1/completion"));
+    assert(needsSingleSend("POST", "/jobs/1/failure"));
+    assert(!needsSingleSend("POST", "/process-instances/search"));
+    assert(!needsSingleSend("GET", "/topology"));
+    // Activations still reuse connections (no handshake per poll).
+    assert(!needsFreshConnection("POST", "/jobs/activation", false));
 }
 
 /// What a job registered with `Transport.registerJobLease` is held under.
@@ -985,7 +1009,8 @@ interface JobCommandStats
 /// they keep reusing connections: forcing a new connection per completion
 /// would lift the worker's connection bound (#54). A hidden re-send of any
 /// job command is stopped by `HttpRequest.singleSend` instead, so it never
-/// goes out more often than the retry budget allows (#176).
+/// goes out more often than the retry budget allows (#176); the same stops
+/// a hidden re-send of a job activation (#177, `needsSingleSend`).
 bool needsFreshConnection(string method, string path, bool fenced)
 {
     // A reused connection lets libcurl silently resend a POST when the
@@ -2818,4 +2843,37 @@ unittest
         const want = path[$ - 11 .. $] == "/completion" ? 3 : 1;
         assert(n == want, path ~ ": sent " ~ n.to!string ~ " times, want " ~ want.to!string);
     }
+}
+
+// #177: a job activation whose reused connection drops after the request was
+// sent goes out once and fails with a network error, so the worker's poll
+// loop sees it and backs off. libcurl would otherwise re-send it on a new
+// connection and hide the error.
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import std.exception : collectException;
+    import camunda.clock : TestClock;
+    import camunda.safeio : spawn;
+    auto port = Chan!int.make;
+    auto posts = Chan!int.make;
+    auto server = spawn(&dropAfterSendServer, port, posts);
+    int p;
+    port.take(p);
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:" ~ p.to!string)
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withKey("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", "1")
+        .withClock(new TestClock));
+    // Warm up a keep-alive connection, so the activation reuses it.
+    t.requestJson("GET", "/topology", JSONValue.init, null);
+    auto e = collectException(t.requestJson("POST", "/jobs/activation",
+        parseJSON(`{"type":"t","maxJobsToActivate":1,"timeout":1000}`), null));
+    t.close();
+    int n;
+    posts.take(n);
+    server.join();
+    assert(e !is null, "the dropped activation succeeded");
+    assert(n == 1, "activation sent " ~ n.to!string ~ " times, want 1");
 }
