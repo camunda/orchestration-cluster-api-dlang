@@ -1,3 +1,11 @@
+# [11.0.0-alpha.52](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.51...v11.0.0-alpha.52) (2026-12-19)
+
+
+### Bug Fixes
+
+* **gen:** regenerate artifacts ([5e6ca78](https://github.com/camunda/orchestration-cluster-api-dlang/commit/5e6ca7865cd833141e0344ece727a6f3553557ee))
+* **worker:** stop libcurl from silently re-sending a dropped job activation ([#184](https://github.com/camunda/orchestration-cluster-api-dlang/issues/184)) ([b45dc72](https://github.com/camunda/orchestration-cluster-api-dlang/commit/b45dc72219605b8daadcd45b9e90eb3d0a63da67)), closes [#177](https://github.com/camunda/orchestration-cluster-api-dlang/issues/177)
+
 # [11.0.0-alpha.51](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.50...v11.0.0-alpha.51) (2026-12-18)
 
 
