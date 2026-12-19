@@ -416,7 +416,7 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
             curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
             if (curl_easy_setopt(e, CurlOption.http_version,
                     cast(c_long) 2 /* CURL_HTTP_VERSION_1_1 */) != 0)
-                return fail("single-send job command: cannot force HTTP/1.1 on a libcurl"
+                return fail("single-send request: cannot force HTTP/1.1 on a libcurl"
                     ~ " without the pre-send hook (7.80 or later is needed)");
         }
     }
