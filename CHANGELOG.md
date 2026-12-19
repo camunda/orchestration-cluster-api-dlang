@@ -1,3 +1,10 @@
+# [11.0.0-alpha.53](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.52...v11.0.0-alpha.53) (2026-12-19)
+
+
+### Features
+
+* re-vendor Ada contract traces and replay retry, http gate, poll, auth and initiation ([#183](https://github.com/camunda/orchestration-cluster-api-dlang/issues/183)) ([0eea441](https://github.com/camunda/orchestration-cluster-api-dlang/commit/0eea4419e8ee757e837df18871ff161516a52e54)), closes [#168](https://github.com/camunda/orchestration-cluster-api-dlang/issues/168) [#171](https://github.com/camunda/orchestration-cluster-api-dlang/issues/171) [#173](https://github.com/camunda/orchestration-cluster-api-dlang/issues/173)
+
 # [11.0.0-alpha.52](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.51...v11.0.0-alpha.52) (2026-12-19)
 
 
