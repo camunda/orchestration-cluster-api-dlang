@@ -38,7 +38,7 @@ final class CamundaClient
 
     /// `createProcessInstance` with a per-call `retryUnknownOutcome` that
     /// wins over the client setting and `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`
-    /// (#168). Off: an unknown outcome (500, 502, 504, a timeout or reset
+    /// (#168). Off: an unknown outcome (a 5xx other than 503, a timeout or reset
     /// after sending) raises `OutcomeUnknownException` after one attempt.
     /// On: the call is resent within the attempt budget; the instance may
     /// then be created more than once.

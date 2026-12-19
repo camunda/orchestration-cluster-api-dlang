@@ -75,7 +75,7 @@ immutable Var[] CONFIG_REFERENCE = [
     Var("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", "2000", "Backoff cap, in milliseconds."),
     Var("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", "false",
         "`true` or `false`: whether `createProcessInstance` is resent (within the attempt budget) after an unknown "
-        ~ "outcome (500, 502, 504, a timeout or reset after sending). Off: it raises `OutcomeUnknownException` "
+        ~ "outcome (a 5xx other than 503, a timeout or reset after sending). Off: it raises `OutcomeUnknownException` "
         ~ "after one attempt. A per-call override wins (see \"Unknown outcomes\")."),
     Var("CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE", "false",
         "`true` or `false`: whether an initiating call (`createProcessInstance`, `deployResources`, "

@@ -26,6 +26,13 @@
 /// - `CommandSettle`: one job command from send to confirmed outcome; it
 ///   decides when the activation slot is freed and when the job counts as
 ///   completed (no resend after an unknown outcome).
+/// - `PollState`: when the next activation may be sent (empty, full,
+///   error and auth pacing); `shouldRepoll`.
+/// - `AuthBackoffState`: one client-wide backoff after 401 / 403, with a
+///   single probe per window.
+/// - `InitiationLimiterState`, `initiationStep`, `routeOutcome`: initiating
+///   calls (create, deploy, publish, broadcast) are capped optionally, fail
+///   fast on 429 / 503 unless opted in, and never feed the activation gate.
 module camunda.contract;
 
 @safe:
@@ -178,6 +185,18 @@ bool isRetryableStatus(long status)
 bool isBackpressureStatus(long status)
 {
     return status == 429 || status == 503;
+}
+
+/// The server says the request was not applied: 429, 503.
+bool isNotAppliedStatus(long status)
+{
+    return status == 429 || status == 503;
+}
+
+/// A 5xx other than 503: the request may have been applied.
+bool isOutcomeUnknownStatus(long status)
+{
+    return status >= 500 && status != 503;
 }
 
 /// `min(maxDelayMs, baseMs * 2^(attempt-1))`, without overflow. Arguments
@@ -403,9 +422,16 @@ bool isJobCommandOutcomeUnknown(long status, bool requestSent)
 
 /// One retry decision. Does not sleep, open a connection, or raise.
 ///
-/// Ordinary calls retry status 0, 429, 502, 503, 504 until `maxAttempts`.
-/// `requestSent`, `command`, `fenced`, `sawUnknown` and `withinCutoff` are
-/// ignored for that class.
+/// Idempotent ordinary calls retry status 0, 429, 502, 503, 504 until
+/// `maxAttempts`; `requestSent`, `command`, `fenced`, `sawUnknown` and
+/// `withinCutoff` are ignored for them.
+///
+/// Non-idempotent ordinary calls (`idempotent = false`, e.g. a create)
+/// retry a not-applied failure (429, 503, never sent). An unknown outcome
+/// (a 5xx other than 503, or a failure after sending) gives up with
+/// `outcomeUnknown`, unless `retryUnknownOutcome` and the status is
+/// retryable (0, 502, 504). Once `sawUnknown`, every give-up is
+/// `outcomeUnknown`.
 ///
 /// Job commands retry a not-applied status always, and an unknown outcome
 /// when `command` is complete, or the command is fenced, or `withinCutoff`
@@ -416,7 +442,8 @@ bool isJobCommandOutcomeUnknown(long status, bool requestSent)
 /// response.
 RetryDecision step(CallClass class_, long attempt, long status, bool requestSent,
     long maxAttempts_, long baseMs, long maxDelayMs, RetryCommand command = RetryCommand.complete,
-    bool fenced = false, bool sawUnknown = false, bool withinCutoff = false)
+    bool fenced = false, bool sawUnknown = false, bool withinCutoff = false, bool idempotent = true,
+    bool retryUnknownOutcome = false)
 {
     const a = clampInt(attempt, 1, maxAttempts);
     const cap = clampInt(maxAttempts_, 1, maxAttempts);
@@ -464,12 +491,48 @@ RetryDecision step(CallClass class_, long attempt, long status, bool requestSent
         return stop(GiveUpReason.terminal);
     }
 
+    if (!idempotent)
+    {
+        if (isJobCommandRetryable(status, requestSent)
+            || (retryUnknownOutcome && isRetryableStatus(status)
+                && isJobCommandOutcomeUnknown(status, requestSent)))
+        {
+            if (a < cap && a < maxAttempts) return retryNow();
+            if (unknownNow) return stop(GiveUpReason.outcomeUnknown);
+            return stop(GiveUpReason.exhausted);
+        }
+        // A later rejection does not show the earlier unknown attempt was
+        // not applied.
+        if (unknownNow) return stop(GiveUpReason.outcomeUnknown);
+        return stop(GiveUpReason.terminal);
+    }
+
     if (isRetryableStatus(status))
     {
         if (a < cap && a < maxAttempts) return retryNow();
         return stop(GiveUpReason.exhausted);
     }
     return stop(GiveUpReason.terminal);
+}
+
+/// The retry decision for an initiating call (create, deploy, publish,
+/// broadcast): a 429 / 503 gives up (`terminal`, or `outcomeUnknown` after
+/// `sawUnknown`) unless `retryBackpressure`; otherwise `step` for an
+/// ordinary call.
+RetryDecision initiationStep(long attempt, long status, bool requestSent, long maxAttempts_,
+    long baseMs, long maxDelayMs, bool sawUnknown = false, bool idempotent = false,
+    bool retryUnknownOutcome = false, bool retryBackpressure = false)
+{
+    if (isBackpressureStatus(status) && !retryBackpressure)
+    {
+        RetryDecision d;
+        d.action = RetryAction.giveUp;
+        d.reason = sawUnknown ? GiveUpReason.outcomeUnknown : GiveUpReason.terminal;
+        d.nextAttempt = clampInt(attempt, 1, maxAttempts);
+        return d;
+    }
+    return step(CallClass.ordinary, attempt, status, requestSent, maxAttempts_, baseMs, maxDelayMs,
+        RetryCommand.complete, false, sawUnknown, false, idempotent, retryUnknownOutcome);
 }
 
 // ─── 7. HTTP permit gate ────────────────────────────────────────────────────
@@ -497,6 +560,17 @@ struct AcquirePermit
 }
 
 enum long gateMsLast = 1_000_000_000;
+
+/// Outcome window of the HTTP gate: judged once it holds `minRatioSamples`
+/// outcomes; low-ratio when fewer than `lowRatioPercent` % were
+/// backpressure; dropped after `windowIdleResetMs` without outcomes.
+enum int windowCountLast = 1_000_000;
+/// ditto
+enum int minRatioSamples = 10;
+/// ditto
+enum int lowRatioPercent = 10;
+/// ditto
+enum long windowIdleResetMs = 10_000;
 
 /// Modular distance on the wrapping gate clock (`0 .. gateMsLast`).
 /// The adapter reduces its monotonic clock modulo `gateMsLast + 1`
@@ -562,6 +636,10 @@ pure nothrow @nogc:
     int decayQuietMs = 2_000;
     int unlimitedAfterMs = 30_000;
     bool unlimitedImmediate;
+    int windowBackpressure;
+    int windowHealthy;
+    long lastOutcomeMs;
+    bool hasLastOutcome;
     int generation;
 
     /// Defaults match the JS balanced profile and the generated traces.
@@ -618,39 +696,118 @@ pure nothrow @nogc:
         else if (carried > 0) carried--;
     }
 
-    void onHttpBackpressure(long nowMs)
+    // Count one outcome in the window. When either counter is full, halve
+    // both first, so the ratio the window judges is preserved.
+    private void countOutcome(bool isBp)
     {
-        lastEventMs = nowMs;
+        if (windowBackpressure == windowCountLast || windowHealthy == windowCountLast)
+        {
+            windowBackpressure /= 2;
+            windowHealthy /= 2;
+        }
+        if (isBp) windowBackpressure++;
+        else windowHealthy++;
+    }
+
+    private void clearHealthySince()
+    {
         hasHealthySince = false;
         healthySinceMs = 0;
-        if (consecutive < int.max) consecutive++;
+    }
 
-        if (observeOnly)
+    // Judge the window ending at this check. Resets it when sampled.
+    private void judgeWindow(out bool sampled, out bool low)
+    {
+        const long bp = windowBackpressure;
+        const long total = bp + windowHealthy;
+        sampled = total >= minRatioSamples;
+        if (sampled)
         {
-            if (consecutive >= severeThreshold) severity = GateSeverity.severe;
-            else if (severity == GateSeverity.healthy) severity = GateSeverity.soft;
-            return;
+            windowBackpressure = 0;
+            windowHealthy = 0;
         }
+        low = sampled && bp * 100 < total * lowRatioPercent;
+    }
 
-        if (unlimited)
+    // Stamp an outcome; drop a carried window after an idle gap.
+    private void beginOutcome(long nowMs)
+    {
+        if (hasLastOutcome && elapsedMs(nowMs, lastOutcomeMs) > windowIdleResetMs)
+        {
+            // Unjudged pressure must not keep a sustained-health clock alive.
+            if (windowBackpressure > 0) clearHealthySince();
+            windowBackpressure = 0;
+            windowHealthy = 0;
+        }
+        lastOutcomeMs = nowMs;
+        hasLastOutcome = true;
+    }
+
+    // While unlimited with a sustained-health clock, lone signals are
+    // tolerated. Once per recoveryInterval, a sampled window that is not
+    // low-ratio clears the clock, so the next signal boots a cap.
+    private void judgeUnlimitedWindow(long nowMs)
+    {
+        if (observeOnly || !unlimited || !hasHealthySince) return;
+        if (elapsedMs(nowMs, lastRecoverMs) < recoveryInterval) return;
+        lastRecoverMs = nowMs;
+        bool sampled, low;
+        judgeWindow(sampled, low);
+        if (sampled && !low) clearHealthySince();
+    }
+
+    private int grownLow() const
+    {
+        int grown = permitsMax <= maxSlots - recoveryStep ? permitsMax + recoveryStep : maxSlots;
+        if (growEnabled)
+        {
+            const up = scaleUp(permitsMax, growNum, growDen);
+            if (up > grown) grown = up;
+        }
+        return grown;
+    }
+
+    void onHttpBackpressure(long nowMs)
+    {
+        // A signal after a long silence while unlimited is a fresh episode,
+        // not part of a trickle: expire the stale sustained-health clock.
+        if (unlimited && hasHealthySince && elapsedMs(nowMs, lastEventMs) >= unlimitedAfterMs)
+            clearHealthySince();
+        beginOutcome(nowMs);
+        lastEventMs = nowMs;
+        if (consecutive < int.max) consecutive++;
+        countOutcome(true);
+        judgeUnlimitedWindow(nowMs);
+
+        // Back-to-back signals, or one already severe, interrupt the
+        // sustained-health clock.
+        if (consecutive > 1 || consecutive >= severeThreshold) clearHealthySince();
+
+        if (!observeOnly && unlimited && !hasHealthySince)
         {
             permitsMax = bootstrap;
             unlimited = false;
             if (generation < maxGeneration) generation++;
+            // The window measures this capped period only.
+            windowBackpressure = 0;
+            windowHealthy = 0;
         }
 
         int next;
         if (consecutive >= severeThreshold)
         {
             severity = GateSeverity.severe;
+            if (observeOnly || unlimited) return;
             next = scaleDown(permitsMax, severeNum, severeDen);
         }
-        else if (severity == GateSeverity.healthy)
+        else
         {
-            severity = GateSeverity.soft;
+            // A trickle signal while the sustained-health clock runs is
+            // judged by the window ratio: no soft, no shrink.
+            if (severity == GateSeverity.healthy && !hasHealthySince) severity = GateSeverity.soft;
+            if (observeOnly || unlimited || severity == GateSeverity.healthy || hasHealthySince) return;
             next = scaleDown(permitsMax, softNum, softDen);
         }
-        else next = scaleDown(permitsMax, softNum, softDen);
 
         if (next < floor) next = floor;
         if (next < permitsMax)
@@ -665,46 +822,478 @@ pure nothrow @nogc:
 
     void onHttpHealthy(long nowMs)
     {
+        beginOutcome(nowMs);
+        // A success breaks the run: consecutive counts back-to-back signals.
+        consecutive = 0;
+        // The window measures capped periods only (and the unlimited
+        // tolerance stretch, so its window can be judged).
+        if (!unlimited || hasHealthySince) countOutcome(false);
+        judgeUnlimitedWindow(nowMs);
+        maybeRecover(nowMs);
+    }
+
+    private void maybeRecover(long nowMs)
+    {
         if (observeOnly || unlimited) return;
         if (elapsedMs(nowMs, lastRecoverMs) < recoveryInterval) return;
         lastRecoverMs = nowMs;
 
-        const quiet = elapsedMs(nowMs, lastEventMs) > decayQuietMs;
-        if (quiet)
+        bool sampled, low;
+        judgeWindow(sampled, low);
+
+        // A sampled window that is not low-ratio is sustained pressure:
+        // stop the clock and resume throttling.
+        const worsening = sampled && !low;
+        if (worsening)
+        {
+            clearHealthySince();
+            if (severity == GateSeverity.healthy) severity = GateSeverity.soft;
+        }
+
+        // Quiet only counts while no unjudged signal is carried over.
+        const quiet = elapsedMs(nowMs, lastEventMs) > decayQuietMs && windowBackpressure == 0;
+        if ((quiet || low) && !worsening)
         {
             if (severity == GateSeverity.severe) severity = GateSeverity.soft;
-            else if (severity == GateSeverity.soft)
+            else if (severity == GateSeverity.soft) severity = GateSeverity.healthy;
+            if (severity == GateSeverity.healthy)
             {
-                severity = GateSeverity.healthy;
-                hasHealthySince = true;
-                healthySinceMs = nowMs;
                 consecutive = 0;
+                // A running clock keeps its timestamp.
+                if (!hasHealthySince)
+                {
+                    hasHealthySince = true;
+                    healthySinceMs = nowMs;
+                }
             }
         }
 
-        if (severity != GateSeverity.healthy)
+        if (severity == GateSeverity.healthy)
         {
-            if (permitsMax < bootstrap)
-            {
-                int grown = permitsMax <= maxSlots - recoveryStep
-                    ? permitsMax + recoveryStep : maxSlots;
-                if (grown > bootstrap) grown = bootstrap;
-                permitsMax = grown;
-            }
-        }
-        else
-        {
-            if (hasHealthySince
+            // Pending unjudged signals: hold until the window is judged.
+            if (windowBackpressure > 0) return;
+            if (hasHealthySince && generation <= maxGeneration - 2
                 && (unlimitedImmediate || elapsedMs(nowMs, healthySinceMs) >= unlimitedAfterMs))
             {
                 carried += inFlight;
                 inFlight = 0;
+                generation++;
                 unlimited = true;
-                if (generation < maxGeneration) generation++;
+                windowBackpressure = 0;
+                windowHealthy = 0;
                 return;
             }
-            if (growEnabled) permitsMax = scaleUp(permitsMax, growNum, growDen);
+            // A low-ratio window grows by at least recoveryStep; quiet-only
+            // recovery stays multiplier-only.
+            if (low) permitsMax = grownLow();
+            else if (growEnabled) permitsMax = scaleUp(permitsMax, growNum, growDen);
+            return;
         }
+
+        if (low)
+        {
+            // Mostly-successful window: grow past the bootstrap cap.
+            permitsMax = grownLow();
+            return;
+        }
+
+        // Additive recovery while not yet healthy, up to bootstrap.
+        if (permitsMax < bootstrap)
+        {
+            int grown = permitsMax <= maxSlots - recoveryStep ? permitsMax + recoveryStep : maxSlots;
+            if (grown > bootstrap) grown = bootstrap;
+            permitsMax = grown;
+        }
+    }
+}
+
+/// Whether the gate is capped at its floor.
+bool atFloor(const ref HttpGateState g)
+{
+    return !g.unlimited && g.permitsMax == g.floor;
+}
+
+/// Default base and cap of `gateFloorBackoff`.
+enum int floorBackoffBaseMs = 25;
+/// ditto
+enum int floorBackoffCapMs = 2_000;
+
+/// A delay window `[minMs, maxMs]` (equal jitter).
+struct FloorBackoff
+{
+    int minMs;
+    int maxMs;
+}
+
+/// `D - D / 2`: the lower bound of an equal-jitter window ending at `d`.
+long jitterMin(long d) { return d - d / 2; }
+
+/// The pause before the next activation while the gate is at its floor and
+/// still seeing back-to-back backpressure: `retryDelayMs(consecutive)` with
+/// equal jitter. `[0, 0]` otherwise.
+FloorBackoff gateFloorBackoff(const ref HttpGateState g, long baseMs = floorBackoffBaseMs,
+    long capMs = floorBackoffCapMs)
+{
+    if (atFloor(g) && g.consecutive > 0)
+    {
+        const d = retryDelayMs(g.consecutive < maxAttempts ? g.consecutive : maxAttempts, baseMs, capMs);
+        return FloorBackoff(cast(int) jitterMin(d), d);
+    }
+    return FloorBackoff(0, 0);
+}
+
+// ─── 10. Poll pacing ────────────────────────────────────────────────────────
+
+/// Bounds of the poll machine's millisecond fields.
+enum int pollMsLast = 600_000;
+/// ditto
+enum int errorStreakLast = 100;
+
+/// An activation failure: `auth` (401, 403) holds at the poll interval,
+/// `transient` grows the error backoff.
+enum ActivateErrorClass
+{
+    transient,
+    auth,
+}
+
+/// ditto
+ActivateErrorClass classifyActivateError(long status)
+{
+    return status == 401 || status == 403 ? ActivateErrorClass.auth : ActivateErrorClass.transient;
+}
+
+enum PollEvent
+{
+    activateOk,
+    activateError,
+    tick,
+}
+
+enum PollPacing
+{
+    immediate,
+    empty,
+    error,
+    authHold,
+}
+
+struct PollOutput
+{
+    int minMs;
+    int maxMs;
+    PollPacing pacing = PollPacing.immediate;
+    bool ready = true;
+}
+
+/// When the next activation may be sent. A full batch re-polls at once, an
+/// empty one waits the poll interval, a transient error doubles the backoff
+/// from `errorBaseMs` up to `errorCapMs` (floored at the poll interval), an
+/// auth error holds at the poll interval. `tick` asks whether `elapsedMs`
+/// since the last result is enough.
+struct PollState
+{
+pure nothrow @nogc:
+
+    int errorBaseMs = activationBackoffBaseMs;
+    int errorCapMs = activationBackoffCapMs;
+    int pollIntervalMs;
+    int streak;
+    int backoffMs;
+    PollPacing pacing = PollPacing.immediate;
+    int waitMinMs;
+    int waitMaxMs;
+
+    static PollState make(long pollIntervalMs = 0, long errorBaseMs = activationBackoffBaseMs,
+        long errorCapMs = activationBackoffCapMs)
+    {
+        PollState p;
+        p.errorCapMs = clampInt(errorCapMs, 1, pollMsLast);
+        p.errorBaseMs = clampInt(errorBaseMs, 1, p.errorCapMs);
+        p.pollIntervalMs = clampInt(pollIntervalMs, 0, pollMsLast);
+        return p;
+    }
+
+    PollOutput step(PollEvent event, long nJobs = 0, ActivateErrorClass class_ = ActivateErrorClass.transient,
+        long elapsed = 0)
+    {
+        const floor_ = pollIntervalMs;
+        final switch (event)
+        {
+        case PollEvent.tick:
+            return PollOutput(waitMinMs, waitMaxMs, pacing, elapsed >= waitMinMs);
+        case PollEvent.activateOk:
+            streak = 0;
+            backoffMs = 0;
+            if (nJobs == 0)
+            {
+                pacing = PollPacing.empty;
+                waitMinMs = floor_;
+                waitMaxMs = floor_;
+            }
+            else
+            {
+                // The poll interval paces empty polls only, never a full batch.
+                pacing = PollPacing.immediate;
+                waitMinMs = 0;
+                waitMaxMs = 0;
+            }
+            break;
+        case PollEvent.activateError:
+            if (class_ == ActivateErrorClass.auth)
+            {
+                pacing = PollPacing.authHold;
+                waitMinMs = floor_;
+                waitMaxMs = floor_;
+            }
+            else
+            {
+                int next;
+                if (streak == 0) next = errorBaseMs;
+                else if (backoffMs > errorCapMs / 2) next = errorCapMs;
+                else next = 2 * backoffMs;
+                if (streak < errorStreakLast) streak++;
+                backoffMs = next;
+                pacing = PollPacing.error;
+                const lo = cast(int) jitterMin(next);
+                waitMinMs = lo < floor_ ? floor_ : lo;
+                waitMaxMs = next < floor_ ? floor_ : next;
+            }
+            break;
+        }
+        return PollOutput(waitMinMs, waitMaxMs, pacing, waitMinMs == 0);
+    }
+}
+
+/// Whether the worker should poll again: not stopped, and at least the
+/// activation floor of slots free.
+bool shouldRepoll(const ref WorkerSlotState s)
+{
+    return !s.stopped && s.freeSlots >= activationFloor(s.capacity);
+}
+
+// ─── 11. Client-scoped auth backoff ─────────────────────────────────────────
+
+/// Default base and cap of the auth rejection backoff.
+enum int authBaseMs = 2_000;
+/// ditto
+enum int authCapMs = 60_000;
+
+enum AuthEvent
+{
+    rejected,
+    requestOk,
+    transientError,
+    probe,
+    tick,
+}
+
+struct AuthOutput
+{
+    bool probeAllowed = true;
+    bool logRejected;
+    bool logRecovered;
+    bool logReminder;
+    long waitMs;
+}
+
+/// One backoff for the whole client after a 401 / 403: the window doubles
+/// from `baseMs` to `capMs` per rejection, one probe is let through per
+/// window, a success clears it. Logs once on entry and on recovery, and
+/// every `reminderMs` (0: never) while rejected, on `tick`.
+struct AuthBackoffState
+{
+pure nothrow @nogc:
+
+    int baseMs = authBaseMs;
+    int capMs = authCapMs;
+    int reminderMs;
+    bool isRejected;
+    int streak;
+    int windowMs;
+    long windowStartMs;
+    bool probeTaken;
+    long lastLogMs;
+
+    static AuthBackoffState make(long baseMs = authBaseMs, long capMs = authCapMs, long reminderMs = 0)
+    {
+        AuthBackoffState a;
+        a.capMs = clampInt(capMs, 1, pollMsLast);
+        a.baseMs = clampInt(baseMs, 1, a.capMs);
+        a.reminderMs = clampInt(reminderMs, 0, pollMsLast);
+        return a;
+    }
+
+    /// Whether a request may go out at `nowMs`.
+    bool windowOpen(long nowMs) const
+    {
+        return !isRejected || !probeTaken || elapsedMs(nowMs, windowStartMs) >= windowMs;
+    }
+
+    AuthOutput step(AuthEvent event, long nowMs)
+    {
+        const was = isRejected;
+        AuthOutput o;
+        final switch (event)
+        {
+        case AuthEvent.rejected:
+            if (!isRejected)
+            {
+                isRejected = true;
+                streak = 1;
+                windowMs = baseMs;
+                lastLogMs = nowMs;
+            }
+            else
+            {
+                windowMs = windowMs > capMs / 2 ? capMs : 2 * windowMs;
+                if (streak < errorStreakLast) streak++;
+            }
+            windowStartMs = nowMs;
+            probeTaken = true;
+            break;
+        case AuthEvent.requestOk:
+            isRejected = false;
+            streak = 0;
+            windowMs = 0;
+            windowStartMs = 0;
+            probeTaken = false;
+            if (was) lastLogMs = nowMs;
+            break;
+        case AuthEvent.transientError:
+            break;
+        case AuthEvent.probe:
+            if (isRejected)
+            {
+                if (!probeTaken || elapsedMs(nowMs, windowStartMs) >= windowMs)
+                {
+                    windowStartMs = nowMs;
+                    probeTaken = true;
+                }
+                else o.probeAllowed = false;
+            }
+            break;
+        case AuthEvent.tick:
+            if (isRejected && reminderMs > 0 && elapsedMs(nowMs, lastLogMs) >= reminderMs)
+            {
+                lastLogMs = nowMs;
+                o.logReminder = true;
+            }
+            break;
+        }
+        if (event != AuthEvent.probe) o.probeAllowed = !isRejected;
+        o.logRejected = isRejected && !was;
+        o.logRecovered = was && !isRejected;
+        if (isRejected)
+        {
+            const e = elapsedMs(nowMs, windowStartMs);
+            o.waitMs = e >= windowMs ? 0 : windowMs - e;
+        }
+        return o;
+    }
+}
+
+// ─── 12. Call-class routing and the initiation limiter ─────────────────────
+
+/// Which calls feed the HTTP gate: activations do; initiating calls report
+/// backpressure to their caller; everything else is exempt.
+enum SignalClass
+{
+    activation,
+    initiation,
+    exempt,
+}
+
+/// Where a call's backpressure signal goes.
+enum SignalRoute
+{
+    toHttpGate,
+    toCaller,
+    nowhere,
+}
+
+/// ditto
+SignalRoute routeOf(SignalClass class_)
+{
+    final switch (class_)
+    {
+    case SignalClass.activation: return SignalRoute.toHttpGate;
+    case SignalClass.initiation: return SignalRoute.toCaller;
+    case SignalClass.exempt: return SignalRoute.nowhere;
+    }
+}
+
+/// Feed one outcome to the gate if `class_` is `activation`: a 2xx is
+/// healthy, a 429 / 503 is backpressure, anything else is ignored.
+void routeOutcome(ref HttpGateState g, SignalClass class_, long status, long nowMs)
+{
+    if (class_ != SignalClass.activation) return;
+    if (status >= 200 && status <= 299) g.onHttpHealthy(nowMs);
+    else if (isBackpressureStatus(status)) g.onHttpBackpressure(nowMs);
+}
+
+enum InitiationOverflow
+{
+    failFast,
+    block,
+}
+
+enum InitiationAdmission
+{
+    admitted,
+    wait,
+    rejected,
+}
+
+enum int defaultInitiationCap = 256;
+
+/// An optional cap on concurrent initiating calls. Disabled by default
+/// (every call admitted). When full, `failFast` rejects and `block` waits
+/// up to `maxWaitMs`, never admitting after the deadline.
+struct InitiationLimiterState
+{
+pure nothrow @nogc:
+
+    bool enabled;
+    int cap = defaultInitiationCap;
+    InitiationOverflow overflow = InitiationOverflow.failFast;
+    int maxWaitMs;
+    int inFlight;
+
+    static InitiationLimiterState make()
+    {
+        return InitiationLimiterState.init;
+    }
+
+    static InitiationLimiterState make(long cap, InitiationOverflow overflow, long maxWaitMs)
+    {
+        InitiationLimiterState l;
+        l.enabled = true;
+        l.cap = clampInt(cap, 1, maxSlots);
+        l.overflow = overflow;
+        l.maxWaitMs = clampInt(maxWaitMs, 0, pollMsLast);
+        return l;
+    }
+
+    /// `waitedMs`: how long this call has waited so far (0 on its first try).
+    InitiationAdmission acquire(long waitedMs)
+    {
+        if (!enabled) return InitiationAdmission.admitted;
+        // The block deadline expired while waiting: never admit late.
+        if (overflow == InitiationOverflow.block && waitedMs > 0 && waitedMs >= maxWaitMs)
+            return InitiationAdmission.rejected;
+        if (inFlight < cap)
+        {
+            inFlight++;
+            return InitiationAdmission.admitted;
+        }
+        if (overflow == InitiationOverflow.block && waitedMs < maxWaitMs) return InitiationAdmission.wait;
+        return InitiationAdmission.rejected;
+    }
+
+    void release()
+    {
+        if (inFlight > 0) inFlight--;
     }
 }
 

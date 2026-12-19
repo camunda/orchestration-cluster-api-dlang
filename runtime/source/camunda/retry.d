@@ -9,7 +9,8 @@ module camunda.retry;
 
 import camunda.clock : Clock;
 import camunda.config : JobCommandRetryConfig, LogLevel, RetryConfig, UnfencedJobCommandRetry;
-import camunda.contract : CallClass, RetryAction, RetryCommand, isBackpressureStatus, isRetryableStatus, maxDelayMsLimit,
+import camunda.contract : CallClass, RetryAction, RetryCommand, initiationStep, isBackpressureStatus,
+    isOutcomeUnknownStatus, isRetryableStatus, kernelOutcomeUnknown = isJobCommandOutcomeUnknown, maxDelayMsLimit,
     contractMaxAttempts = maxAttempts, retryDelayMs, step;
 import camunda.errors;
 import camunda.safeio : unitRandom;
@@ -466,21 +467,41 @@ T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe 
 }
 
 /// Whether a failed non-idempotent call (`createProcessInstance`) has an
-/// unknown outcome: HTTP 500, 502 or 504, or a network failure
-/// after the request was sent. The server may have applied it.
+/// unknown outcome: a 5xx other than 503, or a network failure after the
+/// request was sent (the kernel's `isJobCommandOutcomeUnknown`). The
+/// server may have applied it.
 bool isCallOutcomeUnknown(Exception err)
 {
     if (auto net = cast(NetworkException) err) return !isNotSent(net);
+    if (auto api = cast(ApiException) err) return isOutcomeUnknownStatus(api.status);
+    return false;
+}
+
+/// The status and sent-bit the kernel takes for a failed call, or `false`
+/// when `err` is neither an HTTP answer nor a network failure.
+private bool kernelInputs(Exception err, out long status, out bool requestSent)
+{
+    if (auto net = cast(NetworkException) err)
+    {
+        status = 0;
+        requestSent = !isNotSent(net);
+        return true;
+    }
     if (auto api = cast(ApiException) err)
-        return api.status == 500 || api.status == 502 || api.status == 504;
+    {
+        status = api.status;
+        requestSent = true;
+        return true;
+    }
     return false;
 }
 
 /// Run a non-idempotent call `op` (camunda/orchestration-cluster-api-dlang#168).
 /// Not-applied failures (429, 503, never sent) are retried with backoff as
 /// `withRetry` does. After an unknown outcome (see `isCallOutcomeUnknown`)
-/// the call is not resent unless `retryUnknownOutcome`, in which case it
-/// is resent within `cfg.maxAttempts`. Either way, a call that ends after
+/// the call is not resent unless `retryUnknownOutcome` and the status is
+/// retryable (502, 504, a network failure), in which case it is resent
+/// within `cfg.maxAttempts`. The decision is the kernel's `step`. Either way, a call that ends after
 /// some unknown outcome raises `OutcomeUnknownException`, even when the
 /// last attempt was not applied (429, 503): the most uncertain outcome
 /// wins. Its `next` is the last attempt whose outcome is unknown, and its
@@ -508,6 +529,8 @@ T withInitiatingRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegat
 }
 
 /// The one loop behind `withNonIdempotentRetry` and `withInitiatingRetry`.
+/// Each decision is the kernel's `initiationStep`; this maps the exception
+/// onto its status and sent-bit and keeps `cfg.maxAttempts` as the cap.
 /// `typedBackpressure`: a call that stops on 429 / 503 raises
 /// `BackpressureException` instead of the raw `ApiException`.
 private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
@@ -523,15 +546,19 @@ private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate(
         {
             attempt += 1;
             const abandoned = nonIdempotent && cast(RequestAbandonedException) err !is null;
-            const unknown = nonIdempotent && (abandoned || isCallOutcomeUnknown(err));
+            long status;
+            bool requestSent;
+            const known = kernelInputs(err, status, requestSent);
+            const sawUnknown = lastUnknown !is null;
+            const unknown = nonIdempotent && (abandoned
+                || (known && kernelOutcomeUnknown(status, requestSent)));
             if (unknown) lastUnknown = err;
-            auto bpApi = cast(ApiException) err;
-            const backpressure = bpApi !is null && isBackpressureStatus(bpApi.status);
-            const retry = abandoned ? false
-                : unknown ? retryUnknownOutcome
-                : backpressure ? retryBackpressure
-                : nonIdempotent ? isJobCommandRetryable(err)
-                : isRetryable(err);
+            const backpressure = known && isBackpressureStatus(status);
+            // The kernel decides on this attempt alone (cap attempt + 1);
+            // cfg.maxAttempts is applied below.
+            const retry = !abandoned && known
+                && initiationStep(1, status, requestSent, 2, 1, 1, sawUnknown, !nonIdempotent,
+                    retryUnknownOutcome, retryBackpressure).action == RetryAction.retry;
             if (!retry || attempt >= maxAttempts)
             {
                 auto api = cast(ApiException) err;
@@ -593,6 +620,20 @@ unittest
             assert(e !is null && e.attempts == 4 && calls == 4);
             assert(clock.sleeps.length == 3);
         }
+    // Kernel classification (Ada retry.json create-* cases): any 5xx but 503
+    // is an unknown outcome on a create; the opt-in resends only a
+    // retryable status (502, 504), never a 500 / 501.
+    foreach (st; [500, 501, 505])
+        foreach (unknownOptIn; [false, true])
+        {
+            auto e = cast(OutcomeUnknownException) runWith(true, unknownOptIn, false,
+                (n) => new ApiException(st, ""));
+            assert(e !is null && e.status == st && e.attempts == 1 && calls == 1);
+        }
+    {
+        auto e = cast(OutcomeUnknownException) runWith(true, true, false, (n) => new ApiException(502, ""));
+        assert(e !is null && e.attempts == 4 && calls == 4);
+    }
     // Mixed: 504 then 503 on a create with only retryUnknownOutcome on stops
     // on the 503 and still reports the unknown outcome.
     {
