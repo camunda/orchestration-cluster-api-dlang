@@ -1,3 +1,10 @@
+# [11.0.0-alpha.56](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.55...v11.0.0-alpha.56) (2026-12-20)
+
+
+### Bug Fixes
+
+* **worker:** revert activation backpressure handling to the alpha.24 behaviour ([#190](https://github.com/camunda/orchestration-cluster-api-dlang/issues/190)) ([fbfb5ec](https://github.com/camunda/orchestration-cluster-api-dlang/commit/fbfb5ec52301f4e1e5df8259135d92f1ba161334)), closes [#188](https://github.com/camunda/orchestration-cluster-api-dlang/issues/188) [#186](https://github.com/camunda/orchestration-cluster-api-dlang/issues/186)
+
 # [11.0.0-alpha.55](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.54...v11.0.0-alpha.55) (2026-12-20)
 
 
