@@ -958,9 +958,50 @@ enum int errorStreakLast = 100;
 /// default poll interval, so a zero poll interval never hot-loops.
 enum int minBackpressureHoldMs = 100;
 
+/// First ceiling of the activation backpressure backoff
+/// (`activate.backpressure-pacing`, Ada `Default_Backpressure_Base_Ms`).
+enum int backpressureBaseMs = 500;
+
+/// The next ceiling `D` of the activation backpressure backoff after a
+/// backpressure answer, given the current one (0: none since the last
+/// successful activation): `min(500 ms, cap)` first, then `min(2 D, cap)`.
+/// `capMs` is the activation error cap (clamped to at least 1 ms).
+long nextBackpressureCeilingMs(long currentMs, long capMs = activationBackoffCapMs)
+{
+    const long cap = capMs < 1 ? 1 : (capMs > pollMsLast ? pollMsLast : capMs);
+    if (currentMs <= 0) return backpressureBaseMs < cap ? backpressureBaseMs : cap;
+    return currentMs > cap / 2 ? cap : currentMs * 2;
+}
+
+/// The wait window after a backpressure answer with ceiling `ceilingMs`:
+/// `[max(F, ceil(D/2)), max(F, D)]` with `F = max(pollInterval, 100 ms)`.
+DelayWindow backpressureWindow(long ceilingMs, long pollIntervalMs)
+{
+    const long p = pollIntervalMs < 0 ? 0 : (pollIntervalMs > pollMsLast ? pollMsLast : pollIntervalMs);
+    const long f = p > minBackpressureHoldMs ? p : minBackpressureHoldMs;
+    const long d = ceilingMs < 1 ? 1 : ceilingMs;
+    const lo = jitterMin(d);
+    return DelayWindow(lo > f ? lo : f, d > f ? d : f);
+}
+
+unittest // activate.backpressure-pacing windows (poll.json)
+{
+    assert(nextBackpressureCeilingMs(0) == 500);
+    assert(nextBackpressureCeilingMs(500) == 1000);
+    assert(nextBackpressureCeilingMs(32_000) == 60_000);
+    assert(nextBackpressureCeilingMs(60_000) == 60_000);
+    assert(nextBackpressureCeilingMs(0, 1) == 1);
+    assert(nextBackpressureCeilingMs(500, 751) == 751);
+    assert(backpressureWindow(500, 100) == DelayWindow(250, 500));
+    assert(backpressureWindow(500, 0) == DelayWindow(250, 500));
+    assert(backpressureWindow(500, 500) == DelayWindow(500, 500));
+    assert(backpressureWindow(751, 0) == DelayWindow(376, 751));
+    assert(backpressureWindow(1, 0) == DelayWindow(100, 100));
+}
+
 /// An activation failure: `auth` (401, 403) holds at the poll interval,
 /// `backpressure` (429, or 503 with problem title `RESOURCE_EXHAUSTED`)
-/// holds at `max(pollInterval, minBackpressureHoldMs)` and keeps the error
+/// backs off on its own (`backpressureWindow`) and keeps the error
 /// streak, `transient` grows the error backoff.
 enum ActivateErrorClass
 {
@@ -1016,8 +1057,9 @@ struct PollOutput
 /// When the next activation may be sent. A full batch re-polls at once, an
 /// empty one waits the poll interval, a transient error doubles the backoff
 /// from `errorBaseMs` up to `errorCapMs` (floored at the poll interval), an
-/// auth error holds at the poll interval, backpressure holds at
-/// `max(pollInterval, minBackpressureHoldMs)` and keeps the streak. `tick` asks whether `elapsedMs`
+/// auth error holds at the poll interval, backpressure backs off on its own
+/// (`backpressureWindow`, from 500 ms doubling to `errorCapMs`) and keeps the
+/// streak. Any successful activation resets both backoffs. `tick` asks whether `elapsedMs`
 /// since the last result is enough.
 struct PollState
 {
@@ -1031,6 +1073,8 @@ pure nothrow @nogc:
     PollPacing pacing = PollPacing.immediate;
     int waitMinMs;
     int waitMaxMs;
+    /// Ceiling of the backpressure backoff; 0 after a successful activation.
+    int backpressureMs;
 
     static PollState make(long pollIntervalMs = 0, long errorBaseMs = activationBackoffBaseMs,
         long errorCapMs = activationBackoffCapMs)
@@ -1053,6 +1097,7 @@ pure nothrow @nogc:
         case PollEvent.activateOk:
             streak = 0;
             backoffMs = 0;
+            backpressureMs = 0;
             if (nJobs == 0)
             {
                 pacing = PollPacing.empty;
@@ -1076,12 +1121,13 @@ pure nothrow @nogc:
             }
             else if (class_ == ActivateErrorClass.backpressure)
             {
-                // Neither advances nor resets the streak: the HTTP gate is
-                // the throttle, the floor only stops a hot loop.
-                const hold = floor_ > minBackpressureHoldMs ? floor_ : minBackpressureHoldMs;
+                // An independent backoff: neither advances nor resets the
+                // transient streak, and transient errors keep its ceiling.
+                backpressureMs = cast(int) nextBackpressureCeilingMs(backpressureMs, errorCapMs);
+                const w = backpressureWindow(backpressureMs, floor_);
                 pacing = PollPacing.backpressureHold;
-                waitMinMs = hold;
-                waitMaxMs = hold;
+                waitMinMs = cast(int) w.loMs;
+                waitMaxMs = cast(int) w.hiMs;
             }
             else
             {

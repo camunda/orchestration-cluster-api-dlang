@@ -48,8 +48,8 @@
       "owner": "Camunda_Contract.Poll_Step (poll, Class => Backpressure)",
       "machine": "poll",
       "trace": "spec/traces/poll.json",
-      "default": "wait max (Poll_Interval_Ms, Min_Backpressure_Hold_Ms = Default_Poll_Interval_Ms, 100 ms), no jitter, no extra backpressure delay; the error streak is neither advanced nor reset",
-      "observable": "An activation answered 429, or 503 with problem title RESOURCE_EXHAUSTED, is broker backpressure, not a failure (camunda/orchestration-cluster-api-ada#115): the next activation of that worker starts after exactly max (Poll_Interval_Ms, 100 ms) (pacing backpressureHold; the 100 ms floor applies even with a zero poll interval, so a lone REST worker never retries at response speed, never error pacing), and the error streak and backoff keep their values. The HTTP gate (gate.permits) has already narrowed on the same answer and is the throttle, so the poll loop does not add a second, compounding backoff; the floor keeps it from hot-looping. Rejected alternatives: a jittered Poll_Interval_Ms (the gate already serialises admission, so jitter buys nothing) and the gate's own wait (it is already applied when the next activation asks for a permit).",
+      "default": "independent backoff from Default_Backpressure_Base_Ms, 500 ms, doubling to Error_Cap_Ms; equal jitter, floored at max (Poll_Interval_Ms, Min_Backpressure_Hold_Ms = Default_Poll_Interval_Ms, 100 ms)",
+      "observable": "An activation answered 429 or 503 with problem title RESOURCE_EXHAUSTED keeps the transient streak and backoff unchanged (pacing backpressureHold). Set D to min(500 ms, errorCapMs) on the first rejection, min(2 * D, errorCapMs) thereafter. Draw uniformly from [max(floor, ceil(D/2)), max(floor, D)] where floor = max(pollIntervalMs, 100 ms). Both signals share D. Transient errors, auth failures and ticks preserve D; any successful activation, even empty, resets both backoffs. The HTTP gate limits concurrency but not the rate of fast rejections. Fixed-floor retries starved creates under overload; the smaller initial window targets incidental pressure without using transient error pacing (https://github.com/camunda/orchestration-cluster-api-ada/issues/117).",
       "sites": [
         {
           "file": "src/camunda_job_workers.adb",
@@ -61,6 +61,12 @@
         }
       ],
       "defaultRefs": [
+        {
+          "file": "src/camunda_contract.ads",
+          "constant": "Default_Backpressure_Base_Ms",
+          "value": "500",
+          "fragment": "Default_Backpressure_Base_Ms, 500 ms"
+        },
         {
           "file": "src/camunda_contract.ads",
           "constant": "Default_Poll_Interval_Ms",
