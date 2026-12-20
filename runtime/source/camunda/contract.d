@@ -958,62 +958,9 @@ enum int errorStreakLast = 100;
 /// default poll interval, so a zero poll interval never hot-loops.
 enum int minBackpressureHoldMs = 100;
 
-/// First ceiling of the activation backpressure backoff
-/// (`activate.backpressure-pacing`, Ada `Default_Backpressure_Base_Ms`).
-enum int backpressureBaseMs = 500;
-
-/// The next ceiling `D` of the activation backpressure backoff after a
-/// backpressure answer, given the current one (0: none since the last
-/// successful activation): `min(500 ms, cap)` first, then `min(2 D, cap)`.
-/// `capMs` is the activation error cap (clamped to at least 1 ms, and to
-/// `long.max / 4` like `activationErrorBackoff`, so a configured cap above
-/// the trace machine's `pollMsLast` is honoured).
-long nextBackpressureCeilingMs(long currentMs, long capMs = activationBackoffCapMs)
-{
-    enum long maxFloorMs = long.max / 4;
-    const long cap = capMs < 1 ? 1 : (capMs > maxFloorMs ? maxFloorMs : capMs);
-    if (currentMs <= 0) return backpressureBaseMs < cap ? backpressureBaseMs : cap;
-    return currentMs > cap / 2 ? cap : currentMs * 2;
-}
-
-/// The wait window after a backpressure answer with ceiling `ceilingMs`:
-/// `[max(F, ceil(D/2)), max(F, D)]` with `F = max(pollInterval, 100 ms)`.
-/// The poll interval is kept whole (bounded to `long.max / 4` to stay
-/// overflow-safe), as in `activationErrorBackoff`.
-DelayWindow backpressureWindow(long ceilingMs, long pollIntervalMs)
-{
-    enum long maxFloorMs = long.max / 4;
-    const long p = pollIntervalMs < 0 ? 0 : (pollIntervalMs > maxFloorMs ? maxFloorMs : pollIntervalMs);
-    const long f = p > minBackpressureHoldMs ? p : minBackpressureHoldMs;
-    const long d = ceilingMs < 1 ? 1 : ceilingMs;
-    const lo = jitterMin(d);
-    return DelayWindow(lo > f ? lo : f, d > f ? d : f);
-}
-
-unittest // activate.backpressure-pacing windows (poll.json)
-{
-    assert(nextBackpressureCeilingMs(0) == 500);
-    assert(nextBackpressureCeilingMs(500) == 1000);
-    assert(nextBackpressureCeilingMs(32_000) == 60_000);
-    assert(nextBackpressureCeilingMs(60_000) == 60_000);
-    assert(nextBackpressureCeilingMs(0, 1) == 1);
-    assert(nextBackpressureCeilingMs(500, 751) == 751);
-    assert(backpressureWindow(500, 100) == DelayWindow(250, 500));
-    assert(backpressureWindow(500, 0) == DelayWindow(250, 500));
-    assert(backpressureWindow(500, 500) == DelayWindow(500, 500));
-    assert(backpressureWindow(751, 0) == DelayWindow(376, 751));
-    assert(backpressureWindow(1, 0) == DelayWindow(100, 100));
-    // Worker settings above the trace machine's pollMsLast are honoured.
-    assert(nextBackpressureCeilingMs(512_000, 900_000) == 900_000);
-    assert(nextBackpressureCeilingMs(0, long.max) == 500);
-    assert(nextBackpressureCeilingMs(long.max / 4, long.max) == long.max / 4);
-    assert(backpressureWindow(500, 900_000) == DelayWindow(900_000, 900_000));
-    assert(backpressureWindow(500, long.max) == DelayWindow(long.max / 4, long.max / 4));
-}
-
 /// An activation failure: `auth` (401, 403) holds at the poll interval,
 /// `backpressure` (429, or 503 with problem title `RESOURCE_EXHAUSTED`)
-/// backs off on its own (`backpressureWindow`) and keeps the error
+/// holds at `max(pollInterval, minBackpressureHoldMs)` and keeps the error
 /// streak, `transient` grows the error backoff.
 enum ActivateErrorClass
 {
@@ -1069,9 +1016,8 @@ struct PollOutput
 /// When the next activation may be sent. A full batch re-polls at once, an
 /// empty one waits the poll interval, a transient error doubles the backoff
 /// from `errorBaseMs` up to `errorCapMs` (floored at the poll interval), an
-/// auth error holds at the poll interval, backpressure backs off on its own
-/// (`backpressureWindow`, from 500 ms doubling to `errorCapMs`) and keeps the
-/// streak. Any successful activation resets both backoffs. `tick` asks whether `elapsedMs`
+/// auth error holds at the poll interval, backpressure holds at
+/// `max(pollInterval, minBackpressureHoldMs)` and keeps the streak. `tick` asks whether `elapsedMs`
 /// since the last result is enough.
 struct PollState
 {
@@ -1085,8 +1031,6 @@ pure nothrow @nogc:
     PollPacing pacing = PollPacing.immediate;
     int waitMinMs;
     int waitMaxMs;
-    /// Ceiling of the backpressure backoff; 0 after a successful activation.
-    int backpressureMs;
 
     static PollState make(long pollIntervalMs = 0, long errorBaseMs = activationBackoffBaseMs,
         long errorCapMs = activationBackoffCapMs)
@@ -1109,7 +1053,6 @@ pure nothrow @nogc:
         case PollEvent.activateOk:
             streak = 0;
             backoffMs = 0;
-            backpressureMs = 0;
             if (nJobs == 0)
             {
                 pacing = PollPacing.empty;
@@ -1133,13 +1076,12 @@ pure nothrow @nogc:
             }
             else if (class_ == ActivateErrorClass.backpressure)
             {
-                // An independent backoff: neither advances nor resets the
-                // transient streak, and transient errors keep its ceiling.
-                backpressureMs = cast(int) nextBackpressureCeilingMs(backpressureMs, errorCapMs);
-                const w = backpressureWindow(backpressureMs, floor_);
+                // Neither advances nor resets the streak: the HTTP gate is
+                // the throttle, the floor only stops a hot loop.
+                const hold = floor_ > minBackpressureHoldMs ? floor_ : minBackpressureHoldMs;
                 pacing = PollPacing.backpressureHold;
-                waitMinMs = cast(int) w.loMs;
-                waitMaxMs = cast(int) w.hiMs;
+                waitMinMs = hold;
+                waitMaxMs = hold;
             }
             else
             {
