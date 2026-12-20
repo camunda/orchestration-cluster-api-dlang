@@ -92,12 +92,6 @@ struct JobWorkerConfig
     /// Overrides the client's `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS`
     /// for this worker. Unset: the client's setting.
     Nullable!long leaseMarginMs;
-    /// First wait (upper end) of the activation error backoff after a
-    /// transient failure; 0 means 2 s. Doubles per failure in a row.
-    long activationErrorBaseMs;
-    /// Cap of the activation error backoff and of the activation
-    /// backpressure backoff; 0 means 60 s.
-    long activationErrorCapMs;
 
     static JobWorkerConfig create(string jobType)
     {
@@ -691,31 +685,6 @@ package int activationFailureStatus(Exception e)
     return 0;
 }
 
-/// The RFC 9457 problem `title` of an activation failure, or null.
-package string activationFailureTitle(Exception e)
-{
-    import std.json : parseJSON, JSONType;
-    auto api = cast(ApiException) e;
-    if (api is null || !api.body_.length) return null;
-    try
-    {
-        auto j = parseJSON(api.body_);
-        if (j.type == JSONType.object)
-            if (auto t = "title" in j)
-                if (t.type == JSONType.string) return t.str;
-    }
-    catch (Exception) {}
-    return null;
-}
-
-unittest
-{
-    assert(activationFailureTitle(null) is null);
-    assert(activationFailureTitle(new ApiException(503, `{"title":"RESOURCE_EXHAUSTED"}`)) == "RESOURCE_EXHAUSTED");
-    assert(activationFailureTitle(new ApiException(503, "not json")) is null);
-    assert(activationFailureTitle(new NetworkException("reset")) is null);
-}
-
 unittest
 {
     assert(activationFailureStatus(null) == 0);
@@ -784,13 +753,7 @@ final class JobWorker
     {
         import camunda.contract : activationBackoffBaseMs;
         version (unittest) if (testActivationBackoffBaseMs > 0) return testActivationBackoffBaseMs;
-        return config.activationErrorBaseMs > 0 ? config.activationErrorBaseMs : activationBackoffBaseMs;
-    }
-
-    private long activationBackoffCap()
-    {
-        import camunda.contract : activationBackoffCapMs;
-        return config.activationErrorCapMs > 0 ? config.activationErrorCapMs : activationBackoffCapMs;
+        return activationBackoffBaseMs;
     }
 
     private double activationJitter()
@@ -847,10 +810,7 @@ final class JobWorker
     /// one retry fewer. A complete/fail/error call that fails transiently
     /// is retried per `CAMUNDA_SDK_HTTP_RETRY_*`. Failed activations back
     /// off: the first transient failure waits 1–2 s by default, later ones
-    /// double up to a 60 s cap, and `pollIntervalMs` is a floor. Backpressure
-    /// (429, 503 `RESOURCE_EXHAUSTED`) backs off on its own: 250–500 ms
-    /// first, doubling to the same cap, floored at `max(pollIntervalMs,
-    /// 100 ms)`; any successful activation resets both. Rethrows `LeaseNotHonored`, after the jobs
+    /// double up to a 60 s cap, and `pollIntervalMs` is a floor. Rethrows `LeaseNotHonored`, after the jobs
     /// already held finish.
     void run(JobHandler handler)
     {
@@ -863,8 +823,7 @@ final class JobWorker
     {
         import camunda.contract : BackpressureState, CommandSettle, RpcKind, SettleEvent, SettleTransport,
             WorkerSlotState, activationErrorBackoff, activationFloor, admitsRpc, isBackpressureStatus,
-            isTransientActivationStatus, pickDelayMs, usesBackpressureGate,
-            classifyActivateError, ActivateErrorClass, backpressureWindow, nextBackpressureCeilingMs;
+            isTransientActivationStatus, pickDelayMs, usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
             jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage, shouldRetryJobCommand,
             unknownOutcomeMessage;
@@ -971,7 +930,6 @@ final class JobWorker
         bool activating;
         long nextActivationMs; // no activation before this (backoff, poll interval)
         int failedActivations; // in a row, for the backoff
-        long backpressureCeilingMs; // of the backpressure backoff; 0 after a success
         Exception fatal;
         Pending[long] inFlight; // sent commands, by tag
         Pending[long] retrying; // commands waiting to be sent again
@@ -1066,29 +1024,12 @@ final class JobWorker
             ctl.count!"activationFailures";
             if (auto api = cast(ApiException) e)
                 if (adaptive && isBackpressureStatus(api.status)) aimd.onBackpressure();
-            const status = activationFailureStatus(e);
-            const title = activationFailureTitle(e);
-            long delay;
-            if (classifyActivateError(status, title) == ActivateErrorClass.backpressure)
-            {
-                // activate.backpressure-pacing: 429 / 503 RESOURCE_EXHAUSTED
-                // back off on their own (500 ms doubling to the error cap,
-                // equal jitter, floored at max(pollInterval, 100 ms)) and
-                // neither grow nor reset the transient streak.
-                backpressureCeilingMs = nextBackpressureCeilingMs(backpressureCeilingMs, activationBackoffCap());
-                delay = pickDelayMs(backpressureWindow(backpressureCeilingMs, config.pollIntervalMs),
-                    activationJitter());
-            }
-            else
-            {
-                // activate.error-backoff: a transient failure (status 0, other
-                // 5xx) grows the streak; any other (401/403, other 4xx) holds it.
-                if (isTransientActivationStatus(status, title) && failedActivations < 100)
-                    failedActivations++;
-                delay = pickDelayMs(activationErrorBackoff(
-                    max(1, failedActivations), config.pollIntervalMs, activationBackoffBase(), activationBackoffCap()),
-                    activationJitter());
-            }
+            // activate.error-backoff: a transient failure (status 0, 5xx,
+            // 429) grows the streak; any other (401/403, other 4xx) holds it.
+            if (isTransientActivationStatus(activationFailureStatus(e)) && failedActivations < 100)
+                failedActivations++;
+            const delay = pickDelayMs(activationErrorBackoff(
+                max(1, failedActivations), config.pollIntervalMs, activationBackoffBase()), activationJitter());
             const now = clock.nowMs;
             nextActivationMs = delay > long.max - now ? long.max : now + delay;
         }
@@ -1125,7 +1066,6 @@ final class JobWorker
             }
             transport.recordOutcome(null);
             failedActivations = 0; // activate.backoff-reset: any success, with or without jobs
-            backpressureCeilingMs = 0; // and the backpressure backoff too
             if (adaptive) aimd.onHealthy();
             ctl.count!"activated"(jobs.length);
             if (config.withLease)
@@ -4023,8 +3963,7 @@ private
 version (unittest)
 {
     /// A fake job API that answers activations from `script`, one entry
-    /// per request: "429", "503" or "401" answer with that status ("503RE":
-    /// 503 with problem title RESOURCE_EXHAUSTED), a number N
+    /// per request: "429", "503" or "401" answer with that status, a number N
     /// answers with N jobs whatever was asked for (so it can over-activate);
     /// once the script is used up, activations get no jobs. It logs each
     /// activation as "A<maxJobsToActivate>@<ms>" (or "A...!<status>" when
@@ -4098,14 +4037,12 @@ version (unittest)
                         const want = parseJSON(body_)["maxJobsToActivate"].integer;
                         if (next >= script.length && want == finalAsk) askedFinal = true;
                         const step = next < script.length ? script[next++] : "0";
-                        if (step == "429" || step == "503" || step == "401" || step == "503RE")
+                        if (step == "429" || step == "503" || step == "401")
                         {
-                            const code = step == "503RE" ? "503" : step;
                             status = step == "429" ? "429 Too Many Requests"
-                                : code == "503" ? "503 Service Unavailable" : "401 Unauthorized";
-                            reply = `{"title":"` ~ (step == "503RE" ? "RESOURCE_EXHAUSTED" : "throttled")
-                                ~ `","status":` ~ code ~ `}`;
-                            log ~= format("A%d@%d!%s", want, at, code);
+                                : step == "503" ? "503 Service Unavailable" : "401 Unauthorized";
+                            reply = `{"title":"throttled","status":` ~ step ~ `}`;
+                            log ~= format("A%d@%d!%s", want, at, step);
                         }
                         else
                         {
@@ -4156,8 +4093,7 @@ version (unittest)
     /// Run a worker of capacity `maxJobs` against `scriptedJobServer`;
     /// return the server's log split into entries, and the worker's stats.
     private string[] scriptedRun(immutable(string)[] script, int settle, int finalAsk, int maxJobs, long pauseMs,
-        out WorkerStats stats, string profile = "BALANCED", long backoffBaseMs = 50, double jitter = 0.999_999,
-        long errorCapMs = 0)
+        out WorkerStats stats, string profile = "BALANCED", long backoffBaseMs = 50, double jitter = 0.999_999)
     {
         import std.array : split;
         import std.conv : to;
@@ -4177,7 +4113,6 @@ version (unittest)
         auto worker = client.createJobWorker(
             JobWorkerConfig.create("t").maxJobs(maxJobs).threads(maxJobs).shutdownTimeout(2_000));
         worker.config.pollIntervalMs = 1;
-        worker.config.activationErrorCapMs = errorCapMs;
         // The upper end of a 50 ms-based window: the exact delays 50,
         // 100, 200, ... the assertions below measure.
         worker.testActivationBackoffBaseMs = backoffBaseMs;
@@ -4210,11 +4145,9 @@ version (unittest)
 }
 
 // 429/503 on activation: each sheds about 10% (at least one) of the batch
-// asked for (AIMD). A 429 is backpressure (activate.backpressure-pacing):
-// it backs off on its own (at least 250 ms) and keeps the error streak; the 503
-// between them is the first transient error (50 ms with this base).
-// Healthy activations raise the limit again by a quarter of the capacity
-// per recovery window.
+// asked for (AIMD) and backs off exponentially; healthy activations raise
+// it again by a quarter of the capacity per recovery window, and a success
+// resets the backoff.
 unittest
 {
     import std.format : format;
@@ -4227,18 +4160,22 @@ unittest
     assert(a.length >= script.length, format("%s", log));
     // Asked for: 8, one less per throttle: 7, 6, then 5.
     assert(a[0][0] == 8 && a[1][0] == 7 && a[2][0] == 6 && a[3][0] == 5, format("%s", log));
-    // Backpressure backoff, first transient error, backpressure backoff
-    // (its ceiling kept across the 503: 1000 ms with this jitter).
-    assert(a[1][1] - a[0][1] >= 250 && a[2][1] - a[1][1] >= 50 && a[3][1] - a[2][1] >= 500,
+    // Exponential delays after each throttle: >= 50, 100, 200 ms.
+    assert(a[1][1] - a[0][1] >= 50 && a[2][1] - a[1][1] >= 100 && a[3][1] - a[2][1] >= 200,
         format("%s", log));
     // 16 healthy activations (a[3] .. a[18]) recover the limit by
     // ceil(8 / 4) = 2.
     foreach (i; 4 .. 19) assert(a[i][0] == 5, format("%d: %s", i, log));
     assert(a[19][0] == 7, format("%s", log));
-    // The throttle at a[19] lowers it again; the successes reset the
-    // backpressure backoff, so it waits the first window again.
+    // The throttle at a[19] lowers it again and backs off from the base
+    // again: the earlier success reset the backoff (a 4th failure in a
+    // row would wait 400 ms).
     assert(a[19][2] == 429 && a[20][0] == 6, format("%s", log));
-    assert(a[20][1] - a[19][1] >= 250 && a[20][1] - a[19][1] < 1_000, format("%s", log));
+    // Compared with the 200 ms step measured in the same run rather than
+    // an absolute wall-clock bound: without the reset this wait would be
+    // 400 ms, twice that step.
+    const gap = a[20][1] - a[19][1];
+    assert(gap >= 50 && gap < a[3][1] - a[2][1], format("backoff not reset (%d ms): %s", gap, log));
     assert(s.activationFailures == 4, format("%s", s));
 }
 
@@ -4276,44 +4213,6 @@ unittest
     assert(g >= 200 && g < 400, format("401 changed the streak (%d ms): %s", g, log));
 }
 
-// activate.backpressure-pacing (poll.json
-// transient-then-backpressure-holds-streak): 429 and 503 RESOURCE_EXHAUSTED
-// back off on their own ([250, 500] ms, then [500, 1000] ms) and neither
-// grow nor reset the transient streak. With a 100 ms
-// base and fixed jitter the 503 after them is streak two (200 ms); a
-// backpressure answer that grew the streak would make it 800 ms, one that
-// reset it 100 ms.
-unittest
-{
-    import std.format : format;
-    WorkerStats s;
-    auto log = scriptedRun(["503", "429", "503RE", "503", "0"], 0, 0, 4, 0, s, "BALANCED", 100);
-    auto a = activations(log);
-    assert(a.length >= 5 && a[1][2] == 429 && a[2][2] == 503 && a[3][2] == 503, format("%s", log));
-    const bp1 = a[2][1] - a[1][1], bp2 = a[3][1] - a[2][1], g = a[4][1] - a[3][1];
-    assert(bp1 >= 250 && bp1 < 1_000, format("429 not in the first backpressure window (%d ms): %s", bp1, log));
-    assert(bp2 >= 500 && bp2 < 2_000, format("RESOURCE_EXHAUSTED did not double the backoff (%d ms): %s", bp2, log));
-    assert(g >= 200 && g < 400, format("backpressure changed the streak (%d ms): %s", g, log));
-}
-
-// activate.backpressure-pacing with activationErrorCapMs (poll.json
-// backpressure-odd-cap): the backpressure backoff is capped by the error
-// cap, so with a 300 ms cap every wait stays in [150, 300] ms instead of
-// growing past 500 ms.
-unittest
-{
-    import std.format : format;
-    WorkerStats s;
-    auto log = scriptedRun(["429", "429", "429", "0"], 0, 0, 4, 0, s, "BALANCED", 50, 0.999_999, 300);
-    auto a = activations(log);
-    assert(a.length >= 4, format("%s", log));
-    foreach (i; 1 .. 4)
-    {
-        const g = a[i][1] - a[i - 1][1];
-        assert(g >= 150 && g < 450, format("gap %d of %d ms: %s", i, g, log));
-    }
-}
-
 // Activation backoff gates only activation: jobs already held complete
 // while the worker waits out a throttle.
 unittest
@@ -4322,10 +4221,9 @@ unittest
     import std.format : format;
     WorkerStats s;
     // Handlers pause 150 ms, so both jobs are still running when the
-    // first throttle lands and settle while the worker waits out >= 400 ms
-    // of backpressure backoff (capped at 200 ms here, floored at 100 ms)
-    // before the last throttle.
-    auto log = scriptedRun(["2", "429", "429", "429", "429", "429"], 2, 0, 4, 150, s, "BALANCED", 50, 0.999_999, 200);
+    // first throttle lands and settle while the worker waits out >= 750 ms
+    // of activation backoff (50+100+200+400) before the last throttle.
+    auto log = scriptedRun(["2", "429", "429", "429", "429", "429"], 2, 0, 4, 150, s);
     auto a = activations(log);
     assert(a.length >= 6 && a[1][2] == 429 && a[5][2] == 429, format("%s", log));
     // Log position of the n-th activation (timestamps can tie).

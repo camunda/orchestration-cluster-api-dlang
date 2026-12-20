@@ -568,7 +568,6 @@ private string pacingName(PollPacing p)
     case PollPacing.empty: return "empty";
     case PollPacing.error: return "error";
     case PollPacing.authHold: return "authHold";
-    case PollPacing.backpressureHold: return "backpressureHold";
     }
 }
 
@@ -578,7 +577,6 @@ private ActivateErrorClass errorClassOf(string name)
     {
     case "transient": return ActivateErrorClass.transient;
     case "auth": return ActivateErrorClass.auth;
-    case "backpressure": return ActivateErrorClass.backpressure;
     default: assert(false, "unknown error class " ~ name);
     }
 }
@@ -604,7 +602,7 @@ unittest // poll.json: activation pacing parity for PollState and shouldRepoll
                 break;
             case "activateError":
                 const cls = errorClassOf(ev["class"].str);
-                assert(classifyActivateError(num(ev, "status"), "title" in ev ? ev["title"].str : null) == cls, where);
+                assert(classifyActivateError(num(ev, "status")) == cls, where);
                 o = p.step(PollEvent.activateError, 0, cls);
                 break;
             case "tick":
