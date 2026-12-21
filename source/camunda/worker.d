@@ -809,8 +809,11 @@ final class JobWorker
     /// without being fully busy). A handler that throws fails its job with
     /// one retry fewer. A complete/fail/error call that fails transiently
     /// is retried per `CAMUNDA_SDK_HTTP_RETRY_*`. Failed activations back
-    /// off: the first transient failure waits 1–2 s by default, later ones
-    /// double up to a 60 s cap, and `pollIntervalMs` is a floor. Rethrows `LeaseNotHonored`, after the jobs
+    /// off (the `poll` kernel machine): the first transient failure waits
+    /// 1–2 s by default, later ones double up to a 60 s cap, and
+    /// `pollIntervalMs` is a floor. A 401/403 opens the client-wide auth
+    /// window (the `auth` machine: 2 s doubling to 60 s, one probe per
+    /// window, cleared by any successful request of the client). Rethrows `LeaseNotHonored`, after the jobs
     /// already held finish.
     void run(JobHandler handler)
     {
@@ -822,8 +825,10 @@ final class JobWorker
         if (isSendable!Ctx)
     {
         import camunda.contract : BackpressureState, CommandSettle, RpcKind, SettleEvent, SettleTransport,
-            WorkerSlotState, activationErrorBackoff, activationFloor, admitsRpc, isBackpressureStatus,
-            isTransientActivationStatus, pickDelayMs, usesBackpressureGate;
+            ActivateErrorClass, AuthEvent, PollEvent, PollOutput, PollState,
+            WorkerSlotState, activationBackoffCapMs, activationFloor, admitsRpc, classifyActivateError, isBackpressureStatus,
+            DelayWindow, pickDelayMs,
+            usesBackpressureGate;
         import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
             jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage, shouldRetryJobCommand,
             unknownOutcomeMessage;
@@ -929,7 +934,11 @@ final class JobWorker
         int busy;  // handed to a handler that has not returned yet
         bool activating;
         long nextActivationMs; // no activation before this (backoff, poll interval)
-        int failedActivations; // in a row, for the backoff
+        long authHoldUntilMs; // client auth window closed until this (0: none)
+        // activate.error-backoff / activate.auth-backoff: the poll machine
+        // paces this worker; the client-wide auth machine lives on the
+        // transport (`Transport.authStep`).
+        auto poll = PollState.make(config.pollIntervalMs, activationBackoffBase(), activationBackoffCapMs);
         Exception fatal;
         Pending[long] inFlight; // sent commands, by tag
         Pending[long] retrying; // commands waiting to be sent again
@@ -1024,17 +1033,33 @@ final class JobWorker
             ctl.count!"activationFailures";
             if (auto api = cast(ApiException) e)
                 if (adaptive && isBackpressureStatus(api.status)) aimd.onBackpressure();
-            // activate.error-backoff: a transient failure (status 0, 5xx,
-            // 429) grows the streak; any other (401/403, other 4xx) holds it.
-            if (isTransientActivationStatus(activationFailureStatus(e)) && failedActivations < 100)
-                failedActivations++;
-            const delay = pickDelayMs(activationErrorBackoff(
-                max(1, failedActivations), config.pollIntervalMs, activationBackoffBase()), activationJitter());
+            // The worker only classifies the failure; the kernel picks the
+            // wait. A transient one grows the poll machine's error streak; a
+            // 401/403 holds it at the poll interval and opens (or widens) the
+            // client-wide auth window (activate.auth-backoff).
+            const cls = classifyActivateError(activationFailureStatus(e));
+            const o = poll.step(PollEvent.activateError, 0, cls);
+            long delay = pickDelayMs(DelayWindow(o.minMs, o.maxMs), activationJitter());
             const now = clock.nowMs;
+            // The auth hold is kept apart from poll pacing: another
+            // request's success clears it early (see the main loop).
+            if (cls == ActivateErrorClass.auth)
+            {
+                const w = transport.authStep(AuthEvent.rejected).waitMs;
+                authHoldUntilMs = w > long.max - now ? long.max : now + w;
+            }
             nextActivationMs = delay > long.max - now ? long.max : now + delay;
         }
         void activate()
         {
+            // activate.auth-backoff: while the client is rejected, one probe
+            // per window; any worker's success reopens it for all.
+            const gate = transport.authStep(AuthEvent.probe);
+            if (!gate.probeAllowed)
+            {
+                authHoldUntilMs = clock.nowMs + max(1, gate.waitMs);
+                return;
+            }
             try
             {
                 const timeout = max(30_000, config.requestTimeoutMs + 10_000);
@@ -1051,21 +1076,32 @@ final class JobWorker
         {
             activating = false;
             JSONValue[] jobs;
-            try
-            {
-                auto payload = parseJSON(transport.checked(r).body_);
-                if (payload.type == JSONType.object)
-                    if (auto p = "jobs" in payload)
-                        if (p.type == JSONType.array) jobs = p.arrayNoRef;
-            }
+            typeof(transport.checked(r)) res;
+            try res = transport.checked(r);
             catch (Exception e)
             {
                 transport.recordOutcome(e); // activations are not retried
                 activationFailed(e);
                 return;
             }
+            try
+            {
+                auto payload = parseJSON(res.body_);
+                if (payload.type == JSONType.object)
+                    if (auto p = "jobs" in payload)
+                        if (p.type == JSONType.array) jobs = p.arrayNoRef;
+            }
+            catch (Exception e)
+            {
+                // A 2xx proves the credentials even when its body is bad:
+                // clear the auth window once, without a healthy hint.
+                transport.authStep(AuthEvent.requestOk);
+                activationFailed(e);
+                return;
+            }
             transport.recordOutcome(null);
-            failedActivations = 0; // activate.backoff-reset: any success, with or without jobs
+            // activate.backoff-reset: any success, with or without jobs.
+            const pacing = poll.step(PollEvent.activateOk, jobs.length);
             if (adaptive) aimd.onHealthy();
             ctl.count!"activated"(jobs.length);
             if (config.withLease)
@@ -1116,8 +1152,8 @@ final class JobWorker
                 // goes to exactly one handler thread.
                 tickets.put(Ticket(false, assumeIsolated(j), leaseId));
             }
-            if (!jobs.length && config.pollIntervalMs > 0)
-                nextActivationMs = clock.nowMs + config.pollIntervalMs;
+            if (pacing.minMs > 0)
+                nextActivationMs = clock.nowMs + pacing.minMs;
         }
         void countHandlerOutcome(in Command cmd)
         {
@@ -1214,7 +1250,7 @@ final class JobWorker
                     // for them: the submit path does not retry.
                     if (isDoneOnRetry(e, pending.attempts, pending.command.fenced))
                     {
-                        transport.recordOutcome(null);
+                        transport.recordOutcome(null, false); // no 2xx: auth unconfirmed
                         logDoneOnRetry(logLevel, key, kind, e);
                         ctl.count!"doneOnRetry";
                         // Final, but not a confirmed completion.
@@ -1362,7 +1398,11 @@ final class JobWorker
             const wanted = !stopping && !activating && slots.freeSlots >= threshold
                 && admitsRpc(aimd, RpcKind.activate, slots.inFlight)
                 && !(busy > live && retiring > 0);
-            if (wanted && now >= nextActivationMs) activate();
+            // An auth hold ends at its deadline or as soon as any request of
+            // the client clears the auth window (checked every stopPollMs).
+            if (authHoldUntilMs != 0 && (now >= authHoldUntilMs || transport.authWindowOpen()))
+                authHoldUntilMs = 0;
+            if (wanted && now >= nextActivationMs && authHoldUntilMs == 0) activate();
 
             // Wait for the next event, bounded by the next deadline on the
             // injected clock: idle retirement, a command retry, or the
@@ -1374,7 +1414,7 @@ final class JobWorker
             // `stop` sends no event: look for it now and then (also while
             // idle or backing off), so the worker stops on time.
             if (!stopping) deadline = min(deadline, now + stopPollMs);
-            if (wanted && !activating) deadline = min(deadline, max(now + 1, nextActivationMs));
+            if (wanted && !activating) deadline = min(deadline, max(now + 1, max(nextActivationMs, authHoldUntilMs)));
             const got = deadline == long.max ? events.take(ev) : takeUntil(events, ev, clock, deadline);
             if (got) handle(ev);
         }
@@ -4197,11 +4237,13 @@ unittest
     assert(a[2][1] - a[1][1] < 1_000, format("a success backed off: %s", log));
 }
 
-// A 401 on activation holds the failure streak: it neither grows nor
-// resets it. With a 100 ms base and fixed jitter, the wait after the
-// second 503 is streak two (200 ms); a 401 that grew the streak would
-// make it 400 ms, one that reset it 100 ms. The wait after the 401 itself
-// is not asserted.
+// activate.auth-backoff: a 401 on activation waits the client-wide auth
+// window from the kernel (2000 ms base, no jitter), not the transient
+// backoff (1000 ms with this 100 ms base would be 50-100 ms). The 503
+// after it is the window's probe; the next activation waits out the rest
+// of the window (one probe per window), so it comes ~2000 ms after the
+// probe. The streak hold itself is replayed from poll.json
+// (auth-rejection-holds-transient-streak) in contract_traces.d.
 unittest
 {
     import std.format : format;
@@ -4209,8 +4251,9 @@ unittest
     auto log = scriptedRun(["503", "401", "503", "0"], 0, 0, 4, 0, s, "BALANCED", 100);
     auto a = activations(log);
     assert(a.length >= 4 && a[0][2] == 503 && a[1][2] == 401 && a[2][2] == 503, format("%s", log));
-    const g = a[3][1] - a[2][1];
-    assert(g >= 200 && g < 400, format("401 changed the streak (%d ms): %s", g, log));
+    const g1 = a[2][1] - a[1][1], g2 = a[3][1] - a[2][1];
+    assert(g1 >= 2_000 && g1 < 2_200, format("401 wait not the auth window (%d ms): %s", g1, log));
+    assert(g2 >= 1_900 && g2 < 2_200, format("second probe inside the auth window (%d ms): %s", g2, log));
 }
 
 // Activation backoff gates only activation: jobs already held complete

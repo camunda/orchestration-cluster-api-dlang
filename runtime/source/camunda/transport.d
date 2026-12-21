@@ -11,7 +11,7 @@ import camunda.auth;
 import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
-import camunda.contract : PermitToken;
+import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken;
 import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
@@ -129,6 +129,10 @@ final class Transport
     // job overlap (an old handler outlives its lease); see `jobLease`.
     private JobLease[][string] _leases;
     private ulong _nextLeaseId;
+    // activate.auth-backoff: one 401/403 backoff for the whole client
+    // (camunda.contract.AuthBackoffState), under `_authLock`.
+    private Lock _authLock;
+    private AuthBackoffState _authBackoff;
 
     /// This transport as a value other threads may hold (`spawn` arguments).
     ThreadSafe!Transport threadSafe()
@@ -153,6 +157,8 @@ final class Transport
         _prepLock = new Lock;
         _closeLock = new Lock;
         _leaseLock = new Lock;
+        _authLock = new Lock;
+        _authBackoff = AuthBackoffState.make();
         _prep = Chan!Prepared.make;
         // Programmatic headers win over CAMUNDA_DEFAULT_HEADERS on the same
         // (case-insensitive) name. Validate here too: `options.headers` is a
@@ -776,16 +782,53 @@ final class Transport
     /// Feed the final outcome of a submitted request to the backpressure
     /// state, as the blocking methods do after their retries: `failure` is
     /// the error the caller gave up on, or null for a success.
+    /// `confirmed2xx` is false for a logical success without a 2xx answer
+    /// (a job command done on retry after a 404 / fenced 409): that is
+    /// healthy for backpressure but is no proof the credentials work, so it
+    /// leaves the auth window alone.
     void recordOutcome(Exception failure)
     {
-        if (failure is null) _bp.recordHealthyHint();
+        recordOutcome(failure, true);
+    }
+
+    /// ditto
+    void recordOutcome(Exception failure, bool confirmed2xx)
+    {
+        if (failure is null)
+        {
+            if (confirmed2xx) authStep(AuthEvent.requestOk);
+            _bp.recordHealthyHint();
+        }
         else if (isBackpressureError(failure)) _bp.recordBackpressure();
+    }
+
+    /// Step the client-wide auth backoff (activate.auth-backoff, machine
+    /// `auth`) at `clock.nowMs`: job workers report a 401/403 on
+    /// activation as `rejected` and ask `probe` before activating; any
+    /// successful request clears it for every worker of this client.
+    AuthOutput authStep(AuthEvent event)
+    {
+        // The clock is read under the lock, so timestamps follow the order
+        // of the state transitions (a stale, earlier sample would look like
+        // a clock wrap and admit an extra probe).
+        return _authLock.run({ return _authBackoff.step(event, _clock.nowMs); });
+    }
+
+    /// Whether the client-wide auth window lets a request out now (no
+    /// state change): workers use it to notice a recovery early.
+    bool authWindowOpen()
+    {
+        return _authLock.run({ return _authBackoff.windowOpen(_clock.nowMs); });
     }
 
     private HttpResponse send(ref HttpRequest req)
     {
         auto res = _engine.perform(req);
-        if (res.status >= 200 && res.status < 300) return res;
+        if (res.status >= 200 && res.status < 300)
+        {
+            authStep(AuthEvent.requestOk);
+            return res;
+        }
         throw new ApiException(res.status, res.body_);
     }
 }
@@ -2876,4 +2919,48 @@ unittest
     server.join();
     assert(e !is null, "the dropped activation succeeded");
     assert(n == 1, "activation sent " ~ n.to!string ~ " times, want 1");
+}
+
+// activate.auth-backoff is client-scoped: one worker's 401/403 closes the
+// window for every worker of the client (one probe per window), and any
+// successful request clears it for all of them.
+unittest
+{
+    import camunda.clock : TestClock;
+    auto clock = new TestClock;
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withClock(clock));
+    assert(t.authStep(AuthEvent.probe).probeAllowed);
+    assert(t.authStep(AuthEvent.rejected).waitMs == 2_000);
+    // Another worker of the same client is held for the rest of the window.
+    clock.advance(500);
+    const held = t.authStep(AuthEvent.probe);
+    assert(!held.probeAllowed && held.waitMs == 1_500);
+    // A success on any request reopens it for all.
+    t.recordOutcome(null);
+    assert(t.authStep(AuthEvent.probe).probeAllowed);
+    // The window doubles per rejection in a row.
+    t.authStep(AuthEvent.rejected);
+    assert(t.authStep(AuthEvent.rejected).waitMs == 4_000);
+}
+
+// Only a confirmed 2xx clears the auth window: a logical success without
+// one (a job command done on retry after a 404 / fenced 409) does not.
+// `authWindowOpen` reports the window without taking the probe.
+unittest
+{
+    import camunda.clock : TestClock;
+    auto clock = new TestClock;
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withClock(clock));
+    assert(t.authWindowOpen());
+    t.authStep(AuthEvent.rejected);
+    assert(!t.authWindowOpen());
+    t.recordOutcome(null, false);
+    assert(!t.authWindowOpen());
+    assert(!t.authStep(AuthEvent.probe).probeAllowed);
+    t.recordOutcome(null);
+    assert(t.authWindowOpen());
 }

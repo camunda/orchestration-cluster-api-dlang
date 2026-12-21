@@ -274,6 +274,15 @@ long pickDelayMs(DelayWindow w, double u)
     return off >= span ? w.hiMs : cast(long)(cast(ulong) w.loMs + off);
 }
 
+unittest // PollState honours a poll interval above pollMsLast
+{
+    auto p = PollState.make(900_000);
+    assert(p.step(PollEvent.activateOk, 0).minMs == 900_000);
+    assert(p.step(PollEvent.activateError, 0, ActivateErrorClass.auth).minMs == 900_000);
+    assert(p.step(PollEvent.activateError).minMs == 900_000);
+    assert(!p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 600_000).ready);
+}
+
 unittest // activate.error-backoff windows (poll.json)
 {
     assert(activationErrorBackoff(1, 250) == DelayWindow(1000, 2000));
@@ -1010,7 +1019,10 @@ pure nothrow @nogc:
         PollState p;
         p.errorCapMs = clampInt(errorCapMs, 1, pollMsLast);
         p.errorBaseMs = clampInt(errorBaseMs, 1, p.errorCapMs);
-        p.pollIntervalMs = clampInt(pollIntervalMs, 0, pollMsLast);
+        // The poll interval is the worker's configured floor: honoured above
+        // pollMsLast, as activationErrorBackoff honours it (a 15-minute
+        // floor must not shrink to 10 minutes).
+        p.pollIntervalMs = clampInt(pollIntervalMs, 0, int.max);
         return p;
     }
 
