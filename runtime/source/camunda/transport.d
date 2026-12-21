@@ -782,11 +782,15 @@ final class Transport
     /// Feed the final outcome of a submitted request to the backpressure
     /// state, as the blocking methods do after their retries: `failure` is
     /// the error the caller gave up on, or null for a success.
-    void recordOutcome(Exception failure)
+    /// `confirmed2xx` is false for a logical success without a 2xx answer
+    /// (a job command done on retry after a 404 / fenced 409): that is
+    /// healthy for backpressure but is no proof the credentials work, so it
+    /// leaves the auth window alone.
+    void recordOutcome(Exception failure, bool confirmed2xx = true)
     {
         if (failure is null)
         {
-            authStep(AuthEvent.requestOk);
+            if (confirmed2xx) authStep(AuthEvent.requestOk);
             _bp.recordHealthyHint();
         }
         else if (isBackpressureError(failure)) _bp.recordBackpressure();
@@ -798,8 +802,17 @@ final class Transport
     /// successful request clears it for every worker of this client.
     AuthOutput authStep(AuthEvent event)
     {
-        const now = _clock.nowMs;
-        return _authLock.run({ return _authBackoff.step(event, now); });
+        // The clock is read under the lock, so timestamps follow the order
+        // of the state transitions (a stale, earlier sample would look like
+        // a clock wrap and admit an extra probe).
+        return _authLock.run({ return _authBackoff.step(event, _clock.nowMs); });
+    }
+
+    /// Whether the client-wide auth window lets a request out now (no
+    /// state change): workers use it to notice a recovery early.
+    bool authWindowOpen()
+    {
+        return _authLock.run({ return _authBackoff.windowOpen(_clock.nowMs); });
     }
 
     private HttpResponse send(ref HttpRequest req)
@@ -2924,4 +2937,24 @@ unittest
     // The window doubles per rejection in a row.
     t.authStep(AuthEvent.rejected);
     assert(t.authStep(AuthEvent.rejected).waitMs == 4_000);
+}
+
+// Only a confirmed 2xx clears the auth window: a logical success without
+// one (a job command done on retry after a 404 / fenced 409) does not.
+// `authWindowOpen` reports the window without taking the probe.
+unittest
+{
+    import camunda.clock : TestClock;
+    auto clock = new TestClock;
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withClock(clock));
+    assert(t.authWindowOpen());
+    t.authStep(AuthEvent.rejected);
+    assert(!t.authWindowOpen());
+    t.recordOutcome(null, false);
+    assert(!t.authWindowOpen());
+    assert(!t.authStep(AuthEvent.probe).probeAllowed);
+    t.recordOutcome(null);
+    assert(t.authWindowOpen());
 }

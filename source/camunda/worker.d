@@ -934,6 +934,7 @@ final class JobWorker
         int busy;  // handed to a handler that has not returned yet
         bool activating;
         long nextActivationMs; // no activation before this (backoff, poll interval)
+        long authHoldUntilMs; // client auth window closed until this (0: none)
         // activate.error-backoff / activate.auth-backoff: the poll machine
         // paces this worker; the client-wide auth machine lives on the
         // transport (`Transport.authStep`).
@@ -1039,9 +1040,14 @@ final class JobWorker
             const cls = classifyActivateError(activationFailureStatus(e));
             const o = poll.step(PollEvent.activateError, 0, cls);
             long delay = pickDelayMs(DelayWindow(o.minMs, o.maxMs), activationJitter());
-            if (cls == ActivateErrorClass.auth)
-                delay = max(delay, transport.authStep(AuthEvent.rejected).waitMs);
             const now = clock.nowMs;
+            // The auth hold is kept apart from poll pacing: another
+            // request's success clears it early (see the main loop).
+            if (cls == ActivateErrorClass.auth)
+            {
+                const w = transport.authStep(AuthEvent.rejected).waitMs;
+                authHoldUntilMs = w > long.max - now ? long.max : now + w;
+            }
             nextActivationMs = delay > long.max - now ? long.max : now + delay;
         }
         void activate()
@@ -1051,7 +1057,7 @@ final class JobWorker
             const gate = transport.authStep(AuthEvent.probe);
             if (!gate.probeAllowed)
             {
-                nextActivationMs = clock.nowMs + max(1, gate.waitMs);
+                authHoldUntilMs = clock.nowMs + max(1, gate.waitMs);
                 return;
             }
             try
@@ -1234,7 +1240,7 @@ final class JobWorker
                     // for them: the submit path does not retry.
                     if (isDoneOnRetry(e, pending.attempts, pending.command.fenced))
                     {
-                        transport.recordOutcome(null);
+                        transport.recordOutcome(null, false); // no 2xx: auth unconfirmed
                         logDoneOnRetry(logLevel, key, kind, e);
                         ctl.count!"doneOnRetry";
                         // Final, but not a confirmed completion.
@@ -1382,7 +1388,11 @@ final class JobWorker
             const wanted = !stopping && !activating && slots.freeSlots >= threshold
                 && admitsRpc(aimd, RpcKind.activate, slots.inFlight)
                 && !(busy > live && retiring > 0);
-            if (wanted && now >= nextActivationMs) activate();
+            // An auth hold ends at its deadline or as soon as any request of
+            // the client clears the auth window (checked every stopPollMs).
+            if (authHoldUntilMs != 0 && (now >= authHoldUntilMs || transport.authWindowOpen()))
+                authHoldUntilMs = 0;
+            if (wanted && now >= nextActivationMs && authHoldUntilMs == 0) activate();
 
             // Wait for the next event, bounded by the next deadline on the
             // injected clock: idle retirement, a command retry, or the
@@ -1394,7 +1404,7 @@ final class JobWorker
             // `stop` sends no event: look for it now and then (also while
             // idle or backing off), so the worker stops on time.
             if (!stopping) deadline = min(deadline, now + stopPollMs);
-            if (wanted && !activating) deadline = min(deadline, max(now + 1, nextActivationMs));
+            if (wanted && !activating) deadline = min(deadline, max(now + 1, max(nextActivationMs, authHoldUntilMs)));
             const got = deadline == long.max ? events.take(ev) : takeUntil(events, ev, clock, deadline);
             if (got) handle(ev);
         }
