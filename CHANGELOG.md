@@ -1,3 +1,10 @@
+# [11.0.0-alpha.57](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.56...v11.0.0-alpha.57) (2026-12-21)
+
+
+### Bug Fixes
+
+* **worker:** take the 401/403 activation wait from the kernel auth/poll machines ([#194](https://github.com/camunda/orchestration-cluster-api-dlang/issues/194)) ([8a46ff6](https://github.com/camunda/orchestration-cluster-api-dlang/commit/8a46ff650b752bc213697f753be8fabde9b97889)), closes [#193](https://github.com/camunda/orchestration-cluster-api-dlang/issues/193)
+
 # [11.0.0-alpha.56](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.55...v11.0.0-alpha.56) (2026-12-20)
 
 
