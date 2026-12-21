@@ -786,7 +786,13 @@ final class Transport
     /// (a job command done on retry after a 404 / fenced 409): that is
     /// healthy for backpressure but is no proof the credentials work, so it
     /// leaves the auth window alone.
-    void recordOutcome(Exception failure, bool confirmed2xx = true)
+    void recordOutcome(Exception failure)
+    {
+        recordOutcome(failure, true);
+    }
+
+    /// ditto
+    void recordOutcome(Exception failure, bool confirmed2xx)
     {
         if (failure is null)
         {
