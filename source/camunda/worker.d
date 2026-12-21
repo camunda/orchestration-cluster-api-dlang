@@ -1076,16 +1076,26 @@ final class JobWorker
         {
             activating = false;
             JSONValue[] jobs;
+            typeof(transport.checked(r)) res;
+            try res = transport.checked(r);
+            catch (Exception e)
+            {
+                transport.recordOutcome(e); // activations are not retried
+                activationFailed(e);
+                return;
+            }
             try
             {
-                auto payload = parseJSON(transport.checked(r).body_);
+                auto payload = parseJSON(res.body_);
                 if (payload.type == JSONType.object)
                     if (auto p = "jobs" in payload)
                         if (p.type == JSONType.array) jobs = p.arrayNoRef;
             }
             catch (Exception e)
             {
-                transport.recordOutcome(e); // activations are not retried
+                // A 2xx proves the credentials even when its body is bad:
+                // clear the auth window once, without a healthy hint.
+                transport.authStep(AuthEvent.requestOk);
                 activationFailed(e);
                 return;
             }
