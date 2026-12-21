@@ -16754,6 +16754,15 @@ struct ElementInstanceWaitStateResult
         return this;
     }
 
+    /// The date when the element instance entered this wait state. Can be null for wait states that were created before this property was introduced.
+    bool has_startDate() const { return jsonHas(raw, "startDate"); }
+    string startDate() const { return jsonGetString(raw, "startDate"); }
+    ref ElementInstanceWaitStateResult startDate(string value) return
+    {
+        jsonSet(raw, "startDate", JSONValue(value));
+        return this;
+    }
+
 }
 /// Alias of `AuditLogEntityTypeEnum`.
 alias EntityTypeExactMatch = AuditLogEntityTypeEnum;
