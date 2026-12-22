@@ -568,10 +568,16 @@ final class Transport
                 }
                 import camunda.retry : sendHookMissingReason;
                 const hookReason = sendHookMissingReason(e);
-                jobCommandLog(_config.logLevel, LogLevel.warn, hookReason is null
-                    ? unknownOutcomeMessage(key, kind, attempt - 1)
-                    : unknownOutcomeMessage(key, kind, attempt - 1, hookReason));
-                noteJobCommandFailure(last, key, true);
+                // Only an earlier unknown outcome makes this one unknown: a
+                // retry after known failures (429/503, pool rejections) that
+                // was not sent leaves the command definitely unapplied.
+                if (unknownSeen)
+                    jobCommandLog(_config.logLevel, LogLevel.warn, hookReason is null
+                        ? unknownOutcomeMessage(key, kind, attempt - 1)
+                        : unknownOutcomeMessage(key, kind, attempt - 1, hookReason));
+                else if (hookReason !is null)
+                    jobCommandLog(_config.logLevel, LogLevel.warn, hookReason);
+                noteJobCommandFailure(last, key, unknownSeen);
                 throw last;
             }
             catch (Exception e)
@@ -3965,8 +3971,15 @@ unittest
     import std.conv : to;
     import std.exception : collectException;
     import std.format : format;
+    import camunda.http : sendHookMode, SendHookMode;
+    import core.atomic : atomicLoad, atomicStore;
     foreach (scenario; ["admitted", "deadline", "ordinary", "late"])
     {
+        // The admitted retry has a latest send time: emulate the pre-send
+        // hook so it goes out on libcurl 7.68-7.79 too.
+        const savedHookMode = atomicLoad(sendHookMode);
+        if (scenario == "admitted") atomicStore(sendHookMode, cast(int) SendHookMode.emulated);
+        scope (exit) atomicStore(sendHookMode, savedHookMode);
         auto port = Chan!int.make;
         auto count = Chan!int.make;
         auto quit = Chan!int.make;

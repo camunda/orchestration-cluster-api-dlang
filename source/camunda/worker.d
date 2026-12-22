@@ -1295,7 +1295,11 @@ final class JobWorker
                     Exception e = caught;
                     // A pool retry that could not go out before the lease
                     // deadline was never sent: report the rejection.
-                    if (cast(SendDeadlineException) e && pending.poolRejections > 0 && pending.attempts == 1)
+                    // A missing pre-send hook (libcurl < 7.80) is permanent:
+                    // let it end normally with its upgrade diagnostic.
+                    import camunda.retry : sendHookMissingReason;
+                    if (cast(SendDeadlineException) e && pending.poolRejections > 0 && pending.attempts == 1
+                        && sendHookMissingReason(e) is null)
                         e = new PoolRejectedException("transport pool full: the lease deadline passed before the retry could be sent");
                     if (cast(PoolRejectedException) e)
                     {
@@ -3408,6 +3412,13 @@ unittest
 unittest
 {
     import std.format : format;
+    import camunda.http : sendHookMode, SendHookMode;
+    import core.atomic : atomicLoad, atomicStore;
+    // The retries have a latest send time: emulate the pre-send hook so
+    // they go out on libcurl 7.68-7.79 too.
+    const savedHookMode = atomicLoad(sendHookMode);
+    atomicStore(sendHookMode, cast(int) SendHookMode.emulated);
+    scope (exit) atomicStore(sendHookMode, savedHookMode);
     poolRejectSubmits = 2;
     scope (exit) poolRejectSubmits = 0;
     WorkerStats s;
