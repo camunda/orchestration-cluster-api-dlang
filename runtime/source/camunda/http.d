@@ -485,6 +485,9 @@ struct HttpResult
     /// credential rejection (`AuthException.outage`). Appended last so
     /// positional `HttpResult` literals keep their meaning.
     bool authOutage;
+    /// With `authError`: the token endpoint answered 2xx with an unusable
+    /// body (`AuthException.malformed`). Appended last, as `authOutage`.
+    bool authMalformed;
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
@@ -498,6 +501,7 @@ struct HttpResult
             auto a = new AuthException(error.startsWith(authPrefix) ? error[authPrefix.length .. $] : error);
             a.closing = authClosing;
             a.outage = authOutage;
+            a.malformed = authMalformed;
             throw a;
         }
         if (abandoned) throw new RequestAbandonedException(error);
