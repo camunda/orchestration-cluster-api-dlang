@@ -562,7 +562,13 @@ final class Transport
                 {
                     // Only pool rejections so far: the lease bound passed
                     // before the pool retry could go out. Nothing was sent.
-                    Exception first = lastRejection !is null ? lastRejection : e;
+                    // A missing pre-send hook is permanent: keep its
+                    // diagnostic rather than report pool exhaustion.
+                    import camunda.retry : sendHookMissingReason;
+                    const missing = sendHookMissingReason(e);
+                    if (missing !is null)
+                        jobCommandLog(_config.logLevel, LogLevel.warn, missing);
+                    Exception first = missing is null && lastRejection !is null ? lastRejection : e;
                     noteJobCommandFailure(first, key, false);
                     throw first;
                 }
@@ -3973,12 +3979,14 @@ unittest
     import std.format : format;
     import camunda.http : sendHookMode, SendHookMode;
     import core.atomic : atomicLoad, atomicStore;
-    foreach (scenario; ["admitted", "deadline", "ordinary", "late"])
+    foreach (scenario; ["admitted", "deadline", "ordinary", "late", "missing"])
     {
         // The admitted retry has a latest send time: emulate the pre-send
         // hook so it goes out on libcurl 7.68-7.79 too.
         const savedHookMode = atomicLoad(sendHookMode);
         if (scenario == "admitted") atomicStore(sendHookMode, cast(int) SendHookMode.emulated);
+        // libcurl < 7.80 without emulation: no pre-send hook at all.
+        if (scenario == "missing") atomicStore(sendHookMode, cast(int) SendHookMode.missing);
         scope (exit) atomicStore(sendHookMode, savedHookMode);
         auto port = Chan!int.make;
         auto count = Chan!int.make;
@@ -4008,6 +4016,7 @@ unittest
         int tries;
         afterAuthHook = (string) {
             if (++tries == 3 && scenario == "admitted") t._pool.holdSlotForTest(false);
+            if (tries == 2 && scenario == "missing") t._pool.holdSlotForTest(false);
             // Slow authentication carries the pool retry past the lease.
             if (tries == 2 && scenario == "late")
             {
@@ -4047,6 +4056,18 @@ unittest
             assert(cast(PoolRejectedException) err !is null, err is null ? "no error" : err.msg);
             assert(isJobCommandFailureFor(err, "1"));
             assert(tries == 2 && sent == 0, format("%s tries, %s sent", tries, sent));
+            break;
+        case "missing":
+            // The retry cannot carry its send deadline without the hook:
+            // the missing-hook error, not the pool rejection, is reported.
+            {
+                import camunda.retry : sendHookMissingReason;
+                auto sde = cast(SendDeadlineException) err;
+                assert(sde !is null, err is null ? "no error" : typeid(err).name ~ ": " ~ err.msg);
+                assert(sendHookMissingReason(sde) !is null, sde.msg);
+                assert(isJobCommandFailureFor(err, "1"));
+                assert(tries == 2 && sent == 0, format("%s tries, %s sent", tries, sent));
+            }
             break;
         case "ordinary":
             assert(cast(PoolRejectedException) err !is null, err is null ? "no error" : err.msg);
