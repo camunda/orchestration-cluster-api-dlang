@@ -270,6 +270,9 @@ final class AdmissionPool
     private shared bool _wake;
     // The reaper thread (running, or the last one), under `_threadLock`.
     private Lock _threadLock;
+    // Serialises `close`, so a concurrent caller waits for the reaper join
+    // in progress instead of returning while the reaper still runs.
+    private Lock _closeLock;
     private JoinHandle _reaper;
     private size_t _exitStop;
 
@@ -285,6 +288,7 @@ final class AdmissionPool
         _maxWaitMs = config.httpPoolMaxWaitMs;
         _qlock = new Lock;
         _threadLock = new Lock;
+        _closeLock = new Lock;
         // The engine closes every idle cached socket when it drops its
         // cache: count them closed, so the next admission never reuses one.
         auto self = this;
@@ -750,8 +754,14 @@ final class AdmissionPool
     }
 
     /// Refuse new calls, end the queued ones (the engine is closed), and
-    /// join the reaper. Idempotent.
+    /// join the reaper. Idempotent and thread-safe: every caller returns
+    /// only once the reaper has stopped.
     void close()
+    {
+        _closeLock.run({ closeLocked(); });
+    }
+
+    private void closeLocked()
     {
         import core.atomic : atomicStore;
         Waiter[] ended;

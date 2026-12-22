@@ -832,6 +832,12 @@ final class HttpEngine
         }
         else
         {
+            // The last I/O thread may still be retiring (`detach` or
+            // `crashed`): it notifies the cache-dropped callbacks, which
+            // take `lock`, after giving up the engine. So join it only
+            // after `lock` is released, never under it.
+            JoinHandle retired;
+            scope (exit) retired.join(false);
             lock.run({
                 if (closed)
                 {
@@ -843,10 +849,7 @@ final class HttpEngine
                 {
                     import camunda.curlio : ioLoop;
                     running = true;
-                    // The last I/O thread gave up the engine (`detach` or
-                    // `crashed`) and takes no lock after that, so this
-                    // join only waits for it to return.
-                    io.join(false);
+                    retired = io;
                     io = spawnBackground(&ioLoop, threadSafe);
                     stopThreadsAtExit();
                 }
