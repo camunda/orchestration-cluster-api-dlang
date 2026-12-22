@@ -1,3 +1,10 @@
+# [11.0.0-alpha.59](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.58...v11.0.0-alpha.59) (2026-12-22)
+
+
+### Bug Fixes
+
+* **http:** classify malformed token responses distinctly from outages ([#202](https://github.com/camunda/orchestration-cluster-api-dlang/issues/202)) ([1b1efd6](https://github.com/camunda/orchestration-cluster-api-dlang/commit/1b1efd695ac7c1a90f4959514903c698de272362)), closes [#180](https://github.com/camunda/orchestration-cluster-api-dlang/issues/180)
+
 # [11.0.0-alpha.58](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.57...v11.0.0-alpha.58) (2026-12-21)
 
 
