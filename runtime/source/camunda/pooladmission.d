@@ -2416,3 +2416,81 @@ unittest
     pool.close(); // takes over the pending shutdown and joins the reaper
     assert(pool._closedSignal.get == CloseState.done);
 }
+
+// #224: a FAIL_FAST rejection of the submitted call itself is never
+// delivered on the submitting thread (the sink is caller code and may wait
+// for a lock the submitter holds): it goes through asynchronous delivery.
+unittest
+{
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_OVERFLOW": "FAIL_FAST"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    const held = pool.admit();
+    auto ch = Chan!HttpResult.make;
+    auto sink = new OnThread(ch);
+    auto a = discard();
+    tlsSubmitting = true;
+    pool.submit(a, ThreadSafe!HttpSink.assumeThreadSafe(sink), 1); // a channel is thread-safe
+    tlsSubmitting = false;
+    HttpResult r;
+    assert(ch.takeFor(r, 5_000) && r.tag == 1 && r.poolRejected, "no pool rejection: " ~ r.error);
+    assert(!sink.deliveredInSubmit, "a pool rejection was delivered on the submitting thread");
+    HttpResult none;
+    pool.release(held, none);
+}
+
+// #224: a timeout callback runs on the reaper, which `close` joins. If it
+// calls `close` while another thread is already closing (and joining that
+// reaper), the nested call returns at once and the first `close` completes.
+version (unittest) private void closeOnThread(ThreadSafe!AdmissionPool p, Chan!int done)
+{
+    p.get.close();
+    done.put(1);
+}
+
+unittest
+{
+    import camunda.safeio : sleepMs, spawnBackground;
+    static final class CloseWhileClosing : HttpSink
+    {
+        ThreadSafe!AdmissionPool p;
+        Chan!int entered, returned;
+        this(ThreadSafe!AdmissionPool p, Chan!int e, Chan!int r) { this.p = p; entered = e; returned = r; }
+        override void deliver(HttpResult r)
+        {
+            auto q = p.get;
+            entered.put(1);
+            const until = monoNowMs + 10_000;
+            while (!q._closeLock.run({ return q._closeStarted; }) && monoNowMs < until) sleepMs(1);
+            q.close();
+            returned.put(1);
+        }
+    }
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    const held = pool.admit();
+    auto entered = Chan!int.make;
+    auto returned = Chan!int.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new CloseWhileClosing(pool.threadSafe, entered, returned)); // fields fixed
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 50; // times out in the queue: delivered by the reaper
+    pool.submit(a, sink, 1);
+    int v;
+    assert(entered.takeFor(v, 10_000), "the timeout was not delivered");
+    auto done = Chan!int.make;
+    auto h = spawnBackground(&closeOnThread, pool.threadSafe, done);
+    assert(returned.takeFor(v, 10_000), "close from a timeout callback did not return during a close");
+    assert(done.takeFor(v, 10_000), "close deadlocked on a timeout callback that calls close");
+    h.join(false);
+    assert(pool._closedSignal.get == CloseState.done);
+    HttpResult none;
+    pool.release(held, none);
+}
