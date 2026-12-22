@@ -3981,6 +3981,9 @@ unittest
     import core.atomic : atomicLoad, atomicStore;
     foreach (scenario; ["admitted", "deadline", "ordinary", "late", "missing"])
     {
+        // WinHTTP ignores the libcurl-only hook mode and always honours a
+        // send deadline, so the missing-hook scenario does not apply there.
+        version (Windows) if (scenario == "missing") continue;
         // The admitted retry has a latest send time: emulate the pre-send
         // hook so it goes out on libcurl 7.68-7.79 too.
         const savedHookMode = atomicLoad(sendHookMode);
