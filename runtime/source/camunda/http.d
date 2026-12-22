@@ -828,31 +828,53 @@ final class HttpEngine
                     refused = true;
                     return;
                 }
+                // Start any thread before the request is published: if a
+                // start throws, nothing is queued, so no thread can still
+                // send the request (and release its pool slot) after the
+                // caller has been told it failed (#199). The threads take
+                // `lock` before they look at the queue, so none misses it.
                 if (s.req.longPoll)
                 {
-                    pollQueue.put(s);
-                    if (++pollWaiting > pollIdle)
+                    if (pollWaiting + 1 > pollIdle)
                     {
                         pollThreads++;
-                        startThread(&poolLoop, true);
+                        try startThread(&poolLoop, true);
+                        catch (Exception e)
+                        {
+                            pollThreads--;
+                            throw e;
+                        }
                     }
+                    pollWaiting++;
+                    pollQueue.put(s);
                 }
                 else
                 {
-                    s.id = ++nextId;
-                    live[s.id] = true;
-                    pending ~= s;
                     if (!reaping)
                     {
                         reaping = true;
-                        startThread(&reapLoop);
+                        try startThread(&reapLoop);
+                        catch (Exception e)
+                        {
+                            reaping = false;
+                            throw e;
+                        }
                     }
-                    queue.put(s);
-                    if (++waiting > idle && threads < maxConns)
+                    if (waiting + 1 > idle && threads < maxConns)
                     {
                         threads++;
-                        startThread(&poolLoop, false);
+                        try startThread(&poolLoop, false);
+                        catch (Exception e)
+                        {
+                            threads--;
+                            throw e;
+                        }
                     }
+                    s.id = ++nextId;
+                    live[s.id] = true;
+                    pending ~= s;
+                    waiting++;
+                    queue.put(s);
                 }
             });
         }

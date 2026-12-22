@@ -393,6 +393,25 @@ final class AdmissionPool
         return f;
     }
 
+    /// `preSend` with the cancellation hook run first and the clock sampled
+    /// after it, so a slow hook can never let a stale `now` pass a deadline
+    /// that expired while it ran. `now` is that sample, for the remaining
+    /// engine timeout.
+    private static HttpResult preSendNow(out long now, long startMs, long budgetMs, long sendBeforeMonoMs,
+        RetryCancellation cancel)
+    {
+        const cancelled = isCancelled(cancel);
+        now = monoNowMs;
+        if (cancelled)
+        {
+            HttpResult f;
+            f.notSent = true;
+            f.error = cancelledMessage;
+            return f;
+        }
+        return preSend(now, startMs, budgetMs, sendBeforeMonoMs, null);
+    }
+
     /// Admit a call on this thread (`Pool_Acquire`): at once under the cap;
     /// over it, FAIL_FAST raises and BLOCK waits on this thread until a slot
     /// frees, raising `BackpressureException` (status 0, nothing sent) once
@@ -688,8 +707,8 @@ final class AdmissionPool
             }
             // Recheck the original deadlines and cancellation now: earlier
             // actions (callbacks) may have run since admission.
-            const now = monoNowMs;
-            auto late = preSend(now, a.w.startMs, a.w.budgetMs, a.w.req.sendBeforeMonoMs, hooks ? a.w.cancel : null);
+            long now;
+            auto late = preSendNow(now, a.w.startMs, a.w.budgetMs, a.w.req.sendBeforeMonoMs, hooks ? a.w.cancel : null);
             if (late.error.length)
             {
                 release(a.slot, late);
@@ -756,6 +775,35 @@ final class AdmissionPool
         if (startReaper) spawnReaper();
     }
 
+    /// The reaper thread could not start: nothing would expire, recheck or
+    /// send what is queued, so end it all now. Clears `_reaping` and
+    /// detaches the waiters and deferred calls under `_qlock` (so no later
+    /// release can still admit them), then releases the deferred calls'
+    /// slots and delivers one failure per call outside the locks.
+    private void reaperFailed(string why)
+    {
+        Waiter[] ended;
+        Action[] deferred;
+        _qlock.run({
+            _reaping = false;
+            ended = _waiters;
+            _waiters = null;
+            deferred = _deferred;
+            _deferred = null;
+        });
+        HttpResult r;
+        r.error = why;
+        r.configError = true;
+        r.notSent = true;
+        foreach (ref a; deferred)
+        {
+            scope (exit) _qlock.run({ _handing--; });
+            release(a.slot, r);
+            deliverQuietly(a.w, r);
+        }
+        foreach (ref w; ended) deliverQuietly(w, r);
+    }
+
     /// Admitted calls the reaper sends after rechecking their cancellation
     /// (under `_qlock`).
     private Action[] _deferred;
@@ -786,7 +834,12 @@ final class AdmissionPool
             // The last reaper gave up under `_qlock` and takes no lock after
             // that, so this only waits for it to return.
             _reaper.join(false);
-            _reaper = spawnBackground(&reapLoop, threadSafe);
+            try _reaper = spawnBackground(&reapLoop, threadSafe);
+            catch (Exception e)
+            {
+                reaperFailed(e.msg);
+                return;
+            }
             if (_exitStop == 0)
             {
                 // Stop it at runtime exit unless the pool is closed first.
@@ -936,8 +989,8 @@ final class AdmissionPool
         const start = monoNowMs;
         const budget = req.timeoutMs > 0 ? req.timeoutMs : long.max;
         const slot = admit(budget, req.sendBeforeMonoMs, cancel);
-        const now = monoNowMs;
-        auto late = preSend(now, start, budget, req.sendBeforeMonoMs, cancel);
+        long now;
+        auto late = preSendNow(now, start, budget, req.sendBeforeMonoMs, cancel);
         if (late.error.length)
         {
             release(slot, late);
@@ -1383,6 +1436,25 @@ unittest
         override bool retryCancelled() { throw new Exception("x"); }
     }
     assert(AdmissionPool.preSend(10, 0, 80, 50, new Throws).notSent);
+}
+
+// Review (#199): a cancellation hook that returns false only after the send
+// deadline (or the request budget) has passed must not let the call go on a
+// clock sample taken before the hook ran.
+unittest
+{
+    import camunda.safeio : monoNowMs, sleepMs;
+    static final class Slow : RetryCancellation
+    {
+        override bool retryCancelled() { sleepMs(40); return false; }
+    }
+    long now;
+    const start = monoNowMs;
+    auto s = AdmissionPool.preSendNow(now, start, long.max, start + 20, new Slow);
+    assert(s.notSent && s.error == AdmissionPool.sendBeforeMessage);
+    assert(now >= start + 20);
+    auto b = AdmissionPool.preSendNow(now, monoNowMs, 20, long.max, new Slow);
+    assert(b.error.length && b.stage == SendStage.notSent);
 }
 
 // Review (#199): a deferred call whose cancellation hook is still running
