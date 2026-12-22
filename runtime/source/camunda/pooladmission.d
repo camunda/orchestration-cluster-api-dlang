@@ -27,6 +27,21 @@ class AdmissionCancelledException : CamundaException
 
 /// Whether `cancel` is set and reports cancelled (a throwing hook counts
 /// as cancelled: fail closed).
+// Per thread (module-level variables are thread-local in D): the pool whose
+// reaper this thread is, and the objects whose first `close` this thread is
+// running. A `close` called on such a thread while that close is in progress
+// returns at once instead of waiting for itself.
+private Object reaperOf;
+package Object[] closingHere;
+
+/// `xs` without its first occurrence of `x`.
+package Object[] removeOne(Object[] xs, Object x)
+{
+    foreach (i, o; xs)
+        if (o is x) return xs[0 .. i] ~ xs[i + 1 .. $];
+    return xs;
+}
+
 private bool isCancelled(RetryCancellation cancel)
 {
     if (cancel is null) return false;
@@ -327,6 +342,10 @@ final class AdmissionPool
     // Serialises `close`, so a concurrent caller waits for the reaper join
     // in progress instead of returning while the reaper still runs.
     private Lock _closeLock;
+    /// Set (under `_closeLock`) by the first `close`.
+    private bool _closeStarted;
+    /// Set once the first `close` has finished; later callers wait for it.
+    private shared Locked!bool _closedSignal;
     private JoinHandle _reaper;
     private size_t _exitStop;
 
@@ -347,6 +366,7 @@ final class AdmissionPool
         _qlock = new Lock;
         _threadLock = new Lock;
         _closeLock = new Lock;
+        _closedSignal = new shared Locked!bool(false);
         // The engine closes every idle cached socket when it drops its
         // cache: count them closed, so the next admission never reuses one.
         auto self = this;
@@ -1012,6 +1032,7 @@ final class AdmissionPool
     {
         import core.atomic : atomicLoad, atomicStore;
         auto q = self.get;
+        reaperOf = q;
         for (;;)
         {
             Action[] actions;
@@ -1102,12 +1123,54 @@ final class AdmissionPool
     private size_t _handing;
 
     /// Refuse new calls, end the queued ones (the engine is closed), and
-    /// join the reaper. Idempotent and thread-safe: every caller returns
-    /// only once the reaper has stopped.
+    /// join the reaper. Idempotent and thread-safe.
+    ///
+    /// `close` never holds `_closeLock` while it joins a thread or runs a
+    /// caller callback: under the lock it only marks the pool closing and
+    /// takes the reaper to join; it stops, joins and delivers after
+    /// releasing it. A concurrent `close` waits until the first one has
+    /// finished, except when it is called from this pool's reaper (the
+    /// thread being joined) or re-entrantly from the closing thread (a
+    /// sink the closer runs): then it returns at once.
     void close()
     {
         stopAdmission();
-        _closeLock.run({ closeLocked(); });
+        bool first;
+        JoinHandle h;
+        size_t exitStop;
+        _closeLock.run({
+            first = !_closeStarted;
+            _closeStarted = true;
+        });
+        if (!first)
+        {
+            if (onCloseThread) return;
+            _closedSignal.await((ref const bool b) => b, (ref bool b) {});
+            return;
+        }
+        closingHere ~= cast(Object) this;
+        scope (exit) closingHere = removeOne(closingHere, cast(Object) this);
+        scope (exit) _closedSignal.update((ref bool b) { b = true; });
+        // A hand-off that won against `close` finishes before `close`
+        // returns, so the engine is closed only after it has the call.
+        import camunda.safeio : sleepMs;
+        while (_qlock.run({ return _sending; }) > 0) sleepMs(1);
+        _threadLock.run({
+            h = _reaper;
+            _reaper = JoinHandle.init;
+            exitStop = _exitStop;
+            _exitStop = 0;
+        });
+        scope (exit) cancelStopAtExit(exitStop);
+        h.join(false);
+    }
+
+    /// Whether the calling thread is one `close` joins (this pool's reaper)
+    /// or the thread running this pool's first `close`.
+    bool onCloseThread() const
+    {
+        foreach (o; closingHere) if (o is cast(const Object) this) return true;
+        return reaperOf is cast(const Object) this;
     }
 
     /// The first half of `close`: refuse new calls and end the queued and
@@ -1137,24 +1200,6 @@ final class AdmissionPool
         pool.update((ref TransportPoolState p) {}); // wake the reaper
         endAll(deferred, closedResult());
         foreach (ref w; ended) deliverQuietly(w, closedResult());
-    }
-
-    private void closeLocked()
-    {
-        // A hand-off that won against `close` finishes before `close`
-        // returns, so the engine is closed only after it has the call.
-        import camunda.safeio : sleepMs;
-        while (_qlock.run({ return _sending; }) > 0) sleepMs(1);
-        JoinHandle h;
-        size_t exitStop;
-        _threadLock.run({
-            h = _reaper;
-            _reaper = JoinHandle.init;
-            exitStop = _exitStop;
-            _exitStop = 0;
-        });
-        scope (exit) cancelStopAtExit(exitStop);
-        h.join(false);
     }
 
     /// Admit, submit and wait on this thread for a synchronous call; the
