@@ -3975,7 +3975,13 @@ unittest
     t.requestJson("GET", "/topology", JSONValue.init, null); // ordinary socket, now idle
     auto done = Chan!int.make;
     auto poll = spawn(&activateOnce, t.threadSafe, done);
-    sleepMs(100); // the long poll is in flight
+    // Wait until the long poll holds its socket (the server holds the answer
+    // 400 ms), so the ordinary call below overlaps it.
+    foreach (_; 0 .. 500)
+    {
+        if (t._engine.pooledSocketsOpen(true) == 1) break;
+        sleepMs(10);
+    }
     const longPollSockets = t._engine.pooledSocketsOpen(true);
     t.requestJson("GET", "/topology", JSONValue.init, null);
     int ok;

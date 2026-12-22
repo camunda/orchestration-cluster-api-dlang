@@ -74,10 +74,20 @@ private final class PoolSockets
     /// under the cap, socket not opened yet): counted against `cap` so
     /// concurrent fresh transfers cannot all pass on the same `live`.
     int pending;
+    /// Origin (scheme://host:port) of the sockets open in this pool, set by
+    /// the first one; `mixedOrigins` once a socket opened for another. An
+    /// idle socket only counts as reusable for a request to that origin.
+    string origin;
+    bool mixedOrigins;
 
     void changed(int delta) nothrow
     {
         live += delta;
+        if (live <= 0)
+        {
+            origin = null;
+            mixedOrigins = false;
+        }
         engine.socketsChanged(longPoll, delta);
     }
 }
@@ -140,6 +150,25 @@ private final class Transfer
     PoolSockets pool;
     /// It holds one of `pool.pending` until its socket opens or it ends.
     bool pendingOpen;
+    /// The request's origin (`urlOrigin`), for the pool's reuse check.
+    string origin;
+}
+
+/// The scheme://authority prefix of `url` (connections are only reused
+/// within one origin).
+private string urlOrigin(string url) nothrow @nogc
+{
+    size_t i = 0;
+    foreach (k; 0 .. url.length)
+        if (k + 3 <= url.length && url[k .. k + 3] == "://") { i = k + 3; break; }
+    while (i < url.length && url[i] != '/' && url[i] != '?' && url[i] != '#') i++;
+    return url[0 .. i];
+}
+
+unittest
+{
+    assert(urlOrigin("http://127.0.0.1:8080/v2/x?y") == "http://127.0.0.1:8080");
+    assert(urlOrigin("https://h") == "https://h");
 }
 
 /// Give back `t`'s pending-open reservation, if it holds one.
@@ -157,7 +186,11 @@ private void dropPending(Transfer t) nothrow @nogc
 /// Otherwise it reserves one of those (`pending`).
 private bool mustForbidReuse(PoolSockets pool, Transfer t, bool fresh) nothrow @nogc
 {
-    if (!fresh && pool.live - pool.active > 0) return false; // an idle one to reuse
+    // An idle socket is only reusable for a request to the same origin; with
+    // sockets to several origins the idle one may be for another (fail closed).
+    if (!fresh && pool.live - pool.active > 0 && !pool.mixedOrigins
+        && pool.origin.length && pool.origin == t.origin)
+        return false;
     if (pool.live + pool.pending >= pool.cap) return true;
     pool.pending++;
     t.pendingOpen = true;
@@ -187,6 +220,25 @@ unittest
     assert(mustForbidReuse(pool, c, false));
 }
 
+unittest
+{
+    // Cap 1, one idle socket to origin A: a non-fresh request to origin B
+    // cannot reuse it, so it must not cache the socket it opens.
+    auto pool = new PoolSockets;
+    pool.cap = 1;
+    pool.live = 1;
+    pool.origin = "http://127.0.0.1:1";
+    auto a = new Transfer, b = new Transfer;
+    a.pool = b.pool = pool;
+    a.origin = "http://127.0.0.1:1";
+    b.origin = "http://127.0.0.1:2";
+    assert(!mustForbidReuse(pool, a, false)); // same origin: reuse
+    assert(mustForbidReuse(pool, b, false));  // other origin: cap reached
+    // Sockets to several origins: no idle socket is assumed reusable.
+    pool.mixedOrigins = true;
+    assert(mustForbidReuse(pool, a, false));
+}
+
 /// `struct curl_sockaddr`: the address libcurl wants a socket for.
 private struct CurlSockAddr
 {
@@ -210,6 +262,8 @@ private extern (C) int onOpenSocket(void* data, int purpose, CurlSockAddr* addre
     {
         dropPending(t);
         t.pool.changed(1);
+        if (!t.pool.origin.length) t.pool.origin = t.origin;
+        else if (t.pool.origin != t.origin) t.pool.mixedOrigins = true;
     }
     return fd; // -1 is CURL_SOCKET_BAD: libcurl reports the failure
 }
@@ -361,6 +415,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
             t.sub = w;
             t.sub.req.timeoutMs = left;
             if (w.req.pooled) t.pool = pools[w.req.longPoll ? 1 : 0];
+            t.origin = urlOrigin(w.req.url);
             HttpResult failed;
             if (!start(multi, t, spare, failed))
             {
