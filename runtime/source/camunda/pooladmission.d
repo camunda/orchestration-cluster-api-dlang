@@ -794,7 +794,6 @@ final class AdmissionPool
         HttpResult r;
         r.error = why;
         r.configError = true;
-        r.notSent = true;
         foreach (ref a; deferred)
         {
             scope (exit) _qlock.run({ _handing--; });

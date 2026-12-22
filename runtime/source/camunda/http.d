@@ -665,7 +665,9 @@ HttpResult startFailedResult(ref const Submission s, string why)
 {
     HttpResult r;
     r.tag = s.tag;
-    r.notSent = true;
+    // A configuration error, not a send deadline: nothing was attempted, so
+    // there is no earlier error to rethrow and no retry would help.
+    r.configError = true;
     r.error = "not sent: the HTTP I/O thread failed to start: " ~ why;
     return r;
 }
@@ -2004,4 +2006,16 @@ unittest
     r = HttpResult.init; r.error = "x"; r.stage = SendStage.notSent; assert(r.neverSent);
     r = HttpResult.init; r.error = "x"; r.stage = SendStage.sent; assert(!r.neverSent);
     r = HttpResult.init; r.stage = SendStage.notSent; assert(!r.neverSent);
+}
+
+@("an I/O thread start failure is a configuration error, not a send deadline")
+unittest
+{
+    import std.exception : collectException;
+    Submission s;
+    s.tag = 3;
+    auto r = startFailedResult(s, "boom");
+    assert(r.tag == 3 && r.configError && !r.notSent && r.neverSent);
+    auto e = collectException!CamundaException(r.get());
+    assert(e !is null && cast(SendDeadlineException) e is null, e is null ? "none" : e.msg);
 }
