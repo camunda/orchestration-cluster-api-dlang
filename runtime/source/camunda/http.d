@@ -1727,6 +1727,42 @@ unittest
     assert(closed.lock.run({ return closed.exitStop == 0; }), "a closed engine is still registered");
 }
 
+// camunda/orchestration-cluster-api-dlang#209: after its last request the
+// I/O thread idles (in `curl_multi_poll` on POSIX) for up to `idleExitMs`.
+// A program returning from `main` in that window must not leave it alive
+// under druntime teardown and libc `atexit` handlers (`OPENSSL_cleanup`):
+// the exit stops wake it, and it returns and is joined well before its
+// idle timeout would have ended it.
+unittest
+{
+    import std.conv : to;
+    import camunda.safeio : monoNowMs, runStopAtExit;
+
+    auto port = Chan!int.make;
+    auto server = spawn(&slowServer, port, Chan!int.make, 0);
+    scope (exit) server.join();
+    int p;
+    port.take(p);
+    auto engine = new HttpEngine;
+    HttpRequest req;
+    req.method = "GET";
+    req.url = "http://127.0.0.1:" ~ p.to!string ~ "/v2/idle";
+    req.timeoutMs = 10_000;
+    auto results = Chan!HttpResult.make;
+    engine.submit(req, ChanSink.of(results), 9);
+    HttpResult r;
+    assert(results.takeFor(r, 10_000), "the request never finished");
+    // The request is done: the engine thread is now idle, not yet exited.
+    assert(engine.threadsAlive >= 1, "the engine thread exited before idling");
+    const exitId = engine.lock.run({ return engine.exitStop; });
+    assert(exitId != 0, "an idle engine is not stopped at exit");
+    const start = monoNowMs;
+    assert(runStopAtExit(exitId));
+    assert(monoNowMs - start < HttpEngine.idleExitMs / 2,
+        "the exit stops waited for the idle timeout instead of waking the I/O thread");
+    assert(engine.threadsAlive == 0, "an idle engine thread outlived the exit stops");
+}
+
 // #168: a timeout is classed by stage. Against a listener that never
 // answers, a TLS handshake timeout is not sent (a create is retried), and
 // a timeout waiting for the response after the request went out is an
