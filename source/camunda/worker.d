@@ -243,6 +243,9 @@ final class WorkerControl : JobCommandStats
     // Test-only: timed waits the dispatcher entered with an activation
     // backoff pending, after it checked `stopping`.
     version (unittest) private shared long backoffWaits;
+    // Test-only: the scheduled activation retry, as a `monoNowMs` time,
+    // published before `backoffWaits` is counted.
+    version (unittest) private shared long backoffRetryAtMono;
 
     /// Ask the worker to stop: it activates no more jobs, finishes the ones
     /// it holds, and `run` returns (within the shutdown timeout).
@@ -1418,7 +1421,13 @@ final class JobWorker
             // idle or backing off), so the worker stops on time.
             if (!stopping) deadline = min(deadline, now + stopPollMs);
             if (wanted && !activating) deadline = min(deadline, max(now + 1, max(nextActivationMs, authHoldUntilMs)));
-            version (unittest) if (wanted && !activating && nextActivationMs > now) ctl.count!"backoffWaits";
+            version (unittest) if (wanted && !activating && nextActivationMs > now)
+            {
+                import camunda.safeio : monoNowMs;
+                import core.atomic : atomicStore;
+                atomicStore(ctl.backoffRetryAtMono, monoNowMs + (nextActivationMs - now));
+                ctl.count!"backoffWaits";
+            }
             const got = deadline == long.max ? events.take(ev) : takeUntil(events, ev, clock, deadline);
             if (got) handle(ev);
         }
@@ -4602,12 +4611,18 @@ unittest
     worker.config.pollIntervalMs = 1;
     worker.fixedActivationJitter = 0.999_999;
     auto stoppedAt = Chan!long.make;
-    auto stopper = spawn(&stopOnActivationFailure, worker.control, stoppedAt);
+    auto retryAt = Chan!long.make;
+    auto stopper = spawn(&stopOnActivationFailure, worker.control, stoppedAt, retryAt);
     worker.run(&pausingHandler, 0L);
     const returned = monoNowMs;
     stopper.join();
     long stopAt;
     assert(stoppedAt.takeFor(stopAt, 1_000) && stopAt > 0, "the worker never recorded the 503");
+    long retryAtMs;
+    assert(retryAt.takeFor(retryAtMs, 1_000), "the stopper did not report the retry deadline");
+    // Enough backoff must remain at the stop that waiting it out would fail
+    // the 500 ms shutdown check below.
+    assert(retryAtMs - stopAt > 500, format("only %d ms of backoff left at the stop", retryAtMs - stopAt));
     quit.put(1);
     server.join();
     joined = true;
@@ -4645,7 +4660,8 @@ version (unittest)
     /// Stop the worker once it has counted an activation failure and its
     /// dispatcher has entered a timed wait with the retry pending (after it
     /// checked `stopping`); report the stop time, or 0 on timeout.
-    private void stopOnActivationFailure(ThreadSafe!WorkerControl ctl, Chan!long stoppedAt)
+    private void stopOnActivationFailure(ThreadSafe!WorkerControl ctl, Chan!long stoppedAt,
+        Chan!long retryAt)
     {
         import camunda.safeio : monoNowMs, sleepMs;
         import core.atomic : atomicLoad;
@@ -4659,5 +4675,6 @@ version (unittest)
         }
         ctl.get.stop();
         stoppedAt.put(at);
+        retryAt.put(atomicLoad(ctl.get.backoffRetryAtMono));
     }
 }
