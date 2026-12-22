@@ -2464,7 +2464,14 @@ unittest
             auto q = p.get;
             entered.put(1);
             const until = monoNowMs + 10_000;
-            while (!q._closeLock.run({ return q._closeStarted; }) && monoNowMs < until) sleepMs(1);
+            bool seen = false;
+            while (monoNowMs < until)
+            {
+                seen = q._closeLock.run({ return q._closeStarted; });
+                if (seen) break;
+                sleepMs(1);
+            }
+            if (!seen) { returned.put(0); return; } // missed rendezvous: fail, do not become the first closer
             q.close();
             returned.put(1);
         }
@@ -2487,7 +2494,8 @@ unittest
     assert(entered.takeFor(v, 10_000), "the timeout was not delivered");
     auto done = Chan!int.make;
     auto h = spawnBackground(&closeOnThread, pool.threadSafe, done);
-    assert(returned.takeFor(v, 10_000), "close from a timeout callback did not return during a close");
+    assert(returned.takeFor(v, 15_000), "close from a timeout callback did not return during a close");
+    assert(v == 1, "the callback never saw the concurrent close start");
     assert(done.takeFor(v, 10_000), "close deadlocked on a timeout callback that calls close");
     h.join(false);
     assert(pool._closedSignal.get == CloseState.done);
