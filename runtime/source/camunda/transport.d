@@ -739,10 +739,28 @@ final class Transport
             return;
         }
         PoolSlot slot;
-        try slot = poolAdmit(pool, _config);
+        try
+        {
+            slot = poolAdmit(pool, _config, req.timeoutMs > 0 ? req.timeoutMs : long.max);
+            if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, slot.waitedMs);
+        }
         catch (BackpressureException e)
         {
-            // Nothing was sent: delivered as a not-sent network error.
+            // Nothing was sent: `get` raises the same status-0
+            // `BackpressureException` as the blocking path (never a
+            // retryable network error).
+            HttpResult r;
+            r.tag = p.tag;
+            r.error = e.msg;
+            r.stage = SendStage.notSent;
+            r.poolRejected = true;
+            try p.sink.get.deliver(r);
+            catch (Exception) {}
+            return;
+        }
+        catch (NetworkException e)
+        {
+            // The request timeout ran out while waiting for a slot.
             HttpResult r;
             r.tag = p.tag;
             r.error = e.msg;
@@ -873,7 +891,8 @@ final class Transport
         scope HttpResponse delegate(ref HttpRequest) @safe perform)
     {
         if (req.longPoll) return perform(req);
-        const slot = poolAdmit(pool, _config);
+        const slot = poolAdmit(pool, _config, req.timeoutMs > 0 ? req.timeoutMs : long.max);
+        if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, slot.waitedMs);
         bool done;
         scope (exit) if (!done) poolDone(pool, slot, true, 0);
         HttpResponse res;
@@ -922,6 +941,8 @@ struct PoolSlot
 {
     bool newConnection;
     long admittedAtMs;
+    /// How long admission waited; deducted from the request timeout.
+    long waitedMs;
 }
 
 /// The transport pool `config` asks for: sized from the admission cap
@@ -938,7 +959,8 @@ TransportPoolState newTransportPool(const ref CamundaConfig config)
 /// kernel until a call is released, raising once it has waited
 /// `httpPoolMaxWaitMs`. The raised `BackpressureException` has status 0:
 /// nothing was sent.
-PoolSlot poolAdmit(shared Locked!TransportPoolState pool, const ref CamundaConfig config)
+PoolSlot poolAdmit(shared Locked!TransportPoolState pool, const ref CamundaConfig config,
+    long requestBudgetMs = long.max)
 {
     import core.atomic : atomicLoad;
     import std.conv : to;
@@ -947,26 +969,58 @@ PoolSlot poolAdmit(shared Locked!TransportPoolState pool, const ref CamundaConfi
     for (;;)
     {
         PoolAcquire r;
-        atomicLoad(pool).update((ref TransportPoolState p) { r = p.acquire(waited); });
+        long now;
+        atomicLoad(pool).update((ref TransportPoolState p) {
+            // Sampled under the lock: a descheduled waiter never submits a
+            // stale elapsed time, and a same-millisecond wakeup is not
+            // rounded up into a rejection.
+            now = monoNowMs;
+            if (waited >= 0) waited = now - start;
+            r = p.acquire(waited);
+        });
         final switch (r.admission)
         {
         case InitiationAdmission.admitted:
-            return PoolSlot(r.newConnection, monoNowMs);
+            return PoolSlot(r.newConnection, now, now - start);
         case InitiationAdmission.wait:
-            // Wait for a release, never past the deadline, then ask again.
-            const left = config.httpPoolMaxWaitMs - (monoNowMs - start);
+            // The wait counts toward the request timeout: never wait past
+            // the earlier of the pool and the request deadline.
+            const elapsed = now - start;
+            if (elapsed >= requestBudgetMs)
+            {
+                auto n = new NetworkException("request timed out after " ~ elapsed.to!string
+                    ~ " ms waiting for a transport pool slot");
+                n.stage = SendStage.notSent;
+                throw n;
+            }
+            const poolLeft = config.httpPoolMaxWaitMs - elapsed;
+            const reqLeft = requestBudgetMs - elapsed;
+            const left = poolLeft < reqLeft ? poolLeft : reqLeft;
             atomicLoad(pool).await((ref const TransportPoolState p) => p.inFlight < p.cap,
                 (ref TransportPoolState p) {}, left > 1 ? left : 1);
-            const w = monoNowMs - start;
-            waited = w > 0 ? w : 1; // a retry is never a first try
             break;
         case InitiationAdmission.rejected:
-            throw new BackpressureException("transport pool full: " ~ config.httpMaxConnections.to!string
+            auto e = new BackpressureException("transport pool full: " ~ config.httpMaxConnections.to!string
                 ~ " calls in flight (CAMUNDA_SDK_HTTP_MAX_CONNECTIONS)"
                 ~ (config.httpPoolOverflow == HttpPoolOverflow.block
-                    ? ", waited " ~ (monoNowMs - start).to!string ~ " ms" : ""));
+                    ? ", waited " ~ (now - start).to!string ~ " ms" : ""));
+            throw e;
         }
     }
+}
+
+/// The request timeout left after waiting `waitedMs` for admission (at least 1 ms).
+long deductWait(long timeoutMs, long waitedMs) pure nothrow @nogc
+{
+    const left = timeoutMs - (waitedMs > 0 ? waitedMs : 0);
+    return left > 1 ? left : 1;
+}
+
+unittest
+{
+    assert(deductWait(200, 0) == 200);
+    assert(deductWait(200, 150) == 50);
+    assert(deductWait(200, 600) == 1);
 }
 
 /// Release an admitted call (`Pool_Release`). `connectionLost`: its
@@ -3300,7 +3354,14 @@ unittest
     assert(ok == threads * each, "calls failed: " ~ ok.to!string);
     assert(st.cap == 4 && st.connections == 4 && st.inFlight == 0 && st.open <= 4, st.to!string);
     assert(peak <= 4, "peak on the wire " ~ peak.to!string ~ " over the cap");
-    assert(accepted <= 4, accepted.to!string ~ " connections for a cap of 4: not reused");
+    // Reuse needs libcurl's pre-send hook (7.80+). Without it a single-send
+    // create goes out on a fresh connection every time (curlio.d), so
+    // there only the wire cap is checked, plus the fresh-connection fallback.
+    import camunda.http : sendDeadlineEnforceable;
+    if (sendDeadlineEnforceable())
+        assert(accepted <= 4, accepted.to!string ~ " connections for a cap of 4: not reused");
+    else
+        assert(accepted == threads * each, accepted.to!string ~ " connections: expected one fresh connection per create");
 }
 
 // transport.pool-overflow: FAIL_FAST raises at once over the cap; BLOCK

@@ -495,6 +495,9 @@ struct HttpResult
     /// credential rejection (`AuthException.outage`). Appended last so
     /// positional `HttpResult` literals keep their meaning.
     bool authOutage;
+    /// The transport pool refused the call before sending it: `get` throws a
+    /// status-0 `BackpressureException`, as the blocking path does.
+    bool poolRejected;
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
@@ -511,6 +514,7 @@ struct HttpResult
             throw a;
         }
         if (abandoned) throw new RequestAbandonedException(error);
+        if (poolRejected) throw new BackpressureException(error);
         if (notSent) throw new SendDeadlineException(error);
         if (configError) throw new CamundaException(error);
         if (error.length)
@@ -1789,4 +1793,17 @@ unittest
     assert(u !is null && calls == 1, u is null ? "not an unknown outcome" : u.msg);
     auto net = cast(NetworkException) u.next;
     assert(net !is null && net.stage == SendStage.sent && !isNotSent(net));
+}
+
+unittest
+{
+    // A pool rejection is backpressure, never a retryable network error.
+    HttpResult r;
+    r.error = "transport pool full";
+    r.stage = SendStage.notSent;
+    r.poolRejected = true;
+    bool bp;
+    try r.get;
+    catch (BackpressureException e) bp = e.status == 0;
+    assert(bp);
 }
