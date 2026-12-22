@@ -1359,8 +1359,10 @@ final class JobWorker
                         // An earlier attempt may have landed: same as the
                         // blocking path, whatever the last error was.
                         jobCommandLog(logLevel, LogLevel.warn, sinkUnknownOutcomeWarning(key, kind,
-                            // A retry dropped at its latest send time was never sent.
-                            cast(SendDeadlineException) e ? pending.attempts - 1 : pending.attempts, e));
+                            // A retry dropped at its latest send time, or
+                            // rejected by a full pool, was never sent.
+                            cast(SendDeadlineException) e || cast(PoolRejectedException) e
+                                ? pending.attempts - 1 : pending.attempts, e));
                         ctl.count!"outcomeUnknown";
                     }
                     else if (isDefiniteJobCommandFailure(e))
