@@ -359,6 +359,20 @@ private bool cidrContains(string net, string bitsText, string host) pure
     return true;
 }
 
+/// The key of a thread's WinHTTP session cache entry: one session per TLS
+/// configuration and per proxy route, since a host matched by `NO_PROXY`
+/// needs its own session opened without a proxy (#207).
+string sessionKeyFor(string tlsKey, bool direct) pure nothrow
+{
+    return (direct ? "direct\0" : "proxy\0") ~ tlsKey;
+}
+
+unittest
+{
+    assert(sessionKeyFor("a", true) != sessionKeyFor("a", false));
+    assert(sessionKeyFor("a", false) != sessionKeyFor("b", false));
+}
+
 /// A readable name for the WinHTTP errors a caller can act on.
 string winHttpErrorName(uint code) pure nothrow
 {
@@ -798,7 +812,20 @@ version (Windows)
             return e;
         }
 
-        HINTERNET openSession()
+        // A local setup call that failed (a session or request handle, or an
+        // option WinHTTP refused): nothing went to the network and doing it
+        // again fails the same way, so it is not a `NetworkException` and is
+        // never retried (#207).
+        CamundaException setupError(string what, string url)
+        {
+            import core.sys.windows.winbase : GetLastError;
+            import std.format : format;
+
+            const code = GetLastError();
+            return new CamundaException(format("%s %s: WinHTTP %s %s", what, url, code, winHttpErrorName(code)));
+        }
+
+        HINTERNET openSession(bool direct)
         {
             import std.process : environment;
             import std.utf : toUTF16z;
@@ -808,7 +835,13 @@ version (Windows)
                 environment.get("HTTP_PROXY", environment.get("http_proxy", "")));
             catch (Exception e) throw new ConfigException(e.msg);
             HINTERNET s;
-            if (p.list.length)
+            if (direct)
+                // A host matched by NO_PROXY. WinHTTP refuses a per-request
+                // proxy override on an automatic-proxy session (12011,
+                // #207), so bypassed hosts get a session with no proxy.
+                s = WinHttpOpen("camunda-orchestration-sdk-d"w.ptr, WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            else if (p.list.length)
                 s = WinHttpOpen("camunda-orchestration-sdk-d"w.ptr, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                     p.list.toUTF16z, WINHTTP_NO_PROXY_BYPASS, 0);
             else
@@ -820,7 +853,7 @@ version (Windows)
                     s = WinHttpOpen("camunda-orchestration-sdk-d"w.ptr, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
             }
-            if (s is null) throw lastError("cannot open a WinHTTP session for", "");
+            if (s is null) throw setupError("cannot open a WinHTTP session for", "");
             return s;
         }
 
@@ -1147,9 +1180,14 @@ version (Windows)
         const tlsKey = req.caPath ~ "\0" ~ req.certPath ~ "\0" ~ req.keyPath ~ "\0" ~ req.keyPassphrase
             ~ "\0" ~ req.caPem ~ "\0" ~ req.certPem ~ "\0" ~ req.keyPem
             ~ "\0" ~ req.keystorePath ~ "\0" ~ req.keystorePassword;
+        // NO_PROXY, with curl's matching, for an explicit and a system proxy:
+        // a matched host goes through its own direct session.
+        import std.process : environment;
+        const direct = noProxyMatches(environment.get("NO_PROXY", environment.get("no_proxy", "")), u.host);
+        const sessionKey = sessionKeyFor(tlsKey, direct);
         HINTERNET session;
-        if (auto found = tlsKey in sessions) session = *found;
-        else sessions[tlsKey] = session = openSession();
+        if (auto found = sessionKey in sessions) session = *found;
+        else sessions[sessionKey] = session = openSession(direct);
 
         auto conn = WinHttpConnect(session, u.host.toUTF16z, u.port, 0);
         if (conn is null) throw lastError("cannot connect to", req.url);
@@ -1166,7 +1204,7 @@ version (Windows)
         auto h = WinHttpOpenRequest(conn, req.method.toUTF16z, u.target.toUTF16z, null,
             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
             (u.secure ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_ESCAPE_DISABLE);
-        if (h is null) throw lastError("cannot open a request to", req.url);
+        if (h is null) throw setupError("cannot open a request to", req.url);
         scope (exit) if (check is null || !check.closed) WinHttpCloseHandle(h);
 
         // Always installed: besides the TLS and send-time checks, the
@@ -1212,22 +1250,22 @@ version (Windows)
             flags |= SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
                 | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
             if (!WinHttpSetOption(h, WINHTTP_OPTION_SECURITY_FLAGS, &flags, flags.sizeof))
-                throw lastError("cannot set the TLS options for", req.url);
+                throw setupError("cannot set the TLS options for", req.url);
             if (req.certPath.length || req.certPem.length || req.keystorePath.length)
             {
                 auto cert = req.keystorePath.length ? keystoreCertFor() : clientCertFor();
                 if (!WinHttpSetOption(h, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, cast(void*) cert, CERT_CONTEXT.sizeof))
-                    throw lastError("cannot set the client certificate for", req.url);
+                    throw setupError("cannot set the client certificate for", req.url);
             }
         }
         if (check !is null)
         {
             size_t contextValue = cast(size_t) cast(void*) check;
             if (!WinHttpSetOption(h, WINHTTP_OPTION_CONTEXT_VALUE, &contextValue, contextValue.sizeof))
-                throw lastError("cannot set the TLS check for", req.url);
+                throw setupError("cannot set the TLS check for", req.url);
             if (WinHttpSetStatusCallback(h, &tlsCheckCallback, 0x30 /* WINHTTP_CALLBACK_FLAG_SEND_REQUEST */, 0)
                     == WINHTTP_INVALID_STATUS_CALLBACK)
-                throw lastError("cannot set the TLS check for", req.url);
+                throw setupError("cannot set the TLS check for", req.url);
         }
 
         // The session is shared by every client on this thread: no cookie
@@ -1245,17 +1283,7 @@ version (Windows)
         // not take a pooled connection. Same as curl's CURLOPT_FRESH_CONNECT.
         if (req.freshConnection) features |= WINHTTP_DISABLE_KEEP_ALIVE;
         if (!WinHttpSetOption(h, WINHTTP_OPTION_DISABLE_FEATURE, &features, DWORD.sizeof))
-            throw lastError("cannot configure the request to", req.url);
-
-        // NO_PROXY, with curl's matching, for an explicit and a system proxy.
-        import std.process : environment;
-        if (noProxyMatches(environment.get("NO_PROXY", environment.get("no_proxy", "")), u.host))
-        {
-            WINHTTP_PROXY_INFO direct;
-            direct.dwAccessType = WINHTTP_ACCESS_TYPE_NO_PROXY;
-            if (!WinHttpSetOption(h, WINHTTP_OPTION_PROXY, &direct, WINHTTP_PROXY_INFO.sizeof))
-                throw lastError("cannot bypass the proxy for", req.url);
-        }
+            throw setupError("cannot configure the request to", req.url);
 
         // One deadline for the whole request: every blocking step gets only
         // the time that is left. The TLS check's revocation retrieval is
@@ -1401,4 +1429,123 @@ version (Windows) unittest
     conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(500));
     ubyte[64] buf;
     assert(conn.receive(buf[]) <= 0, "a request byte was sent after the latest send time");
+}
+
+version (Windows)
+{
+    import camunda.safeio : Chan;
+
+    /// Answers `count` requests with `200 {}`, one per connection, and
+    /// sends each request line on `lines`. Sends its port on `port` first.
+    private void requestLineServer(Chan!int port, Chan!string lines, int count)
+    {
+        import core.time : dur;
+        import std.socket : InternetAddress, Socket, SocketOption, SocketOptionLevel, SocketSet, TcpSocket;
+        import std.string : indexOf;
+        auto listener = new TcpSocket;
+        scope (exit) listener.close();
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(8);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        foreach (_; 0 .. count)
+        {
+            auto ready = new SocketSet;
+            ready.add(listener);
+            if (Socket.select(ready, null, null, dur!"msecs"(10_000)) <= 0) return;
+            auto conn = listener.accept();
+            scope (exit) conn.close();
+            conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(5_000));
+            string got;
+            ubyte[4096] chunk;
+            while (got.indexOf("\r\n\r\n") < 0)
+            {
+                const r = conn.receive(chunk[]);
+                if (r <= 0) break;
+                got ~= cast(const(char)[]) chunk[0 .. r];
+            }
+            const eol = got.indexOf("\r\n");
+            lines.put(eol >= 0 ? got[0 .. eol] : got);
+            conn.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        }
+    }
+
+    /// Sends one GET to `url` on a new thread (so with new sessions, which
+    /// read the proxy variables) and sends "ok" or the error on `result`.
+    private void getOnNewThread(string url, Chan!string result)
+    {
+        HttpRequest r;
+        r.url = url;
+        r.timeoutMs = 5_000;
+        try
+        {
+            const res = winHttpPerform(r);
+            result.put(res.status == 200 ? "ok" : "status");
+        }
+        catch (Exception e) result.put(e.msg);
+    }
+}
+
+// #207: a host matched by NO_PROXY is reached directly, both with the system
+// proxy (no proxy variable set) and with an explicit proxy; a host not
+// matched still goes through the explicit proxy.
+version (Windows) unittest
+{
+    import std.algorithm.searching : startsWith;
+    import std.conv : to;
+    import std.process : environment;
+    import camunda.safeio : spawn;
+
+    string[string] saved;
+    foreach (k; ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"])
+    {
+        if (auto v = environment.get(k, null)) saved[k] = v;
+        environment.remove(k);
+    }
+    scope (exit) foreach (k; ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"])
+    {
+        environment.remove(k);
+        if (auto v = k in saved) environment[k] = *v;
+    }
+
+    auto port = Chan!int.make;
+    auto lines = Chan!string.make;
+    auto server = spawn(&requestLineServer, port, lines, 3);
+    int p;
+    port.take(p);
+    const url = "http://127.0.0.1:" ~ p.to!string ~ "/v2/topology";
+
+    string get(string url)
+    {
+        auto result = Chan!string.make;
+        auto h = spawn(&getOnNewThread, url, result);
+        string r;
+        result.take(r);
+        h.join();
+        return r;
+    }
+
+    string line;
+    // The system proxy (automatic-proxy session): bypassed, sent directly.
+    environment["NO_PROXY"] = "127.0.0.1";
+    auto r = get(url);
+    assert(r == "ok", "NO_PROXY with the system proxy: " ~ r);
+    lines.take(line);
+    assert(line.startsWith("GET /v2/topology "), line);
+
+    // An explicit proxy (here the same server): still bypassed.
+    environment["HTTP_PROXY"] = "http://127.0.0.1:" ~ p.to!string;
+    r = get(url);
+    assert(r == "ok", "NO_PROXY with an explicit proxy: " ~ r);
+    lines.take(line);
+    assert(line.startsWith("GET /v2/topology "), line);
+
+    // Not matched: the request goes to the proxy, in absolute form. (WinHTTP
+    // never proxies a loopback address, so the host is a name only the
+    // proxy sees; it is not resolved here.)
+    environment["NO_PROXY"] = "example.com";
+    r = get("http://proxied.invalid:" ~ p.to!string ~ "/v2/topology");
+    assert(r == "ok", "through the explicit proxy: " ~ r);
+    lines.take(line);
+    assert(line.startsWith("GET http://proxied.invalid:"), line);
+    server.join();
 }
