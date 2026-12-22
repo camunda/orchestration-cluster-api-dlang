@@ -843,10 +843,13 @@ final class HttpEngine
         {
             // The last I/O thread may still be retiring (`detach` or
             // `crashed`): it notifies the cache-dropped callbacks, which
-            // take `lock`, after giving up the engine. So join it only
-            // after `lock` is released, never under it.
-            JoinHandle retired;
-            scope (exit) retired.join(false);
+            // take `lock`, after giving up the engine. Its notification
+            // must land before a replacement thread opens (and reports)
+            // new connections, or it would count those closed (#199). So
+            // the replacement is started only after the retiring thread is
+            // joined, outside `lock`, under `closeLock`: `close` holds it
+            // too, so it never misses (or double-joins) a retiring thread.
+            bool start;
             lock.run({
                 if (closed)
                 {
@@ -856,17 +859,45 @@ final class HttpEngine
                 queue.put(s);
                 if (!running)
                 {
-                    import camunda.curlio : ioLoop;
+                    // Claim the start; later submits only queue (no
+                    // `multi` to wake) until the new thread attaches.
                     running = true;
-                    retired = io;
-                    io = spawnBackground(&ioLoop, threadSafe);
-                    stopThreadsAtExit();
+                    start = true;
                 }
                 else if (multi !is null)
                 {
                     import camunda.curlio : multiWakeup;
                     multiWakeup(multi);
                 }
+            });
+            if (start) startIoThread();
+        }
+    }
+
+    version (Windows) {} else
+    {
+        /// Join the retiring I/O thread, then start its replacement (or,
+        /// once closed, end what is queued). Called by the `submit` that
+        /// claimed the start.
+        private void startIoThread()
+        {
+            // A failed start must not leave the engine marked running.
+            scope (failure) lock.run({ running = false; });
+            closeLock.run({
+                auto retired = lock.run({ auto h = io; io = JoinHandle.init; return h; });
+                retired.join(false);
+                const spawned = lock.run({
+                    if (closed) return false;
+                    import camunda.curlio : ioLoop;
+                    io = spawnBackground(&ioLoop, threadSafe);
+                    stopThreadsAtExit();
+                    return true;
+                });
+                if (spawned) return;
+                // `close` ran first (it drains under `closeLock` too) or is
+                // waiting for us: end anything queued meanwhile.
+                Submission q;
+                while (queue.tryTake(q)) deliverQuietly(q, closedResult(q));
             });
         }
     }

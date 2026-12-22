@@ -506,15 +506,26 @@ final class AdmissionPool
     /// sink, before the result is passed on), then admit queued calls.
     void release(PoolSlot slot, const ref HttpResult r)
     {
+        // Runs on the engine's I/O thread (from `PoolSink.deliver`), before
+        // the completed call's caller is woken: never call a queued call's
+        // `retryCancelled` hook here. A hook is caller code and may wait for
+        // a lock that caller holds. The reaper (and `submit`, on a caller's
+        // thread) poll hooks every `cancelPollMs` and drop the calls they
+        // find cancelled; one cancelled since the last poll may still be
+        // admitted here, as cancellation is only polled.
+        version (unittest)
+        {
+            tlsInRelease = true;
+            scope (exit) tlsInRelease = false;
+        }
         Action[] actions;
-        auto cancelled = cancelledWaiters();
         _qlock.run({
             pool.update((ref TransportPoolState p) {
                 releaseSlot(p, slot.newConnection, r);
-                if (!_closed) step(p, monoNowMs, cancelled, actions);
+                if (!_closed) step(p, monoNowMs, null, actions);
             });
         });
-        run(actions);
+        run(actions, false);
     }
 
     /// Which of a waiter's deadlines expired first by `now`: its latest send
@@ -581,6 +592,10 @@ final class AdmissionPool
             tlsInStep = true;
             scope (exit) tlsInStep = false;
         }
+        // Every action taken from the queue counts as being handed over
+        // until `run` has delivered or submitted it (see `sweepCancelled`).
+        const before = actions.length;
+        scope (exit) _handing += actions.length - before;
         if (!_waiters.length) return;
         Waiter[] keep;
         foreach (ref w; _waiters)
@@ -649,10 +664,23 @@ final class AdmissionPool
     }
 
     /// Submit the admitted calls, deliver the failed ones.
-    private void run(Action[] actions)
+    /// `hooks`: whether this thread may call `retryCancelled` hooks (not
+    /// on the engine's I/O thread, see `release`).
+    private void run(Action[] actions, bool hooks = true)
     {
+        Action[] deferred;
+        scope (exit) if (deferred.length) defer(deferred);
         foreach (ref a; actions)
         {
+            if (!hooks && a.admitted && a.w.cancel !is null)
+            {
+                // Its cancellation must be rechecked before it is sent, but
+                // not on this thread: the reaper sends it (still counted as
+                // being handed over).
+                deferred ~= a;
+                continue;
+            }
+            scope (exit) _qlock.run({ _handing--; });
             if (!a.admitted)
             {
                 deliverQuietly(a.w, a.failure);
@@ -661,7 +689,7 @@ final class AdmissionPool
             // Recheck the original deadlines and cancellation now: earlier
             // actions (callbacks) may have run since admission.
             const now = monoNowMs;
-            auto late = preSend(now, a.w.startMs, a.w.budgetMs, a.w.req.sendBeforeMonoMs, a.w.cancel);
+            auto late = preSend(now, a.w.startMs, a.w.budgetMs, a.w.req.sendBeforeMonoMs, hooks ? a.w.cancel : null);
             if (late.error.length)
             {
                 release(a.slot, late);
@@ -682,6 +710,43 @@ final class AdmissionPool
             }
         }
     }
+
+    /// Hand admitted calls whose cancellation must be rechecked to the
+    /// reaper (see `run`), starting one if needed. On a closed pool they
+    /// end at once: slot released, delivered as closed (not sent).
+    private void defer(Action[] deferred)
+    {
+        import core.atomic : atomicStore;
+        bool closed, startReaper;
+        _qlock.run({
+            closed = _closed;
+            if (closed) return;
+            _deferred ~= deferred;
+            atomicStore(_wake, true);
+            if (!_reaping)
+            {
+                _reaping = true;
+                startReaper = true;
+            }
+        });
+        if (closed)
+        {
+            foreach (ref a; deferred)
+            {
+                scope (exit) _qlock.run({ _handing--; });
+                auto r = closedResult();
+                release(a.slot, r);
+                deliverQuietly(a.w, r);
+            }
+            return;
+        }
+        pool.update((ref TransportPoolState p) {}); // wake the reaper
+        if (startReaper) spawnReaper();
+    }
+
+    /// Admitted calls the reaper sends after rechecking their cancellation
+    /// (under `_qlock`).
+    private Action[] _deferred;
 
     private static HttpResult closedResult()
     {
@@ -737,6 +802,8 @@ final class AdmissionPool
             auto cancelled = q.cancelledWaiters();
             q._qlock.run({
                 const now = monoNowMs;
+                actions = q._deferred;
+                q._deferred = null;
                 if (!q._closed) q.pool.update((ref TransportPoolState p) { q.step(p, now, cancelled, actions); });
                 idle = q._closed || !q._waiters.length;
                 if (!idle) until = q.nextDeadline;
@@ -749,7 +816,7 @@ final class AdmissionPool
                 bool exit;
                 q._qlock.run({
                     // Recheck: a delivery may have queued another call.
-                    if (q._closed || !q._waiters.length)
+                    if (!q._deferred.length && (q._closed || !q._waiters.length))
                     {
                         q._reaping = false;
                         exit = true;
@@ -791,13 +858,28 @@ final class AdmissionPool
     void sweepCancelled()
     {
         auto cancelled = cancelledWaiters();
-        if (!cancelled.length) return;
         Action[] actions;
-        _qlock.run({
-            if (!_closed) pool.update((ref TransportPoolState p) { step(p, monoNowMs, cancelled, actions); });
-        });
-        run(actions);
+        if (cancelled.length)
+        {
+            _qlock.run({
+                if (!_closed) pool.update((ref TransportPoolState p) { step(p, monoNowMs, cancelled, actions); });
+            });
+            run(actions);
+        }
+        // Another thread (the reaper, a completion) may have taken calls
+        // off the queue and not delivered them yet: wait (briefly, bounded)
+        // until it has, so the caller sees every not-sent result now.
+        import camunda.safeio : sleepMs;
+        const until = monoNowMs + handOverWaitMs;
+        while (_qlock.run({ return _handing; }) > 0 && monoNowMs < until) sleepMs(1);
     }
+
+    /// The longest `sweepCancelled` waits for another thread's hand-over.
+    private enum long handOverWaitMs = 1_000;
+
+    /// Actions taken off the queue (under `_qlock`) not yet delivered or
+    /// submitted by `run`.
+    private size_t _handing;
 
     /// Refuse new calls, end the queued ones (the engine is closed), and
     /// join the reaper. Idempotent and thread-safe: every caller returns
@@ -1069,6 +1151,7 @@ unittest
 }
 
 version (unittest) private bool tlsInStep; // set while `step` runs (thread-local)
+version (unittest) private bool tlsInRelease; // set while `release` runs (thread-local)
 
 // Review: cancellation hooks never run under the pool locks (they are
 // caller code and may take a lock another submitting thread holds).
@@ -1077,10 +1160,12 @@ unittest
     static final class Probe : RetryCancellation
     {
         bool underLock;
+        bool inRelease;
         bool on;
         override bool retryCancelled()
         {
             if (tlsInStep) underLock = true;
+            if (tlsInRelease) inRelease = true;
             return on;
         }
     }
@@ -1100,13 +1185,50 @@ unittest
     auto c = new Probe;
     pool.submit(a, sink, 1, c);
     c.on = true;
+    pool.sweepCancelled();
+    HttpResult r;
+    ch.take(r);
+    assert(r.notSent && !c.underLock);
     HttpResult freed;
     freed.connectionsOpened = 0;
     freed.connectionGone = 0;
     pool.release(held, freed);
+}
+
+// Review: `release` runs on the engine's I/O thread before the finished
+// call's caller wakes, so it never calls a queued call's cancellation hook
+// (the hook may wait for a lock that caller holds).
+unittest
+{
+    static final class Probe : RetryCancellation
+    {
+        bool inRelease;
+        override bool retryCancelled()
+        {
+            if (tlsInRelease) inRelease = true;
+            return false;
+        }
+    }
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    const held = pool.admit();
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 10_000;
+    auto c = new Probe;
+    pool.submit(a, sink, 1, c);
+    HttpResult freed;
+    pool.release(held, freed); // admits and submits the queued call
     HttpResult r;
     ch.take(r);
-    assert(r.notSent && !c.underLock);
+    assert(!c.inRelease);
 }
 
 // Review: BLOCK with a zero maximum wait admits a queued call when a slot
