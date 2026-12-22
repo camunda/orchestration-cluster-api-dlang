@@ -36,10 +36,18 @@ class AuthException : CamundaException
     /// reading (or logging) the OAuth error text.
     bool closing;
     /// The token endpoint was unavailable (unreachable, timed out, a 5xx,
-    /// 408 or 429, or an unusable success response), not a credential
-    /// rejection (other 4xx such as 400/401 `invalid_client` /
-    /// `invalid_grant`). An outage is worth retrying with growing backoff.
+    /// 408 or 429), not a credential rejection (other 4xx such as 400/401
+    /// `invalid_client` / `invalid_grant`). An outage is worth retrying
+    /// with growing backoff.
     bool outage;
+    /// The token endpoint answered 2xx with a body that is not a usable
+    /// token response (not JSON, or no nonempty string `access_token`).
+    /// Neither an outage nor a rejection: the endpoint is up and accepted
+    /// the credentials, but is misconfigured or behind a proxy that
+    /// rewrites the answer. Retry policy: it grows the activation backoff
+    /// streak like an outage (a fix may need an operator, so polling slows
+    /// down), and is never retried immediately or cached.
+    bool malformed;
 
     this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null)
     {

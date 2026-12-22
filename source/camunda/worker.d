@@ -682,13 +682,15 @@ private JobAction actionForHandlerException(Exception e, int jobRetries)
 }
 
 /// The status of a failed activation for the error backoff: the HTTP
-/// status of an API error, else 0 (transport error, malformed response,
-/// or an OAuth token endpoint outage: it grows the streak), or 401 for a
-/// credential rejection by the token endpoint (it holds the streak).
+/// status of an API error, else 0 (it grows the streak): a transport error,
+/// an OAuth token endpoint outage, or a malformed response (an activation
+/// body that does not parse, or an unusable 2xx from the token endpoint).
+/// A credential rejection by the token endpoint maps to 401 (it holds the
+/// streak).
 package int activationFailureStatus(Exception e)
 {
     if (auto api = cast(ApiException) e) return api.status;
-    if (auto a = cast(AuthException) e) return a.outage ? 0 : 401;
+    if (auto a = cast(AuthException) e) return a.outage || a.malformed ? 0 : 401;
     return 0;
 }
 
@@ -698,36 +700,41 @@ unittest
     assert(activationFailureStatus(new ApiException(503, "")) == 503);
     assert(activationFailureStatus(new AuthException("no token")) == 401);
     assert(activationFailureStatus(new NetworkException("reset")) == 0);
+    assert(activationFailureStatus(new SerializationException("bad json")) == 0);
 }
 
-// OAuth failures by class: a token endpoint outage grows the activation
-// backoff streak; a credential rejection holds it.
+// OAuth failures by class: a token endpoint outage or malformed answer grows
+// the activation backoff streak; a credential rejection holds it.
 unittest
 {
     import camunda.contract : isTransientActivationStatus;
     import camunda.http : HttpResult;
     import std.exception : collectException;
-    static struct Case { string name; bool outage; bool transient; }
+    static struct Case { string name; bool outage; bool malformed; bool transient; }
     static immutable Case[] cases = [
-        Case("connection error", true, true),
-        Case("timeout", true, true),
-        Case("HTTP 500", true, true),
-        Case("HTTP 503", true, true),
-        Case("HTTP 400 invalid_grant", false, false),
-        Case("HTTP 401 invalid_client", false, false),
+        Case("connection error", true, false, true),
+        Case("timeout", true, false, true),
+        Case("HTTP 500", true, false, true),
+        Case("HTTP 503", true, false, true),
+        Case("2xx not JSON", false, true, true),
+        Case("2xx no token", false, true, true),
+        Case("HTTP 400 invalid_grant", false, false, false),
+        Case("HTTP 401 invalid_client", false, false, false),
     ];
     foreach (c; cases)
     {
         auto a = new AuthException(c.name);
         a.outage = c.outage;
+        a.malformed = c.malformed;
         assert(isTransientActivationStatus(activationFailureStatus(a)) == c.transient, c.name);
         // The class survives delivery through an `HttpResult`.
         HttpResult r;
         r.authError = true;
         r.authOutage = c.outage;
+        r.authMalformed = c.malformed;
         r.error = a.msg;
         auto e = cast(AuthException) collectException(r.get());
-        assert(e !is null && e.outage == c.outage, c.name);
+        assert(e !is null && e.outage == c.outage && e.malformed == c.malformed, c.name);
         assert(isTransientActivationStatus(activationFailureStatus(e)) == c.transient, c.name);
     }
 }
