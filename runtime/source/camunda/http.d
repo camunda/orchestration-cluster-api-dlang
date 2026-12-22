@@ -699,6 +699,10 @@ HttpResult abandonedResult(ref const Submission s)
 /// The I/O thread starts with the first request and exits after a few
 /// seconds without work (closing its connections); the next request starts
 /// it again. `close` stops and joins every thread the engine started.
+/// The engine whose thread this is (I/O, pool or reaper thread); see
+/// `HttpEngine.onEngineThread`.
+package Object engineThreadOf;
+
 final class HttpEngine
 {
     private Lock lock;
@@ -982,6 +986,10 @@ final class HttpEngine
         }
     }
 
+    /// Whether the calling thread is one this engine started (its I/O
+    /// thread, or a Windows pool or reaper thread): `close` joins it.
+    bool onEngineThread() const { return engineThreadOf is cast(const Object) this; }
+
     /// Stop the engine: refuse new requests (`submit` throws), end the
     /// queued ones (and on POSIX the ones in flight) with a
     /// `CamundaException` ("the HTTP engine is closed", never retried),
@@ -1197,6 +1205,7 @@ final class HttpEngine
         private static void poolLoop(ThreadSafe!HttpEngine self, bool polls)
         {
             auto e = self.get;
+            engineThreadOf = e;
             auto q = polls ? e.pollQueue : e.queue;
             for (;;)
             {
@@ -1275,6 +1284,7 @@ final class HttpEngine
         {
             import camunda.safeio : monoNowMs, sleepMs;
             auto e = self.get;
+            engineThreadOf = e;
             for (;;)
             {
                 Submission[] expired;

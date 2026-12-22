@@ -32,6 +32,9 @@ class AdmissionCancelledException : CamundaException
 // running. A `close` called on such a thread while that close is in progress
 // returns at once instead of waiting for itself.
 private Object reaperOf;
+
+/// Whether the calling thread is a pool reaper (tests).
+version (unittest) package bool onSomeReaper() { return reaperOf !is null; }
 package Object[] closingHere;
 
 /// `xs` without its first occurrence of `x`.
@@ -1125,36 +1128,77 @@ final class AdmissionPool
     /// Refuse new calls, end the queued ones (the engine is closed), and
     /// join the reaper. Idempotent and thread-safe.
     ///
-    /// `close` never holds `_closeLock` while it joins a thread or runs a
-    /// caller callback: under the lock it only marks the pool closing and
-    /// takes the reaper to join; it stops, joins and delivers after
-    /// releasing it. A concurrent `close` waits until the first one has
-    /// finished, except when it is called from this pool's reaper (the
-    /// thread being joined) or re-entrantly from the closing thread (a
-    /// sink the closer runs): then it returns at once.
+    /// One shutdown order (#200): (1) mark the pool closing, detach the
+    /// queued work and release its slots, calling no caller code; (2) join
+    /// the reaper; (3) set `_closedSignal`; (4) only then deliver the
+    /// detached results, so a callback that waits for another thread's
+    /// `close` never blocks the signal that thread waits for. Called on
+    /// this pool's reaper or on an engine thread, steps 2 to 4 run on a
+    /// separate thread and `close` returns at once, whether or not a
+    /// shutdown has already started. A concurrent `close` elsewhere waits
+    /// until the first one has finished; re-entrantly from the closing
+    /// thread (a sink the closer runs) it returns at once.
     void close()
     {
-        stopAdmission();
+        auto d = detach();
         bool first;
-        JoinHandle h;
-        size_t exitStop;
         _closeLock.run({
             first = !_closeStarted;
             _closeStarted = true;
         });
         if (!first)
         {
-            if (onCloseThread) return;
+            // Detached by the first `close`; nothing is left here.
+            d.deliver();
+            if (onCloseThread || onEngineThread) return;
             _closedSignal.await((ref const bool b) => b, (ref bool b) {});
             return;
         }
+        if (onCloseThread || onEngineThread)
+        {
+            _closeDetached = d;
+            if (finishInBackground()) return;
+            _closeDetached = Detached.init;
+        }
+        finishClose(d);
+    }
+
+    /// Steps 2 to 4 of `close` on a separate thread; false when it could
+    /// not start (the caller then finishes inline).
+    private bool finishInBackground()
+    {
+        import camunda.safeio : spawnDaemon;
+        try
+        {
+            version (unittest) if (_failCloseSpawn) throw new Exception("injected close thread failure");
+            spawnDaemon(&finishCloseOn, threadSafe);
+            return true;
+        }
+        catch (Exception) return false;
+    }
+
+    private static void finishCloseOn(ThreadSafe!AdmissionPool self)
+    {
+        auto q = self.get;
+        auto d = q._closeDetached;
+        q._closeDetached = Detached.init;
+        q.finishClose(d);
+    }
+
+    /// Steps 2 to 4 of `close`: join, signal, deliver `d`.
+    private void finishClose(Detached d)
+    {
         closingHere ~= cast(Object) this;
         scope (exit) closingHere = removeOne(closingHere, cast(Object) this);
+        // Delivered last, also when joining fails.
+        scope (exit) d.deliver();
         scope (exit) _closedSignal.update((ref bool b) { b = true; });
         // A hand-off that won against `close` finishes before `close`
         // returns, so the engine is closed only after it has the call.
         import camunda.safeio : sleepMs;
         while (_qlock.run({ return _sending; }) > 0) sleepMs(1);
+        JoinHandle h;
+        size_t exitStop;
         _threadLock.run({
             h = _reaper;
             _reaper = JoinHandle.init;
@@ -1165,6 +1209,58 @@ final class AdmissionPool
         h.join(false);
     }
 
+    /// Work `close` took off the pool, delivered after the close signal.
+    package static struct Detached
+    {
+        private Waiter[] waiters;
+        private Action[] deferred;
+
+        /// One closed result per call (an unadmitted deferred call keeps
+        /// the result it already carries). Calls caller code: never under
+        /// a lock, and only after the close signal.
+        void deliver()
+        {
+            auto ws = waiters;
+            auto ds = deferred;
+            waiters = null;
+            deferred = null;
+            const r = closedResult();
+            foreach (ref a; ds) deliverQuietly(a.w, a.admitted || !a.failure.error.length ? r : a.failure);
+            foreach (ref w; ws) deliverQuietly(w, r);
+        }
+    }
+
+    /// Handed from `close` to its background thread (see `finishClose`).
+    private Detached _closeDetached;
+    version (unittest) private bool _failCloseSpawn;
+
+    /// Step 1 of `close`: refuse new calls and take every queued and
+    /// deferred call off the pool under `_qlock`, releasing an admitted
+    /// one's slot, without calling any caller code. Returns them for
+    /// delivery once the close signal is set. Idempotent.
+    package Detached detach()
+    {
+        import core.atomic : atomicStore;
+        Detached d;
+        _qlock.run({
+            _closed = true;
+            atomicStore(_closing, true);
+            d.waiters = _waiters;
+            _waiters = null;
+            d.deferred = _deferred;
+            _deferred = null;
+            atomicStore(_wake, true);
+        });
+        pool.update((ref TransportPoolState p) {}); // wake the reaper
+        const r = closedResult();
+        foreach (ref a; d.deferred)
+        {
+            _qlock.run({ _handing--; });
+            if (a.admitted) release(a.slot, r); // closed: admits nobody
+        }
+        return d;
+    }
+
     /// Whether the calling thread is one `close` joins (this pool's reaper)
     /// or the thread running this pool's first `close`.
     bool onCloseThread() const
@@ -1173,6 +1269,9 @@ final class AdmissionPool
         return reaperOf is cast(const Object) this;
     }
 
+    /// Whether the calling thread is one of this pool's engine threads.
+    bool onEngineThread() const { return _engine.onEngineThread; }
+
     /// The first half of `close`: refuse new calls and end the queued and
     /// deferred ones, without waiting for the reaper. A reaper inside an
     /// OAuth refresh runs on the engine; `Transport.close` stops admission
@@ -1180,26 +1279,9 @@ final class AdmissionPool
     /// calls `close` to join the reapers. Idempotent and thread-safe.
     void stopAdmission()
     {
-        import core.atomic : atomicStore;
-        // Detach every queued and deferred call under `_qlock`, so nothing
-        // admits, sends or delivers them again; end them here, before
-        // `_closeLock`, with no lock held (a sink may wait for a lock a
-        // concurrent closer holds). One result each; only an admitted
-        // call's slot is released.
-        Waiter[] ended;
-        Action[] deferred;
-        _qlock.run({
-            _closed = true;
-            atomicStore(_closing, true);
-            ended = _waiters;
-            _waiters = null;
-            deferred = _deferred;
-            _deferred = null;
-            atomicStore(_wake, true);
-        });
-        pool.update((ref TransportPoolState p) {}); // wake the reaper
-        endAll(deferred, closedResult());
-        foreach (ref w; ended) deliverQuietly(w, closedResult());
+        // `detach` calls no caller code (a sink may wait for a lock a
+        // concurrent closer holds); the results are delivered after it.
+        detach().deliver();
     }
 
     /// Admit, submit and wait on this thread for a synchronous call; the

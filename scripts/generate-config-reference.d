@@ -90,7 +90,8 @@ immutable Var[] CONFIG_REFERENCE = [
         "Most long polls (job activation, process creation with `awaitCompletion`) a client has in flight at once. "
         ~ "They are admitted by their own transport pool, with the same overflow policy and wait, so they never take the slots of "
         ~ "`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`. The caps bound calls in flight and the cached connections (libcurl's `CURLMOPT_MAXCONNECTS`), not every open socket: "
-        ~ "an unfenced job fail/error command uses a fresh connection, so the open sockets can briefly exceed the sum of the two caps."),
+        ~ "an unfenced job fail/error command uses a fresh connection, so the open sockets can briefly exceed the sum of the two caps. "
+        ~ "A process creation with `awaitCompletion` holds its slot until the process completes: enough of them in flight can take every slot job workers need to activate the jobs those processes wait for. Size this cap above the awaited creations you run at once (https://github.com/camunda/orchestration-cluster-api-dlang/issues/220)."),
     Var("CAMUNDA_SDK_HTTP_POOL_OVERFLOW", "BLOCK",
         "`BLOCK` or `FAIL_FAST`: what a call does when its pool is full (`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` calls, or `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` long polls, already in flight). "
         ~ "`BLOCK` waits in the SDK for a free slot (up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`, its request timeout or its latest send time); an asynchronous call queues without blocking any thread. `FAIL_FAST` raises "

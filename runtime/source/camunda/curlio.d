@@ -166,6 +166,8 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
 {
     curlGlobalInitOnce();
     auto engine = engineRef.get;
+    import camunda.http : engineThreadOf;
+    engineThreadOf = engine;
     auto multi = newMulti(engine.maxConnections + engine.longPollConnections);
     engine.attach(multi);
     // A dying I/O thread must not leave the engine marked running.
