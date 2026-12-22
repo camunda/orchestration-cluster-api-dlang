@@ -174,6 +174,19 @@ class BackpressureException : CamundaException
     }
 }
 
+/// The transport pool rejected the call locally (full, `failFast`, or past
+/// its maximum wait): nothing was sent (status 0, no attempts). A terminal
+/// job command rejected this way is retried while the retry would be sent
+/// before the job's lease deadline (transport.pool-rejected-command); an
+/// ordinary request gets this exception at once.
+class PoolRejectedException : BackpressureException
+{
+    this(string msg, string file = __FILE__, size_t line = __LINE__)
+    {
+        super(msg, file, line);
+    }
+}
+
 /// The server returned a non-success HTTP status (often an RFC 7807 problem).
 class ApiException : CamundaException
 {

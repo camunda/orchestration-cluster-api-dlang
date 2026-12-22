@@ -11,7 +11,8 @@ import camunda.auth;
 import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
-import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, TransportPoolState;
+import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, PoolCallKind, RetryAction, TransportPoolState,
+    poolRejectionStep;
 import camunda.pooladmission : AdmissionAuth, AdmissionCancelledException, AdmissionPool, newTransportPool;
 import camunda.errors;
 import camunda.http;
@@ -470,6 +471,7 @@ final class Transport
         const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
         uint attempt;
         bool unknownSeen; // an earlier attempt's outcome was unknown
+        long poolRejections; // local transport pool rejections (nothing sent)
         Exception last;
         for (;;)
         {
@@ -503,6 +505,33 @@ final class Transport
             // into pool admission: it may wait for a slot past the worker's
             // shutdown deadline, when no worker reads its result.
             try return once(sendBefore, lease.cancel);
+            catch (PoolRejectedException e)
+            {
+                // Rejected locally by a full transport pool: never sent.
+                // Retry while the retry would go out before the lease
+                // deadline (transport.pool-rejected-command), so a pending
+                // long poll cannot fail a finished handler's command.
+                attempt--;
+                const now = _clock.nowMs;
+                const leaseDeadline = deadline == long.max || deadline < 0 ? 0 : deadline;
+                const d = poolRejectionStep(PoolCallKind.jobCommand, ++poolRejections, now < 0 ? 0 : now,
+                    leaseDeadline, _config.retry.baseDelayMs, _config.retry.maxDelayMs);
+                if (d.action != RetryAction.retry || (lease.cancel !is null && lease.cancel.retryCancelled()))
+                {
+                    // The outcome is what the attempts so far left.
+                    if (last is null)
+                    {
+                        noteJobCommandFailure(e, key, false);
+                        throw e;
+                    }
+                    if (unknownSeen)
+                        jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
+                    noteJobCommandFailure(last, key, unknownSeen);
+                    throw last;
+                }
+                _clock.sleep(d.delayMs);
+                continue;
+            }
             catch (AdmissionCancelledException e)
             {
                 // The first attempt: nothing was sent at all.
@@ -3909,4 +3938,79 @@ unittest
     assert(ch.takeFor(ok, 10_000) && ok, "close on the reaper did not return with no shutdown thread");
     t.close(); // takes over the pending shutdown
     assert(t.isClosed);
+}
+
+// transport.pool-rejected-command: a job command the full transport pool
+// rejects locally (nothing sent) is retried with the contract backoff while
+// the retry is sent before the lease deadline; an ordinary request fails at
+// once (fake clock, FAIL_FAST pool of one).
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.conv : to;
+    import std.exception : collectException;
+    import std.format : format;
+    foreach (scenario; ["admitted", "deadline", "ordinary"])
+    {
+        auto port = Chan!int.make;
+        auto count = Chan!int.make;
+        auto quit = Chan!int.make;
+        auto server = spawnBackground(&statusThenOkServer, 500, 0, port, count, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        auto clock = new TestClock(10_000);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+            "CAMUNDA_SDK_HTTP_POOL_OVERFLOW": "FAIL_FAST",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "100",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "2000",
+        ];
+        auto t = new Transport(o.withClock(clock));
+        scope (exit) t.close();
+        JobLease lease;
+        lease.deadlineMs = 11_000;
+        t.registerJobLease("1", lease);
+        // The pool is full (a pending long poll) until the third try.
+        t._pool.holdSlotForTest(true);
+        int tries;
+        afterAuthHook = (string) {
+            if (++tries == 3 && scenario == "admitted") t._pool.holdSlotForTest(false);
+        };
+        scope (exit) afterAuthHook = null;
+        Exception err;
+        if (scenario == "ordinary")
+            err = collectException(t.requestJson("POST", "/process-instances", JSONValue.emptyObject, null));
+        else
+            err = collectException(t.requestJson("POST", "/jobs/1/completion", JSONValue.emptyObject, null));
+        quit.put(1);
+        server.join();
+        joined = true;
+        int sent;
+        count.take(sent);
+        final switch (scenario)
+        {
+        case "admitted":
+            assert(err is null, err is null ? "" : err.msg);
+            assert(tries == 3 && sent == 1, format("%s tries, %s sent", tries, sent));
+            assert(clock.nowMs == 10_300, clock.nowMs.to!string); // 100 + 200 ms backoff
+            break;
+        case "deadline":
+            // Retries at 10_100, 10_300, 10_700; the next (800 ms) would land
+            // past the 11_000 deadline.
+            assert(cast(PoolRejectedException) err !is null, err is null ? "no error" : err.msg);
+            assert(isJobCommandFailureFor(err, "1"));
+            assert(tries == 4 && sent == 0, format("%s tries, %s sent", tries, sent));
+            assert(clock.nowMs == 10_700, clock.nowMs.to!string);
+            break;
+        case "ordinary":
+            assert(cast(PoolRejectedException) err !is null, err is null ? "no error" : err.msg);
+            assert(tries == 1 && sent == 0 && clock.nowMs == 10_000, format("%s tries, %s sent", tries, sent));
+            break;
+        }
+    }
 }
