@@ -728,9 +728,16 @@ final class HttpEngine
     /// Idle time after which the I/O thread exits.
     enum long idleExitMs = 5_000;
 
+    /// An engine for at most `maxConnections` ordinary requests at once
+    /// (and the default 8 long-poll connections).
+    this(int maxConnections = 16)
+    {
+        this(maxConnections, 8);
+    }
+
     /// `longPolls`: connections the long-poll pool may hold on this engine,
     /// so the shared connection cache keeps them alive too.
-    this(int maxConnections = 16, int longPolls = 8)
+    this(int maxConnections, int longPolls)
     {
         longPollConns = longPolls > 0 ? longPolls : 8;
         lock = new Lock;

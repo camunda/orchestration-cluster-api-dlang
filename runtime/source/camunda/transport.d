@@ -319,6 +319,9 @@ final class Transport
                 HttpRequest req = baseRequest(method, path, query, server);
                 req.contentType = contentType;
                 req.rawBody = payload.dup;
+                // A raw JSON create that awaits completion waits like one
+                // built from a `JSONValue`: keep it off the ordinary pool.
+                req.longPoll = req.longPoll || isRawLongWait(method, path, contentType, req.rawBody);
                 req.freshConnection = needsFreshConnection(method, path, fenced);
                 req.singleSend = needsSingleSend(method, path);
                 applySendBefore(req, sendBeforeMs);
@@ -1135,6 +1138,25 @@ bool hasLeaseToken(const JSONValue body_)
     if (auto p = "jobLeaseToken" in body_.objectNoRef)
         return p.type == JSONType.string && p.str.length > 0;
     return false;
+}
+
+/// `isLongWait` for a raw body: only a JSON body can await completion.
+bool isRawLongWait(string method, string path, string contentType, const(ubyte)[] rawBody)
+{
+    return isJsonContentType(contentType) && isLongWait(method, path, cast(string) rawBody.idup);
+}
+
+unittest
+{
+    // Raw creates that await completion go to the long-poll pool too, so
+    // they cannot fill the ordinary pool their job completions need.
+    const body_ = cast(const(ubyte)[]) `{"processDefinitionId":"p","awaitCompletion":true}`;
+    assert(isRawLongWait("POST", "/process-instances", "application/json", body_));
+    assert(isRawLongWait("POST", "/process-instances", "application/json; charset=utf-8", body_));
+    assert(!isRawLongWait("POST", "/process-instances", "multipart/form-data; boundary=x", body_));
+    assert(!isRawLongWait("POST", "/process-instances", "application/json",
+        cast(const(ubyte)[]) `{"awaitCompletion":false}`));
+    assert(isRawLongWait("POST", "/jobs/activation", "application/json", cast(const(ubyte)[]) `{}`));
 }
 
 /// Whether `contentType` is JSON (`application/json`, any parameters).
