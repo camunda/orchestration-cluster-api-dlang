@@ -1,3 +1,10 @@
+# [11.0.0-alpha.64](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.63...v11.0.0-alpha.64) (2026-12-22)
+
+
+### Bug Fixes
+
+* **transport:** give each pool its own connection cache and count real sockets ([#228](https://github.com/camunda/orchestration-cluster-api-dlang/issues/228)) ([a3819a9](https://github.com/camunda/orchestration-cluster-api-dlang/commit/a3819a91ca14ca3ca980631d943e59357bf17ad5)), closes [#223](https://github.com/camunda/orchestration-cluster-api-dlang/issues/223) [#212](https://github.com/camunda/orchestration-cluster-api-dlang/issues/212)
+
 # [11.0.0-alpha.63](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.62...v11.0.0-alpha.63) (2026-12-22)
 
 
