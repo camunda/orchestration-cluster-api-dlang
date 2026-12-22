@@ -659,6 +659,17 @@ HttpResult closedResult(ref const Submission s)
     return r;
 }
 
+/// The result for a queued submission that was never sent because the
+/// I/O thread failed to start.
+HttpResult startFailedResult(ref const Submission s, string why)
+{
+    HttpResult r;
+    r.tag = s.tag;
+    r.notSent = true;
+    r.error = "not sent: the HTTP I/O thread failed to start: " ~ why;
+    return r;
+}
+
 /// The result for a request in flight when the engine closed: it was sent,
 /// so the server may have applied it. Not retried, and reported as an
 /// unknown outcome rather than a configuration error.
@@ -697,6 +708,12 @@ final class HttpEngine
     /// Long polls the connection cache keeps room for (outside `maxConns`).
     private int longPollConns = 8;
     private shared long opened, sent;
+    version (Windows) {} else
+    {
+        /// Numbers each queued submission, so a failed I/O thread start can
+        /// tell the submission whose `submit` throws from the others.
+        private long nextSubmitId;
+    }
     version (Windows)
     {
         /// Threads serving ordinary requests (at most `maxConns`), and the
@@ -856,6 +873,7 @@ final class HttpEngine
                     refused = true;
                     return;
                 }
+                s.id = ++nextSubmitId;
                 queue.put(s);
                 if (!running)
                 {
@@ -870,7 +888,7 @@ final class HttpEngine
                     multiWakeup(multi);
                 }
             });
-            if (start) startIoThread();
+            if (start) startIoThread(s.id);
         }
     }
 
@@ -879,20 +897,39 @@ final class HttpEngine
         /// Join the retiring I/O thread, then start its replacement (or,
         /// once closed, end what is queued). Called by the `submit` that
         /// claimed the start.
-        private void startIoThread()
+        private void startIoThread(long ownId)
         {
-            // A failed start must not leave the engine marked running.
-            scope (failure) lock.run({ running = false; });
             closeLock.run({
                 auto retired = lock.run({ auto h = io; io = JoinHandle.init; return h; });
                 retired.join(false);
+                Submission[] orphans;
+                Exception failure;
                 const spawned = lock.run({
                     if (closed) return false;
                     import camunda.curlio : ioLoop;
-                    io = spawnBackground(&ioLoop, threadSafe);
+                    try io = spawnBackground(&ioLoop, threadSafe);
+                    catch (Exception e)
+                    {
+                        // No thread owns the queue: take back everything
+                        // queued for this start (#199). The caller's own
+                        // submission fails by the exception `submit`
+                        // rethrows; every other one gets a not-sent result
+                        // here, so each is ended exactly once and a later
+                        // start never sends one whose slot was released.
+                        failure = e;
+                        running = false;
+                        Submission q;
+                        while (queue.tryTake(q)) if (q.id != ownId) orphans ~= q;
+                        return false;
+                    }
                     stopThreadsAtExit();
                     return true;
                 });
+                if (failure !is null)
+                {
+                    foreach (ref q; orphans) deliverQuietly(q, startFailedResult(q, failure.msg));
+                    throw failure;
+                }
                 if (spawned) return;
                 // `close` ran first (it drains under `closeLock` too) or is
                 // waiting for us: end anything queued meanwhile.

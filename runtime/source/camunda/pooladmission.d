@@ -696,6 +696,18 @@ final class AdmissionPool
                 deliverQuietly(a.w, late);
                 continue;
             }
+            // `close` may have begun while the hook ran: never hand a call
+            // to the engine once the pool is closing (#199). `close` sets
+            // `_closing` before it joins the reaper, so the reaper always
+            // sees it here.
+            import core.atomic : atomicLoad;
+            if (atomicLoad(_closing))
+            {
+                auto c = closedResult();
+                release(a.slot, c);
+                deliverQuietly(a.w, c);
+                continue;
+            }
             auto req = a.w.req.toRequest;
             if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, now - a.w.startMs);
             auto sink = PoolSink.of(threadSafe, a.slot, a.w.sink);
@@ -1371,4 +1383,60 @@ unittest
         override bool retryCancelled() { throw new Exception("x"); }
     }
     assert(AdmissionPool.preSend(10, 0, 80, 50, new Throws).notSent);
+}
+
+// Review (#199): a deferred call whose cancellation hook is still running
+// on the reaper when `close` begins is not handed to the (still open)
+// engine afterwards: it ends as closed, not sent.
+version (unittest) private final class GateCancel : RetryCancellation
+{
+    import core.atomic : atomicLoad, atomicStore;
+    private shared bool armed;
+    Chan!int entered, go;
+    this() { entered = Chan!int.make; go = Chan!int.make; }
+    void arm() { atomicStore(armed, true); }
+    override bool retryCancelled()
+    {
+        if (atomicLoad(armed))
+        {
+            atomicStore(armed, false);
+            entered.put(1);
+            int x;
+            go.take(x);
+        }
+        return false;
+    }
+}
+
+unittest
+{
+    import camunda.safeio : sleepMs;
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    const held = pool.admit();
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 10_000;
+    auto gate = new GateCancel;
+    pool.submit(a, sink, 9, gate);
+    gate.arm();
+    HttpResult freed;
+    pool.release(held, freed);
+    int x;
+    gate.entered.take(x); // the reaper is inside the hook
+    static void closer(ThreadSafe!AdmissionPool p) { p.get.close(); }
+    auto h = spawnBackground(&closer, pool.threadSafe);
+    sleepMs(100); // let `close` start and wait for the reaper
+    gate.go.put(1);
+    h.join(false);
+    HttpResult r;
+    ch.take(r);
+    assert(r.tag == 9 && r.error == engineClosedError, r.error);
 }
