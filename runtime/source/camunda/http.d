@@ -58,6 +58,8 @@ struct HttpRequest
     bool revocationHardFail;
     /// Send the request bytes at most once: see `WireRequest.singleSend`.
     bool singleSend;
+    /// Admitted by the transport pool: see `WireRequest.pooled`.
+    bool pooled;
 }
 
 struct HttpResponse
@@ -383,6 +385,11 @@ struct WireRequest
     /// error after sending); without libcurl's pre-send hook (before 7.80)
     /// the request goes on a new connection instead.
     bool singleSend;
+    /// Admitted by the transport pool, which counts one stream per
+    /// connection: the request is kept on HTTP/1.1 so HTTP/2 never
+    /// multiplexes two calls on one socket. Other requests (OAuth token
+    /// fetches, standalone `perform`) keep HTTP/2 negotiation.
+    bool pooled;
 
     /// The request this was made from.
     HttpRequest toRequest() const
@@ -409,6 +416,7 @@ struct WireRequest
         r.freshConnection = freshConnection;
         r.sendBeforeMonoMs = sendBeforeMonoMs;
         r.singleSend = singleSend;
+        r.pooled = pooled;
         return r;
     }
 }
@@ -462,6 +470,7 @@ WireRequest toWire(const ref HttpRequest req)
     w.freshConnection = req.freshConnection;
     w.sendBeforeMonoMs = req.sendBeforeMonoMs;
     w.singleSend = req.singleSend;
+    w.pooled = req.pooled;
     return w;
 }
 
@@ -1806,4 +1815,18 @@ unittest
     try r.get;
     catch (BackpressureException e) bp = e.status == 0;
     assert(bp);
+}
+
+// Only pool-admitted requests are pinned to HTTP/1.1 (curlio.d): the flag
+// must survive the copy to the I/O thread and back, and default to off so
+// OAuth token fetches and standalone calls keep HTTP/2 negotiation.
+unittest
+{
+    HttpRequest req;
+    req.method = "GET";
+    req.url = "http://localhost/";
+    assert(!toWire(req).pooled);
+    req.pooled = true;
+    const w = toWire(req);
+    assert(w.pooled && w.toRequest().pooled);
 }

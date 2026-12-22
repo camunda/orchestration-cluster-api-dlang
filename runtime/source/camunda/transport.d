@@ -742,6 +742,7 @@ final class Transport
         try
         {
             slot = poolAdmit(pool, _config, req.timeoutMs > 0 ? req.timeoutMs : long.max);
+            req.pooled = true;
             if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, slot.waitedMs);
         }
         catch (BackpressureException e)
@@ -892,6 +893,7 @@ final class Transport
     {
         if (req.longPoll) return perform(req);
         const slot = poolAdmit(pool, _config, req.timeoutMs > 0 ? req.timeoutMs : long.max);
+        req.pooled = true;
         if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, slot.waitedMs);
         bool done;
         scope (exit) if (!done) poolDone(pool, slot, true, 0);

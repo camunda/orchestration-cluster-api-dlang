@@ -426,8 +426,10 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
 
     // The transport pool counts one stream per connection: keep every
     // pooled request on HTTP/1.1 so HTTP/2 never multiplexes two calls on
-    // one socket behind the kernel's back.
-    if (curl_easy_setopt(e, CurlOption.http_version, cast(c_long) 2 /* CURL_HTTP_VERSION_1_1 */) != 0)
+    // one socket behind the kernel's back. libcurl does not reuse an HTTP/2
+    // connection for an HTTP/1.1 request, so unpooled HTTP/2 traffic keeps
+    // its own connections.
+    if (req.pooled && curl_easy_setopt(e, CurlOption.http_version, cast(c_long) 2 /* CURL_HTTP_VERSION_1_1 */) != 0)
         return fail("cannot force HTTP/1.1 on this libcurl");
 
     // TLS.
