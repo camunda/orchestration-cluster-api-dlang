@@ -328,12 +328,16 @@ unittest // PollState: the streak saturates at errorStreakLast
 unittest // PollState: a full batch re-polls at once whatever the interval; empty waits it
 {
     auto p = PollState.make(5_000);
-    const full = p.step(PollEvent.activateOk, 4);
-    assert(full.ready && full.minMs == 0 && full.pacing == PollPacing.immediate);
     const empty = p.step(PollEvent.activateOk, 0);
     assert(!empty.ready && empty.minMs == 5_000 && empty.pacing == PollPacing.empty);
     assert(!p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 4_999).ready);
     assert(p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 5_000).ready);
+    // After the empty poll set a 5 s wait, a full batch clears it.
+    p.step(PollEvent.activateOk, 0);
+    const full = p.step(PollEvent.activateOk, 4);
+    assert(full.ready && full.minMs == 0 && full.pacing == PollPacing.immediate,
+        "a full batch did not clear the empty-poll wait");
+    assert(p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 0).ready);
 }
 
 unittest // PollState: a tick during an error backoff is ready only from the window's low end

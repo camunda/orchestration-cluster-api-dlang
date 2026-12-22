@@ -240,6 +240,9 @@ final class WorkerControl : JobCommandStats
     // Test-only: handler threads that have left `handlerLoop`, so a test
     // can wait for a detached handler's bookkeeping without sleeping.
     version (unittest) private shared long handlerExits;
+    // Test-only: timed waits the dispatcher entered with an activation
+    // backoff pending, after it checked `stopping`.
+    version (unittest) private shared long backoffWaits;
 
     /// Ask the worker to stop: it activates no more jobs, finishes the ones
     /// it holds, and `run` returns (within the shutdown timeout).
@@ -1415,6 +1418,7 @@ final class JobWorker
             // idle or backing off), so the worker stops on time.
             if (!stopping) deadline = min(deadline, now + stopPollMs);
             if (wanted && !activating) deadline = min(deadline, max(now + 1, max(nextActivationMs, authHoldUntilMs)));
+            version (unittest) if (wanted && !activating && nextActivationMs > now) ctl.count!"backoffWaits";
             const got = deadline == long.max ? events.take(ev) : takeUntil(events, ev, clock, deadline);
             if (got) handle(ev);
         }
@@ -4572,7 +4576,7 @@ unittest
 
 // Shutdown during the activation error backoff: a 503 opens a [1000, 2000]
 // ms window (default base, jitter at the top). `stop` is sent only once the
-// worker has counted the failure (it then enters the backoff), and `run`
+// dispatcher waits in that backoff with the retry pending, and `run`
 // returns promptly after it without sending another activation.
 unittest
 {
@@ -4610,6 +4614,7 @@ unittest
     int seen;
     assert(asks.takeFor(seen, 1_000), "server did not report its activation count");
     const s = worker.stats;
+    assert(returned >= stopAt, format("run returned %d ms before the stop", stopAt - returned));
     assert(returned - stopAt < 500, format("stop waited out the error backoff (%d ms): %s", returned - stopAt, s));
     assert(seen == 1, format("server saw %d activations: %s", seen, s));
     assert(s.activationFailures == 1 && s.activated == 0 && s.unaccounted == 0, format("%s", s));
@@ -4637,17 +4642,19 @@ unittest
 
 version (unittest)
 {
-    /// Stop the worker once it has counted an activation failure (the
-    /// worker-side signal that it is entering the retry backoff); report the
-    /// stop time, or 0 on timeout.
+    /// Stop the worker once it has counted an activation failure and its
+    /// dispatcher has entered a timed wait with the retry pending (after it
+    /// checked `stopping`); report the stop time, or 0 on timeout.
     private void stopOnActivationFailure(ThreadSafe!WorkerControl ctl, Chan!long stoppedAt)
     {
         import camunda.safeio : monoNowMs, sleepMs;
+        import core.atomic : atomicLoad;
         const deadline = monoNowMs + 20_000;
         long at;
         while (monoNowMs < deadline)
         {
-            if (ctl.get.stats.activationFailures >= 1) { at = monoNowMs; break; }
+            if (ctl.get.stats.activationFailures >= 1 && atomicLoad(ctl.get.backoffWaits) >= 1)
+            { at = monoNowMs; break; }
             sleepMs(1);
         }
         ctl.get.stop();
