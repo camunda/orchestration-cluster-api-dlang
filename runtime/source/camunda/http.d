@@ -545,7 +545,7 @@ struct HttpResult
             throw a;
         }
         if (abandoned) throw new RequestAbandonedException(error);
-        if (poolRejected) throw new BackpressureException(error);
+        if (poolRejected) throw new PoolRejectedException(error);
         if (notSent) throw new SendDeadlineException(error);
         if (configError) throw new CamundaException(error);
         if (error.length)
