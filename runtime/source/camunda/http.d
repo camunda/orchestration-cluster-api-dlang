@@ -1736,7 +1736,7 @@ unittest
 unittest
 {
     import std.conv : to;
-    import camunda.safeio : monoNowMs, runStopAtExit;
+    import camunda.safeio : monoNowMs, runStopAtExit, sleepMs;
 
     auto port = Chan!int.make;
     auto server = spawn(&slowServer, port, Chan!int.make, 0);
@@ -1756,9 +1756,14 @@ unittest
     assert(engine.threadsAlive >= 1, "the engine thread exited before idling");
     const exitId = engine.lock.run({ return engine.exitStop; });
     assert(exitId != 0, "an idle engine is not stopped at exit");
+    // Let the thread enter its idle `curl_multi_poll` (1,000 ms timeout)
+    // after delivering the result. Unwoken, it would notice `closing` only
+    // when that poll times out, ~900 ms from here: well past the bound below,
+    // so a missing wakeup fails this test.
+    sleepMs(100);
     const start = monoNowMs;
     assert(runStopAtExit(exitId));
-    assert(monoNowMs - start < HttpEngine.idleExitMs / 2,
+    assert(monoNowMs - start < 400,
         "the exit stops waited for the idle timeout instead of waking the I/O thread");
     assert(engine.threadsAlive == 0, "an idle engine thread outlived the exit stops");
 }
