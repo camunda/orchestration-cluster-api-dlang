@@ -66,6 +66,16 @@ struct HttpResponse
     string body_;
     immutable(ubyte)[] bytes;
     string contentType;
+    /// New connections the request opened (0: it reused a pooled one;
+    /// unknown on Windows, reported as 0).
+    long connects;
+    /// When the request's bytes went on the wire, and when its response
+    /// arrived (`monoNowMs`); 0 when unknown.
+    long sentAtMs, respondedAtMs;
+    /// Filled by `Transport` from the transport pool (transport.pool-overflow):
+    /// admission until the bytes were on the wire, and from then until the
+    /// response.
+    long queuedMs, serverMs;
 }
 
 /// The active backend of libcurl's `ssl_version` string.
@@ -1009,7 +1019,10 @@ final class HttpEngine
                     import camunda.winhttp : winHttpPerform;
                     auto req = s.req.toRequest;
                     req.timeoutMs = left;
+                    const sentAt = monoNowMs;
                     r.response = winHttpPerform(req);
+                    r.response.sentAtMs = sentAt;
+                    r.response.respondedAtMs = monoNowMs;
                 }
                 catch (SendDeadlineException ex) r = sendDeadlineResult(s);
                 catch (NetworkException ex)

@@ -11,12 +11,13 @@ import camunda.auth;
 import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
-import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken;
+import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, CallTiming, InitiationAdmission,
+    InitiationOverflow, PermitToken, PoolAcquire, TransportPoolState, splitTiming;
 import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
 import camunda.retry;
-import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, cancelStopAtExit, monoNowMs, spawnBackground, stopAtExit;
+import camunda.safeio : Chan, JoinHandle, Lock, Locked, ThreadSafe, cancelStopAtExit, monoNowMs, spawnBackground, stopAtExit;
 import camunda.version_ : sdkUserAgent;
 import std.json;
 
@@ -133,6 +134,9 @@ final class Transport
     // (camunda.contract.AuthBackoffState), under `_authLock`.
     private Lock _authLock;
     private AuthBackoffState _authBackoff;
+    // transport.pool-overflow: every ordinary request is admitted here
+    // (camunda.contract.TransportPoolState) before it reaches the engine.
+    private shared Locked!TransportPoolState _pool;
 
     /// This transport as a value other threads may hold (`spawn` arguments).
     ThreadSafe!Transport threadSafe()
@@ -150,7 +154,14 @@ final class Transport
         _clock = options.clock is null ? liveClock() : options.clock;
         _auth = new Authentication(_config, _clock);
         _bp = new BackpressureManager(_config.backpressureProfile, _clock);
-        _engine = new HttpEngine(_config.httpMaxConnections);
+        {
+            import core.atomic : atomicStore;
+            atomicStore(_pool, new shared Locked!TransportPoolState(newTransportPool(_config)));
+        }
+        // The engine carries the pool's wire capacity, plus one connection
+        // for the OAuth token request (it runs on this engine, outside the
+        // pool), so an admitted call never waits in the engine's queue.
+        _engine = new HttpEngine(pool().get().connections + 1);
         // OAuth token requests run on this transport's engine, so `close`
         // ends and joins them too (never on the shared default engine).
         _auth.engine = _engine;
@@ -722,7 +733,31 @@ final class Transport
             catch (Exception) {}
             return;
         }
-        _engine.submit(req, p.sink, p.tag);
+        if (req.longPoll)
+        {
+            _engine.submit(req, p.sink, p.tag);
+            return;
+        }
+        PoolSlot slot;
+        try slot = poolAdmit(pool, _config);
+        catch (BackpressureException e)
+        {
+            // Nothing was sent: delivered as a not-sent network error.
+            HttpResult r;
+            r.tag = p.tag;
+            r.error = e.msg;
+            r.stage = SendStage.notSent;
+            try p.sink.get.deliver(r);
+            catch (Exception) {}
+            return;
+        }
+        auto sink = PoolSink.of(pool, slot, p.sink);
+        try _engine.submit(req, sink, p.tag);
+        catch (Exception e)
+        {
+            poolDone(pool, slot, false, 0);
+            throw e;
+        }
     }
 
     /// The preparation thread: gets the auth headers (which may fetch a
@@ -821,9 +856,47 @@ final class Transport
         return _authLock.run({ return _authBackoff.windowOpen(_clock.nowMs); });
     }
 
+    /// A snapshot of the transport pool (transport.pool-overflow): cap,
+    /// connections, calls in flight, open connections and reconnects.
+    TransportPoolState poolState() { return pool().get(); }
+
+    private shared(Locked!TransportPoolState) pool()
+    {
+        import core.atomic : atomicLoad;
+        return atomicLoad(_pool);
+    }
+
+    /// Take a transport pool slot for `req` (see `poolAdmit`); long polls
+    /// (job activation, `awaitCompletion`) are not counted: they hold their
+    /// own connections for up to their whole request timeout.
+    private HttpResponse admitted(ref HttpRequest req,
+        scope HttpResponse delegate(ref HttpRequest) @safe perform)
+    {
+        if (req.longPoll) return perform(req);
+        const slot = poolAdmit(pool, _config);
+        bool done;
+        scope (exit) if (!done) poolDone(pool, slot, true, 0);
+        HttpResponse res;
+        try res = perform(req);
+        catch (NetworkException e)
+        {
+            // The call's connection is gone (or was never set up).
+            done = true;
+            poolDone(pool, slot, e.stage != SendStage.notSent, 0);
+            throw e;
+        }
+        done = true;
+        poolDone(pool, slot, false, res.connects);
+        const t = splitTiming(slot.admittedAtMs, res.sentAtMs ? res.sentAtMs : slot.admittedAtMs,
+            res.respondedAtMs ? res.respondedAtMs : monoNowMs);
+        res.queuedMs = t.queuedMs;
+        res.serverMs = t.serverMs;
+        return res;
+    }
+
     private HttpResponse send(ref HttpRequest req)
     {
-        auto res = _engine.perform(req);
+        auto res = admitted(req, (ref HttpRequest r) => _engine.perform(r));
         if (res.status >= 200 && res.status < 300)
         {
             authStep(AuthEvent.requestOk);
@@ -842,6 +915,115 @@ private struct Prepared
     bool longPoll;
     long timeoutMs;
     long sendBeforeMs = long.max; // on the transport clock; see `applySendBefore`
+}
+
+/// An admitted call: whether the kernel had it open a connection, and when.
+struct PoolSlot
+{
+    bool newConnection;
+    long admittedAtMs;
+}
+
+/// The transport pool `config` asks for: sized from the admission cap
+/// (`httpMaxConnections`), HTTP/1.1 (one stream per connection).
+TransportPoolState newTransportPool(const ref CamundaConfig config)
+{
+    const overflow = config.httpPoolOverflow == HttpPoolOverflow.block
+        ? InitiationOverflow.block : InitiationOverflow.failFast;
+    return TransportPoolState.make(config.httpMaxConnections, 1, overflow, config.httpPoolMaxWaitMs);
+}
+
+/// Admit one call through the transport pool (`Pool_Acquire`): at once
+/// under the cap; over it, `failFast` raises and `block` waits in the
+/// kernel until a call is released, raising once it has waited
+/// `httpPoolMaxWaitMs`. The raised `BackpressureException` has status 0:
+/// nothing was sent.
+PoolSlot poolAdmit(shared Locked!TransportPoolState pool, const ref CamundaConfig config)
+{
+    import core.atomic : atomicLoad;
+    import std.conv : to;
+    const start = monoNowMs;
+    long waited;
+    for (;;)
+    {
+        PoolAcquire r;
+        atomicLoad(pool).update((ref TransportPoolState p) { r = p.acquire(waited); });
+        final switch (r.admission)
+        {
+        case InitiationAdmission.admitted:
+            return PoolSlot(r.newConnection, monoNowMs);
+        case InitiationAdmission.wait:
+            // Wait for a release, never past the deadline, then ask again.
+            const left = config.httpPoolMaxWaitMs - (monoNowMs - start);
+            atomicLoad(pool).await((ref const TransportPoolState p) => p.inFlight < p.cap,
+                (ref TransportPoolState p) {}, left > 1 ? left : 1);
+            const w = monoNowMs - start;
+            waited = w > 0 ? w : 1; // a retry is never a first try
+            break;
+        case InitiationAdmission.rejected:
+            throw new BackpressureException("transport pool full: " ~ config.httpMaxConnections.to!string
+                ~ " calls in flight (CAMUNDA_SDK_HTTP_MAX_CONNECTIONS)"
+                ~ (config.httpPoolOverflow == HttpPoolOverflow.block
+                    ? ", waited " ~ (monoNowMs - start).to!string ~ " ms" : ""));
+        }
+    }
+}
+
+/// Release an admitted call (`Pool_Release`). `connectionLost`: its
+/// connection failed, so the kernel records it closed (`Pool_Connection_Closed`)
+/// and the call held no stream on an open one. `connects`: connections the
+/// call opened; one opened where the kernel expected reuse means a pooled
+/// connection had closed meanwhile (the server or the idle timeout), so it
+/// is recorded closed and its replacement counts as a reconnect.
+void poolDone(shared Locked!TransportPoolState pool, PoolSlot slot, bool connectionLost, long connects)
+{
+    import core.atomic : atomicLoad;
+    atomicLoad(pool).update((ref TransportPoolState p) {
+        if (connectionLost)
+        {
+            p.connectionClosed(1);
+            p.release(true);
+            return;
+        }
+        if (connects > 0 && !slot.newConnection) p.connectionClosed(0);
+        p.release(false);
+    });
+}
+
+/// Releases a `submitJson` request's pool slot when its result arrives, then
+/// passes the result on.
+private final class PoolSink : HttpSink
+{
+    private shared Locked!TransportPoolState pool;
+    private PoolSlot slot;
+    private ThreadSafe!HttpSink inner;
+
+    static ThreadSafe!HttpSink of(shared Locked!TransportPoolState pool, PoolSlot slot, ThreadSafe!HttpSink inner)
+    {
+        auto s = new PoolSink;
+        import core.atomic : atomicLoad, atomicStore;
+        atomicStore(s.pool, atomicLoad(pool));
+        s.slot = slot;
+        s.inner = inner;
+        // Immutable after construction; the pool is `Locked`, `inner` is
+        // thread-safe by its own claim.
+        return ThreadSafe!HttpSink.assumeThreadSafe(s);
+    }
+
+    override void deliver(HttpResult r)
+    {
+        const lost = r.error.length && !r.configError && !r.notSent && r.stage != SendStage.notSent;
+        import core.atomic : atomicLoad;
+        poolDone(atomicLoad(pool), slot, lost, r.error.length ? 0 : r.response.connects);
+        if (!r.error.length)
+        {
+            const t = splitTiming(slot.admittedAtMs, r.response.sentAtMs ? r.response.sentAtMs : slot.admittedAtMs,
+                r.response.respondedAtMs ? r.response.respondedAtMs : monoNowMs);
+            r.response.queuedMs = t.queuedMs;
+            r.response.serverMs = t.serverMs;
+        }
+        inner.get.deliver(r);
+    }
 }
 
 /// `POST /jobs/activation` (with or without a leading slash or query): a
@@ -864,7 +1046,7 @@ bool isJobActivation(string method, string path) pure nothrow @nogc
 /// cost a TCP/TLS handshake each time, so activations keep reusing connections.
 bool needsSingleSend(string method, string path) pure nothrow @nogc
 {
-    return isJobCommand(method, path) || isJobActivation(method, path);
+    return isJobCommand(method, path) || isJobActivation(method, path) || isNonIdempotentCall(method, path);
 }
 
 unittest
@@ -1056,9 +1238,12 @@ interface JobCommandStats
 /// a hidden re-send of a job activation (#177, `needsSingleSend`).
 bool needsFreshConnection(string method, string path, bool fenced)
 {
-    // A reused connection lets libcurl silently resend a POST when the
-    // connection closes without a response: never for createProcessInstance (#168).
-    if (isNonIdempotentCall(method, path)) return true;
+    // A reused connection lets the HTTP library silently resend a POST when
+    // the connection closes without a response: never for
+    // createProcessInstance (#168). With libcurl, `singleSend` stops that
+    // re-send and the call keeps reusing pooled connections (#199,
+    // transport.reuse); WinHTTP has no such hook, so it takes a new one.
+    version (Windows) if (isNonIdempotentCall(method, path)) return true;
     return !fenced && isJobCommand(method, path) && jobCommandKind(path) != JobCommandKind.complete;
 }
 
@@ -1069,8 +1254,11 @@ unittest
     assert(!needsFreshConnection("POST", "/jobs/1/failure", true));
     assert(!needsFreshConnection("POST", "/jobs/1/completion", false));
     assert(!needsFreshConnection("POST", "/jobs/activation", false));
-    assert(needsFreshConnection("POST", "/process-instances", false));
-    assert(needsFreshConnection("POST", "/process-instances", true));
+    // createProcessInstance reuses connections; its hidden re-send is
+    // stopped by `singleSend` instead (#199). WinHTTP has no such hook.
+    version (Windows) assert(needsFreshConnection("POST", "/process-instances", false));
+    else assert(!needsFreshConnection("POST", "/process-instances", false));
+    assert(needsSingleSend("POST", "/process-instances"));
     assert(!needsFreshConnection("POST", "/process-instances/search", false));
     assert(jsonHasLeaseToken(`{"jobLeaseToken":"t"}`));
     assert(!jsonHasLeaseToken(`{"jobLeaseToken":""}`) && !jsonHasLeaseToken("") && !jsonHasLeaseToken("{nope"));
@@ -2963,4 +3151,182 @@ unittest
     assert(!t.authStep(AuthEvent.probe).probeAllowed);
     t.recordOutcome(null);
     assert(t.authWindowOpen());
+}
+
+version (unittest)
+{
+    /// A keep-alive HTTP/1.1 server on one thread: answers every request
+    /// `{}` after `latencyMs`, keeps each connection open, and when `quit`
+    /// has a value puts its accepted connections and peak concurrent
+    /// requests on `stats` (two values).
+    private void keepAliveServer(int latencyMs, Chan!int port, Chan!int stats, Chan!int quit)
+    {
+        import std.algorithm.searching : countUntil;
+        import std.conv : to;
+        import std.socket : TcpSocket, InternetAddress, SocketSet, Socket;
+        import std.string : indexOf, toLower;
+        import core.time : msecs;
+        static struct Conn { Socket s; char[] buf; long[] due; }
+        auto listener = new TcpSocket();
+        scope (exit) listener.close();
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(512);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        Conn[] conns;
+        int accepted, peak;
+        auto ready = new SocketSet;
+        for (;;)
+        {
+            int q;
+            if (quit.tryTake(q)) break;
+            ready.reset();
+            ready.add(listener);
+            foreach (ref c; conns) if (c.s !is null) ready.add(c.s);
+            Socket.select(ready, null, null, 2.msecs);
+            if (ready.isSet(listener))
+            {
+                conns ~= Conn(listener.accept());
+                accepted++;
+            }
+            const now = monoNowMs;
+            int open;
+            foreach (ref c; conns)
+            {
+                if (c.s is null) continue;
+                if (ready.isSet(c.s))
+                {
+                    char[8192] chunk;
+                    const n = c.s.receive(chunk[]);
+                    if (n <= 0) { c.s.close(); c.s = null; continue; }
+                    c.buf ~= chunk[0 .. n];
+                }
+                for (;;) // complete requests in the buffer
+                {
+                    const end = c.buf.indexOf("\r\n\r\n");
+                    if (end < 0) break;
+                    long len;
+                    foreach (line; c.buf[0 .. end].toLower.idup.splitLines)
+                        if (line.length > 15 && line[0 .. 15] == "content-length:") len = line[15 .. $].strip.to!long;
+                    if (c.buf.length < end + 4 + len) break;
+                    c.buf = c.buf[end + 4 + len .. $].dup;
+                    c.due ~= now + latencyMs;
+                }
+                while (c.due.length && c.due[0] <= now)
+                {
+                    c.s.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+                    c.due = c.due[1 .. $];
+                }
+                open += cast(int) c.due.length;
+            }
+            if (open > peak) peak = open;
+        }
+        foreach (ref c; conns) if (c.s !is null) c.s.close();
+        stats.put(accepted);
+        stats.put(peak);
+    }
+
+    private string[] splitLines(string s)
+    {
+        import std.string : splitLines;
+        return s.splitLines;
+    }
+
+    private string strip(string s)
+    {
+        import std.string : strip;
+        return s.strip;
+    }
+
+    private void createLoop(ThreadSafe!Transport t, int calls, Chan!int done)
+    {
+        int ok;
+        foreach (_; 0 .. calls)
+        {
+            try
+            {
+                t.get.requestJson("POST", "/process-instances", JSONValue.emptyObject, null);
+                ok++;
+            }
+            catch (Exception) {}
+        }
+        done.put(ok);
+    }
+}
+
+// #199 (transport.reuse / transport.capacity): concurrent createProcessInstance
+// calls are admitted through the transport pool and reuse its keep-alive
+// connections: never more connections than the cap, nor more calls in flight
+// on the wire, and every call succeeds (BLOCK waits in the kernel).
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import camunda.safeio : spawn;
+    auto port = Chan!int.make;
+    auto stats = Chan!int.make;
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&keepAliveServer, 20, port, stats, quit);
+    int p;
+    port.take(p);
+    CamundaOptions o;
+    o.config = [
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+        "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "4",
+        "CAMUNDA_SDK_HTTP_POOL_OVERFLOW": "BLOCK",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000",
+        "CAMUNDA_SDK_BACKPRESSURE_PROFILE": "LEGACY",
+    ];
+    auto t = new Transport(o);
+    auto done = Chan!int.make;
+    enum threads = 8, each = 10;
+    JoinHandle[threads] hs;
+    foreach (ref h; hs) h = spawn(&createLoop, t.threadSafe, each, done);
+    int ok;
+    foreach (_; 0 .. threads)
+    {
+        int n;
+        done.take(n);
+        ok += n;
+    }
+    foreach (ref h; hs) h.join();
+    const st = t.poolState;
+    t.close();
+    quit.put(1);
+    server.join();
+    int accepted, peak;
+    stats.take(accepted);
+    stats.take(peak);
+    assert(ok == threads * each, "calls failed: " ~ ok.to!string);
+    assert(st.cap == 4 && st.connections == 4 && st.inFlight == 0 && st.open <= 4, st.to!string);
+    assert(peak <= 4, "peak on the wire " ~ peak.to!string ~ " over the cap");
+    assert(accepted <= 4, accepted.to!string ~ " connections for a cap of 4: not reused");
+}
+
+// transport.pool-overflow: FAIL_FAST raises at once over the cap; BLOCK
+// waits and raises once it has waited maxWaitMs; a release admits again.
+unittest
+{
+    import core.atomic : atomicLoad;
+    import std.exception : collectException;
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_OVERFLOW": "FAIL_FAST"]);
+    shared pool_ = new shared Locked!TransportPoolState(newTransportPool(cfg));
+    const a = poolAdmit(atomicLoad(pool_), cfg);
+    assert(a.newConnection);
+    auto e = collectException!BackpressureException(poolAdmit(atomicLoad(pool_), cfg));
+    assert(e !is null && e.status == 0 && e.attempts == 0);
+    poolDone(atomicLoad(pool_), a, false, 1);
+    assert(!poolAdmit(atomicLoad(pool_), cfg).newConnection, "a released connection is reused");
+
+    auto bcfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30"]);
+    shared bpool_ = new shared Locked!TransportPoolState(newTransportPool(bcfg));
+    const b = poolAdmit(atomicLoad(bpool_), bcfg);
+    const start = monoNowMs;
+    assert(collectException!BackpressureException(poolAdmit(atomicLoad(bpool_), bcfg)) !is null);
+    assert(monoNowMs - start >= 30, "BLOCK gave up before maxWaitMs");
+    poolDone(atomicLoad(bpool_), b, true, 0);
+    // The lost connection is replaced and counted as a reconnect.
+    assert(poolAdmit(atomicLoad(bpool_), bcfg).newConnection && atomicLoad(bpool_).get().reconnects == 1);
 }

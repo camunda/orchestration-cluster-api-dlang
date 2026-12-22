@@ -84,7 +84,14 @@ immutable Var[] CONFIG_REFERENCE = [
         ~ "`BackpressureException` (or `OutcomeUnknownException` if an earlier `createProcessInstance` attempt had an unknown outcome). A per-call override wins (see \"Backpressure on initiating calls\")."),
     Var("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", "16",
         "Most requests a client has in flight at once (they run on its I/O thread), which bounds its "
-        ~ "connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` come on top, so they never hold back a job completion."),
+        ~ "connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` come on top, so they never hold back a job completion. "
+        ~ "It is the transport pool's admission cap: the pool opens at most this many keep-alive connections and reuses them."),
+    Var("CAMUNDA_SDK_HTTP_POOL_OVERFLOW", "BLOCK",
+        "`BLOCK` or `FAIL_FAST`: what a call does when `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` calls are already in flight. "
+        ~ "`BLOCK` waits in the SDK for a free slot (up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`); `FAIL_FAST` raises "
+        ~ "`BackpressureException` (status 0, nothing sent) at once."),
+    Var("CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS", "30000",
+        "With `BLOCK`: how long a call waits for a free slot before it raises `BackpressureException`, in milliseconds (0 to 600000)."),
     Var("CAMUNDA_SDK_EVENTUAL_POLL_DEFAULT_MS", "10000",
         "Default overall timeout for `eventual` polling, in milliseconds."),
     Var("CAMUNDA_SDK_LOG_LEVEL", "info",

@@ -88,6 +88,8 @@ private final class Transfer
     /// The prereq callback stopped a second (hidden) send of a
     /// `singleSend` request: the first one went out.
     bool resendStopped;
+    /// When the transfer was added to the multi handle (`monoNowMs`).
+    long startedMs;
 }
 
 version (unittest) private shared long prereqDelayMs; // test hook: slow connection setup
@@ -225,6 +227,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
                 deliver(t.sub, failed);
                 continue;
             }
+            t.startedMs = monoNowMs;
             active[easyKey(t.easy)] = t;
             if (!w.req.longPoll) ordinary++;
         }
@@ -556,6 +559,12 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
         return r;
     }
     r.response.status = cast(int) status;
+    r.response.connects = opened;
+    r.response.respondedAtMs = monoNowMs;
+    // pretransfer: start until the request is about to go out (after DNS,
+    // connect and TLS, or at once on a reused connection).
+    const sentAt = t.startedMs + cast(long) (pretransfer * 1000);
+    r.response.sentAtMs = sentAt < r.response.respondedAtMs ? sentAt : r.response.respondedAtMs;
     r.response.contentType = t.contentType;
     r.response.bytes = t.body_.idup;
     r.response.body_ = ownText(t.body_);
