@@ -58,7 +58,7 @@ jobs:
   spec-ref-guard:
     needs: spec-ref
     permissions: {}
-    uses: camunda/sdk-infra/.github/workflows/sdk-spec-ref-guard.yml@1c5d205bc99a9845468de935a6a0891231cd2042 # v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-spec-ref-guard.yml@62273553be40389aa99fd3c1ebe5ae42e5296a0a # v1
     with:
       spec-ref: ${{ vars.SPEC_REF_OVERRIDE || needs.spec-ref.outputs.default-ref }}
       default-ref: ${{ needs.spec-ref.outputs.default-ref }}
@@ -96,7 +96,7 @@ jobs:
       contents: read
       security-events: read
       id-token: write   # Vault login in the gate's read-only collect job
-    uses: camunda/sdk-infra/.github/workflows/sdk-security-gate.yml@1c5d205bc99a9845468de935a6a0891231cd2042 # v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-security-gate.yml@62273553be40389aa99fd3c1ebe5ae42e5296a0a # v1
     with:
       # CodeQL cannot analyse D and the repo has no other code scanning tool, so
       # there is never an analysis to check. Add code-scanning back here if one
@@ -300,7 +300,7 @@ jobs:
     permissions:
       actions: read
       contents: read
-    uses: camunda/sdk-infra/.github/workflows/sdk-slack-notify.yml@1c5d205bc99a9845468de935a6a0891231cd2042 # v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-slack-notify.yml@62273553be40389aa99fd3c1ebe5ae42e5296a0a # v1
     with:
       repo-name: orchestration-cluster-api-dlang
       workflow-name: Publish
@@ -322,7 +322,7 @@ jobs:
       pull-requests: read    # an earlier fix PR that is still open
       copilot-requests: write
       id-token: write        # Vault JWT for the App key that opens the fix PR
-    uses: camunda/sdk-infra/.github/workflows/sdk-release-failure-analysis.yml@1c5d205bc99a9845468de935a6a0891231cd2042 # v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-release-failure-analysis.yml@62273553be40389aa99fd3c1ebe5ae42e5296a0a # v1
     with:
       repo-name: orchestration-cluster-api-dlang
       slack-channel-id: ${{ vars.SLACK_SDK_ALERTS_CHANNEL_ID }}
