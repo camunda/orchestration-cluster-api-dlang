@@ -4559,3 +4559,68 @@ unittest
     // handler exits: the job is already unaccounted.
     assert(s.unaccounted == 1 && s.actionFailures == 0 && s.outcomeUnknown == 0, format("%s", s));
 }
+
+// Shutdown during the activation error backoff: a 503 opens a [1000, 2000]
+// ms window (default base, jitter at the top), `stop` lands inside it, and
+// `run` returns promptly without sending another activation.
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+    import camunda.safeio : monoNowMs;
+    auto port = Chan!int.make;
+    immutable(string)[] script = ["503"];
+    auto done = Chan!string.make;
+    auto quit = Chan!int.make;
+    auto server = spawn(&scriptedJobServer, script, 0, 0, port, done, quit);
+    scope (exit) { quit.put(1); server.join(); }
+    int p;
+    port.take(p);
+    auto client = CamundaClient.fromEnv([
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+    ]);
+    auto worker = client.createJobWorker(
+        JobWorkerConfig.create("t").maxJobs(2).threads(2).shutdownTimeout(2_000));
+    worker.config.pollIntervalMs = 1;
+    worker.fixedActivationJitter = 0.999_999;
+    auto stopper = spawn(&stopOnLogAfter, done, 300L, worker.control);
+    const started = monoNowMs;
+    worker.run(&pausingHandler, 0L);
+    stopper.join();
+    const s = worker.stats;
+    assert(monoNowMs - started < 1_000, format("stop waited out the error backoff: %s", s));
+    assert(s.activationFailures == 1 && s.activated == 0 && s.unaccounted == 0, format("%s", s));
+}
+
+// Repeated transient activation errors keep backing off with a growing
+// delay (no busy loop, never a zero delay), and the worker still stops on
+// time while failing.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto log = scriptedRun(["503", "429", "503", "503", "0"], 0, 0, 2, 0, s);
+    auto a = activations(log);
+    assert(a.length >= 5, format("%s", log));
+    long prev;
+    foreach (i; 1 .. 5)
+    {
+        const gap = a[i][1] - a[i - 1][1];
+        assert(gap >= 50 << (i - 1), format("gap %d too short (%d ms): %s", i, gap, log));
+        assert(gap > prev, format("backoff did not grow at %d: %s", i, log));
+        prev = gap;
+    }
+    assert(s.activationFailures == 4, format("%s", s));
+}
+
+version (unittest)
+{
+    private void stopOnLogAfter(Chan!string done, long ms, ThreadSafe!WorkerControl ctl)
+    {
+        import camunda.safeio : sleepMs;
+        string log;
+        if (done.takeFor(log, 20_000)) sleepMs(ms);
+        ctl.get.stop();
+    }
+}
