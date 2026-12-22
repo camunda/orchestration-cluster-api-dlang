@@ -203,6 +203,8 @@ private struct Action
 /// (`Transport`): ordinary calls, and long polls (job activation,
 /// `awaitCompletion`) with their own cap, so long polls can never take the
 /// slots job completions need.
+private enum Expiry { none, send, budget, pool }
+
 final class AdmissionPool
 {
     private shared Locked!TransportPoolState _pool;
@@ -217,6 +219,9 @@ final class AdmissionPool
     private Lock _qlock;
     private Waiter[] _waiters;
     private bool _closed;
+    /// `_closed`, readable without `_qlock` (the synchronous waiters'
+    /// predicate runs under the pool's lock only).
+    private shared bool _closing;
     private bool _reaping;
     /// Set when the queue changes, so the reaper recomputes its deadline.
     private shared bool _wake;
@@ -285,32 +290,36 @@ final class AdmissionPool
     /// latest send time (`sendBeforeMonoMs`, `SendDeadlineException`).
     PoolSlot admit(long requestBudgetMs = long.max, long sendBeforeMonoMs = long.max)
     {
+        import core.atomic : atomicLoad;
         const start = monoNowMs;
         bool first = true;
         for (;;)
         {
             PoolAcquire r;
             long now;
-            int stop; // 1 budget, 2 send time
-            pool.update((ref TransportPoolState p) {
-                // Sampled under the lock: a descheduled waiter never submits
-                // a stale elapsed time. The first probe always asks with zero
-                // wait, so a clock tick before the lock cannot reject an idle
-                // pool.
-                now = monoNowMs;
-                const waited = first ? 0 : now - start;
-                if (now >= sendBeforeMonoMs) { stop = 2; return; }
-                // The pool deadline wins when it expires first.
-                if (!first && waited >= requestBudgetMs && !(_block && waited >= _maxWaitMs))
-                {
-                    stop = 1;
-                    return;
-                }
-                r = p.acquire(waited);
+            Expiry stop;
+            bool closed;
+            _qlock.run({
+                // Shutdown is checked under the same lock as `acquire`, so a
+                // waiter never outlives `close` until its pool timeout.
+                if (_closed) { closed = true; return; }
+                pool.update((ref TransportPoolState p) {
+                    // Sampled under the lock: a descheduled waiter never
+                    // submits a stale elapsed time. The first probe always
+                    // asks with zero wait, so a clock tick before the lock
+                    // cannot reject an idle pool.
+                    now = monoNowMs;
+                    const waited = first ? 0 : now - start;
+                    stop = expiry(now, start, requestBudgetMs, sendBeforeMonoMs, !first);
+                    if (stop != Expiry.none && stop != Expiry.pool) return;
+                    stop = Expiry.none;
+                    r = p.acquire(waited);
+                });
             });
             first = false;
-            if (stop == 2) throw new SendDeadlineException(sendBeforeMessage);
-            if (stop == 1)
+            if (closed) throw new CamundaException(engineClosedError);
+            if (stop == Expiry.send) throw new SendDeadlineException(sendBeforeMessage);
+            if (stop == Expiry.budget)
             {
                 auto n = new NetworkException(budgetMessage(now - start));
                 n.stage = SendStage.notSent;
@@ -325,7 +334,7 @@ final class AdmissionPool
                 long left = _maxWaitMs - elapsed;
                 if (requestBudgetMs - elapsed < left) left = requestBudgetMs - elapsed;
                 if (sendBeforeMonoMs != long.max && sendBeforeMonoMs - now < left) left = sendBeforeMonoMs - now;
-                pool.await((ref const TransportPoolState p) => p.inFlight < p.cap,
+                pool.await((ref const TransportPoolState p) => p.inFlight < p.cap || atomicLoad(_closing),
                     (ref TransportPoolState p) {}, left > 1 ? left : 1);
                 break;
             case InitiationAdmission.rejected:
@@ -386,6 +395,33 @@ final class AdmissionPool
         run(actions);
     }
 
+    /// Which of a waiter's deadlines expired first by `now`: its latest send
+    /// time, its request budget, or (BLOCK) the pool's maximum wait. Ties go
+    /// to the send time, then the pool. A zero maximum wait never expires
+    /// here: the kernel's zero-wait probe admits or rejects the call.
+    private Expiry expiry(long now, long startMs, long budgetMs, long sendBeforeMonoMs,
+        bool budgetApplies) const pure nothrow @nogc
+    {
+        long at = long.max;
+        Expiry which = Expiry.none;
+        if (sendBeforeMonoMs != long.max && now >= sendBeforeMonoMs)
+        {
+            at = sendBeforeMonoMs;
+            which = Expiry.send;
+        }
+        if (_block && _maxWaitMs > 0 && now - startMs >= _maxWaitMs && startMs + _maxWaitMs < at)
+        {
+            at = startMs + _maxWaitMs;
+            which = Expiry.pool;
+        }
+        if (budgetApplies && budgetMs != long.max && now - startMs >= budgetMs && startMs + budgetMs < at)
+        {
+            at = startMs + budgetMs;
+            which = Expiry.budget;
+        }
+        return which;
+    }
+
     /// Expire overdue waiters, then admit from the head while slots are
     /// free. Runs under `_qlock` and the pool's lock.
     private void step(ref TransportPoolState p, long now, ref Action[] actions)
@@ -396,17 +432,18 @@ final class AdmissionPool
         {
             const waited = now - w.startMs;
             HttpResult f;
-            if (now >= w.req.sendBeforeMonoMs)
+            const e = expiry(now, w.startMs, w.budgetMs, w.req.sendBeforeMonoMs, true);
+            if (e == Expiry.send)
             {
                 f.notSent = true;
                 f.error = sendBeforeMessage;
             }
-            else if (waited >= w.budgetMs && !(_block && waited >= _maxWaitMs))
+            else if (e == Expiry.budget)
             {
                 f.error = budgetMessage(waited);
                 f.stage = SendStage.notSent;
             }
-            else if (_block && waited >= _maxWaitMs)
+            else if (e == Expiry.pool)
             {
                 // The kernel rejects a call that has waited its maximum.
                 f.poolRejected = true;
@@ -485,6 +522,11 @@ final class AdmissionPool
     private void spawnReaper()
     {
         _threadLock.run({
+            // `close` may have run since `submit` decided to start a reaper:
+            // never start one, or register an exit hook, on a closed pool.
+            bool closed;
+            _qlock.run({ closed = _closed; if (closed) _reaping = false; });
+            if (closed) return;
             // The last reaper gave up under `_qlock` and takes no lock after
             // that, so this only waits for it to return.
             _reaper.join(false);
@@ -510,25 +552,36 @@ final class AdmissionPool
         for (;;)
         {
             Action[] actions;
-            bool exit;
-            long wait;
+            bool idle;
+            long until;
             atomicStore(q._wake, false);
             q._qlock.run({
                 const now = monoNowMs;
                 if (!q._closed) q.pool.update((ref TransportPoolState p) { q.step(p, now, actions); });
-                if (q._closed || !q._waiters.length)
-                {
-                    q._reaping = false;
-                    exit = true;
-                    return;
-                }
-                wait = q.nextDeadline - now;
+                idle = q._closed || !q._waiters.length;
+                if (!idle) until = q.nextDeadline;
             });
+            // Delivered while still marked reaping: a callback that submits
+            // to a full pool never makes this thread join itself.
             q.run(actions);
-            if (exit) return;
+            if (idle)
+            {
+                bool exit;
+                q._qlock.run({
+                    // Recheck: a delivery may have queued another call.
+                    if (q._closed || !q._waiters.length)
+                    {
+                        q._reaping = false;
+                        exit = true;
+                    }
+                });
+                if (exit) return;
+                continue;
+            }
+            // Wait until the original deadline, not a fresh one after delivery.
+            const wait = until - monoNowMs;
             if (wait > 0)
             {
-                const until = monoNowMs + wait;
                 // Woken early by a change to the queue (a new waiter, close).
                 q.pool.await((ref const TransportPoolState p) => atomicLoad(q._wake) || monoNowMs >= until,
                     (ref TransportPoolState p) {}, wait);
@@ -544,7 +597,7 @@ final class AdmissionPool
         {
             long d = w.req.sendBeforeMonoMs;
             if (w.budgetMs != long.max && w.startMs + w.budgetMs < d) d = w.startMs + w.budgetMs;
-            if (_block && w.startMs + _maxWaitMs < d) d = w.startMs + _maxWaitMs;
+            if (_block && _maxWaitMs > 0 && w.startMs + _maxWaitMs < d) d = w.startMs + _maxWaitMs;
             if (d < next) next = d;
         }
         return next == long.max ? monoNowMs + 1_000 : next;
@@ -558,6 +611,7 @@ final class AdmissionPool
         Waiter[] ended;
         _qlock.run({
             _closed = true;
+            atomicStore(_closing, true);
             ended = _waiters;
             _waiters = null;
             atomicStore(_wake, true);
@@ -741,4 +795,58 @@ version (unittest) private bool collectSendDeadline(const HttpResult r)
 {
     import std.exception : collectException;
     return collectException!SendDeadlineException(r.get) !is null;
+}
+
+// BLOCK with a zero maximum wait admits an async call on an idle pool and
+// rejects it on a full one (a zero-wait probe), like the synchronous path.
+// A closed pool fails a synchronous admission at once with the closed error.
+unittest
+{
+    import std.exception : collectException;
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "0"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 2_000;
+    pool.submit(a, sink, 1);
+    HttpResult r;
+    ch.take(r);
+    assert(r.tag == 1 && !r.poolRejected, "zero wait rejected an idle pool: " ~ r.error);
+    assert(pool.snapshot.inFlight == 0);
+    const held = pool.admit();
+    pool.submit(a, sink, 2);
+    ch.take(r);
+    assert(r.tag == 2 && r.poolRejected, "zero wait did not reject a full pool");
+    pool.close();
+    auto e = collectException!CamundaException(pool.admit());
+    assert(e !is null && e.msg == engineClosedError);
+    HttpResult none;
+    none.connectionsOpened = 0;
+    none.connectionGone = 0;
+    pool.release(held, none);
+}
+
+// The earliest expired deadline decides the error, whatever the check order.
+unittest
+{
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "20"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    // Request timeout 10, pool 20, checked at 25: the request timeout.
+    assert(pool.expiry(25, 0, 10, long.max, true) == Expiry.budget);
+    // Pool 20 before request timeout 30.
+    assert(pool.expiry(35, 0, 30, long.max, true) == Expiry.pool);
+    // Send time 15 before the pool's 20.
+    assert(pool.expiry(25, 0, long.max, 15, true) == Expiry.send);
+    // Ties: send, then pool.
+    assert(pool.expiry(25, 0, 20, 20, true) == Expiry.send);
+    assert(pool.expiry(25, 0, 20, long.max, true) == Expiry.pool);
+    assert(pool.expiry(5, 0, 10, long.max, true) == Expiry.none);
 }

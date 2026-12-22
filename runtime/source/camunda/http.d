@@ -685,6 +685,8 @@ final class HttpEngine
     private bool closed;
     private Chan!Submission queue;
     private int maxConns;
+    /// Long polls the connection cache keeps room for (outside `maxConns`).
+    private int longPollConns = 8;
     private shared long opened, sent;
     version (Windows)
     {
@@ -726,8 +728,11 @@ final class HttpEngine
     /// Idle time after which the I/O thread exits.
     enum long idleExitMs = 5_000;
 
-    this(int maxConnections = 16)
+    /// `longPolls`: connections the long-poll pool may hold on this engine,
+    /// so the shared connection cache keeps them alive too.
+    this(int maxConnections = 16, int longPolls = 8)
     {
+        longPollConns = longPolls > 0 ? longPolls : 8;
         lock = new Lock;
         closeLock = new Lock;
         queue = Chan!Submission.make;
@@ -744,6 +749,9 @@ final class HttpEngine
 
     /// Most ordinary requests in flight at once.
     int maxConnections() const { return maxConns; }
+
+    /// Long-poll connections the connection cache is sized for.
+    int longPollConnections() const { return longPollConns; }
 
     /// Connections opened so far (libcurl's count of new connections).
     long connectionsOpened() const

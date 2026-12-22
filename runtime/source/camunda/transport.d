@@ -162,7 +162,8 @@ final class Transport
         // outside the pools), so an admitted call never waits in the
         // engine's queue. Long polls do not count against the engine's
         // limit; their own pool bounds them.
-        _engine = new HttpEngine(newTransportPool(_config.httpMaxConnections, _config).connections + 1);
+        _engine = new HttpEngine(newTransportPool(_config.httpMaxConnections, _config).connections + 1,
+            newTransportPool(_config.httpMaxLongPolls, _config).connections);
         _pool = new AdmissionPool(_engine, _config.httpMaxConnections, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", _config);
         _longPool = new AdmissionPool(_engine, _config.httpMaxLongPolls, "CAMUNDA_SDK_HTTP_MAX_LONG_POLLS", _config);
         // OAuth token requests run on this transport's engine, so `close`
