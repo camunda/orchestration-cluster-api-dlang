@@ -274,6 +274,34 @@ private struct Action
 /// slots job completions need.
 private enum Expiry { none, send, budget, pool }
 
+/// The SDK-managed auth headers of a call, read again once it is admitted:
+/// an OAuth token may expire while the call waits for a slot. Implemented
+/// by `Transport`; must be thread-safe.
+interface AdmissionAuth
+{
+    /// The headers to set on an admitted call (empty: keep its own). With
+    /// `mayFetch` false never blocks and returns false when a token must
+    /// first be fetched. Throws when getting them fails.
+    bool admittedHeaders(out string[string] h, bool mayFetch);
+    /// The result to deliver for a failure thrown by `admittedHeaders`.
+    HttpResult authFailure(Exception e, long tag);
+}
+
+/// `headers` with every entry of `fresh` set, replacing any header of the
+/// same name in another case.
+private string[string] withHeaders(const string[string] headers, const string[string] fresh)
+{
+    import std.uni : sicmp;
+    string[string] r;
+    outer: foreach (k, v; headers)
+    {
+        foreach (f, _; fresh) if (sicmp(f, k) == 0) continue outer;
+        r[k] = v;
+    }
+    foreach (k, v; fresh) r[k] = v;
+    return r;
+}
+
 final class AdmissionPool
 {
     private shared Locked!TransportPoolState _pool;
@@ -303,8 +331,12 @@ final class AdmissionPool
     private size_t _exitStop;
 
     /// A pool of `cap` calls on `engine`, with `config`'s overflow policy.
-    this(HttpEngine engine, long cap, string capName, const ref CamundaConfig config)
+    /// `auth`, when set, refreshes an admitted call's auth headers (see
+    /// `AdmissionAuth`).
+    this(HttpEngine engine, long cap, string capName, const ref CamundaConfig config,
+        AdmissionAuth auth = null)
     {
+        _auth = auth;
         import core.atomic : atomicStore;
         atomicStore(_pool, new shared Locked!TransportPoolState(newTransportPool(cap, config)));
         _engine = engine;
@@ -697,7 +729,7 @@ final class AdmissionPool
     /// Submit the admitted calls, deliver the failed ones.
     /// `hooks`: whether this thread may call `retryCancelled` hooks (not
     /// on the engine's I/O thread, see `release`).
-    private void run(Action[] actions, bool hooks = true)
+    private void run(Action[] actions, bool hooks = true, bool mayFetch = false)
     {
         Action[] deferred;
         scope (exit) if (deferred.length) defer(deferred);
@@ -714,7 +746,35 @@ final class AdmissionPool
                 deferred ~= a;
                 continue;
             }
+            // The auth headers are read again after admission (a token may
+            // have expired in the queue). Only the reaper (`mayFetch`) may
+            // wait for a token fetch; elsewhere a call whose token must be
+            // fetched goes to the reaper, still counted as being handed over.
+            string[string] fresh;
+            Exception authError;
+            if (a.admitted && _auth !is null)
+            {
+                bool ready;
+                try ready = _auth.admittedHeaders(fresh, mayFetch);
+                catch (Exception e)
+                {
+                    ready = true;
+                    authError = e;
+                }
+                if (!ready)
+                {
+                    deferred ~= a;
+                    continue;
+                }
+            }
             scope (exit) _qlock.run({ _handing--; });
+            if (authError !is null)
+            {
+                auto f = _auth.authFailure(authError, a.w.tag);
+                release(a.slot, f);
+                deliverQuietly(a.w, f);
+                continue;
+            }
             if (!a.admitted)
             {
                 deliverQuietly(a.w, a.failure);
@@ -742,7 +802,9 @@ final class AdmissionPool
                 continue;
             }
             auto req = a.w.req.toRequest;
+            if (fresh.length) req.headers = withHeaders(req.headers, fresh);
             if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, now - a.w.startMs);
+            version (unittest) if (_onHandOff !is null) _onHandOff(req);
             auto sink = PoolSink.of(threadSafe, a.slot, a.w.sink);
             scope (exit) endHandOff();
             try _engine.submit(req, sink, a.w.tag);
@@ -840,6 +902,8 @@ final class AdmissionPool
     /// Admitted calls the reaper sends after rechecking their cancellation
     /// (under `_qlock`).
     private Action[] _deferred;
+    private AdmissionAuth _auth;
+    version (unittest) private void delegate(const ref HttpRequest) @safe _onHandOff;
 
     private static HttpResult closedResult()
     {
@@ -907,8 +971,9 @@ final class AdmissionPool
                 if (!idle) until = q.nextDeadline;
             });
             // Delivered while still marked reaping: a callback that submits
-            // to a full pool never makes this thread join itself.
-            q.run(actions);
+            // to a full pool never makes this thread join itself. Only here
+            // may an admitted call wait for an OAuth token fetch.
+            q.run(actions, true, true);
             if (idle)
             {
                 bool exit;
@@ -1026,6 +1091,23 @@ final class AdmissionPool
         const start = monoNowMs;
         const budget = req.timeoutMs > 0 ? req.timeoutMs : long.max;
         const slot = admit(budget, req.sendBeforeMonoMs, cancel);
+        // A synchronous call may fetch a token here: it runs on the caller's
+        // thread, which already waited for authentication.
+        if (_auth !is null)
+        {
+            try
+            {
+                string[string] fresh;
+                if (_auth.admittedHeaders(fresh, true) && fresh.length)
+                    req.headers = withHeaders(req.headers, fresh);
+            }
+            catch (Exception e)
+            {
+                auto f = _auth.authFailure(e, 0);
+                release(slot, f);
+                throw e;
+            }
+        }
         long now;
         auto late = preSendNow(now, start, budget, req.sendBeforeMonoMs, cancel);
         if (late.error.length)
@@ -1046,6 +1128,7 @@ final class AdmissionPool
         }
         req.pooled = true;
         if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, now - start);
+        version (unittest) if (_onHandOff !is null) _onHandOff(req);
         auto ch = Chan!HttpResult.make;
         import camunda.http : ChanSink;
         // Ends once the engine has the call, not when it completes: `close`
@@ -1755,4 +1838,80 @@ unittest
     h.join(false);
     assert(msg == engineClosedError, msg);
     assert(pool.snapshot.inFlight == 0);
+}
+
+// #200: an OAuth token that expired while a call waited for a slot is read
+// again after admission, so the call never sends the stale one. On the
+// I/O thread (a release) the fetch is never run: the reaper does it. A
+// synchronous call refreshes on its own thread.
+unittest
+{
+    import core.atomic : atomicLoad, atomicOp, atomicStore;
+    static final class Expired : AdmissionAuth
+    {
+        shared int fetches;
+        shared bool fetchedInRelease;
+        override bool admittedHeaders(out string[string] h, bool mayFetch)
+        {
+            if (!mayFetch) return false; // the cached token has expired
+            if (tlsInRelease) atomicStore(fetchedInRelease, true);
+            atomicOp!"+="(fetches, 1);
+            h["Authorization"] = "Bearer new";
+            return true;
+        }
+        override HttpResult authFailure(Exception e, long tag)
+        {
+            HttpResult r;
+            r.tag = tag;
+            r.error = e.msg;
+            return r;
+        }
+    }
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "5000"]);
+    auto auth = new Expired;
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg, auth);
+    scope (exit) pool.close();
+    auto sent = Chan!string.make;
+    pool._onHandOff = (ref const HttpRequest r) @safe {
+        string v;
+        int n;
+        foreach (k, val; r.headers)
+        {
+            import std.uni : sicmp;
+            if (sicmp(k, "authorization") == 0) { v = val; n++; }
+        }
+        sent.put(n == 1 ? v : "duplicated");
+    };
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 2_000;
+    a.headers["authorization"] = "Bearer old";
+
+    // Asynchronous: admitted by a release (the I/O thread's path).
+    const held = pool.admit();
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    pool.submit(a, sink, 1);
+    assert(pool.queued == 1);
+    HttpResult freed;
+    pool.release(held, freed);
+    string v;
+    sent.take(v);
+    assert(v == "Bearer new", "the queued call kept its expired token: " ~ v);
+    assert(!atomicLoad(auth.fetchedInRelease), "the token was fetched on the I/O thread");
+    HttpResult r;
+    ch.take(r);
+    assert(r.tag == 1);
+
+    // Synchronous: refreshed after admission, on the caller's thread.
+    HttpRequest b = a;
+    try pool.perform(b);
+    catch (Exception) {} // the discard port refuses the connection
+    sent.take(v);
+    assert(v == "Bearer new", "the synchronous call kept its expired token: " ~ v);
+    assert(atomicLoad(auth.fetches) == 2);
 }

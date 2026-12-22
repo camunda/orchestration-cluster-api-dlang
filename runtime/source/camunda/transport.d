@@ -12,7 +12,7 @@ import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
 import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, TransportPoolState;
-import camunda.pooladmission : AdmissionCancelledException, AdmissionPool, newTransportPool;
+import camunda.pooladmission : AdmissionAuth, AdmissionCancelledException, AdmissionPool, newTransportPool;
 import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
@@ -164,8 +164,14 @@ final class Transport
         // limit; their own pool bounds them.
         _engine = new HttpEngine(newTransportPool(_config.httpMaxConnections, _config).connections + 1,
             newTransportPool(_config.httpMaxLongPolls, _config).connections);
-        _pool = new AdmissionPool(_engine, _config.httpMaxConnections, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", _config);
-        _longPool = new AdmissionPool(_engine, _config.httpMaxLongPolls, "CAMUNDA_SDK_HTTP_MAX_LONG_POLLS", _config);
+        // An OAuth token may expire while a call waits for a pool slot:
+        // the pools read the auth headers again after admission.
+        auto admittedAuth = _config.authStrategy == AuthStrategy.oauth
+            && !hasHeaderNamed(mergeHeadersCaseInsensitive(_config.defaultHeaders, options.headers), "authorization") ? new OAuthAdmission(_auth) : null;
+        _pool = new AdmissionPool(_engine, _config.httpMaxConnections, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", _config,
+            admittedAuth);
+        _longPool = new AdmissionPool(_engine, _config.httpMaxLongPolls, "CAMUNDA_SDK_HTTP_MAX_LONG_POLLS", _config,
+            admittedAuth);
         // OAuth token requests run on this transport's engine, so `close`
         // ends and joins them too (never on the shared default engine).
         _auth.engine = _engine;
@@ -809,14 +815,7 @@ final class Transport
             try t.dispatch(p, t._auth.headers());
             catch (Exception e)
             {
-                HttpResult r;
-                r.tag = p.tag;
-                r.error = e.msg;
-                r.authError = (cast(AuthException) e) !is null;
-                r.authClosing = r.authError && (cast(AuthException) e).closing;
-                if (auto ae = cast(AuthException) e) { r.authOutage = ae.outage; r.authMalformed = ae.malformed; }
-                r.abandoned = (cast(RequestAbandonedException) e) !is null;
-                r.configError = !r.authError && !r.abandoned && !isRetryable(e);
+                auto r = authFailureResult(e, p.tag);
                 try p.sink.get.deliver(r);
                 catch (Exception) {}
             }
@@ -916,6 +915,39 @@ final class Transport
 }
 
 /// A `submitJson` request waiting for its auth headers.
+/// The result delivered for a request whose auth headers could not be
+/// obtained (`e` thrown while getting them).
+private HttpResult authFailureResult(Exception e, long tag)
+{
+    HttpResult r;
+    r.tag = tag;
+        r.error = e.msg;
+        r.authError = (cast(AuthException) e) !is null;
+        r.authClosing = r.authError && (cast(AuthException) e).closing;
+        if (auto ae = cast(AuthException) e) { r.authOutage = ae.outage; r.authMalformed = ae.malformed; }
+        r.abandoned = (cast(RequestAbandonedException) e) !is null;
+        r.configError = !r.authError && !r.abandoned && !isRetryable(e);
+    return r;
+}
+
+/// Reads the OAuth headers again for a call admitted after waiting for a
+/// pool slot (see `AdmissionAuth`). Thread-safe: `Authentication` is.
+private final class OAuthAdmission : AdmissionAuth
+{
+    private Authentication auth;
+    this(Authentication auth) { this.auth = auth; }
+
+    override bool admittedHeaders(out string[string] h, bool mayFetch)
+    {
+        if (auth.tryHeaders(h)) return true;
+        if (!mayFetch) return false;
+        h = auth.headers();
+        return true;
+    }
+
+    override HttpResult authFailure(Exception e, long tag) { return authFailureResult(e, tag); }
+}
+
 private struct Prepared
 {
     string method, path, jsonBody;
