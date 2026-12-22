@@ -1020,7 +1020,8 @@ final class JobWorker
                     throw new CamundaException("the HTTP engine is closed");
                 transport.submitJson("POST", p.command.path, p.command.body_, sink, tag,
                     false, 0, p.attempts > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
-                        p.unknownSeen, commandRetry, p.deadlineMs) : long.max);
+                        p.unknownSeen, commandRetry, p.deadlineMs) : long.max,
+                    p.attempts > 1 ? retryCancel : null);
             }
             catch (Exception e)
             {
@@ -1080,8 +1081,11 @@ final class JobWorker
                 // Before submitting: the local lease bound (sent + timeout)
                 // must never be later than the engine's deadline.
                 activationSentMs = clock.nowMs;
+                // Cancelled with the run: an activation still queued for a
+                // long-poll slot when the worker gives up at its shutdown
+                // deadline must never lease jobs nobody handles.
                 transport.submitJson("POST", "/jobs/activation", activationBody(slots.requestedBatchSize(aimd.currentLimit)), sink,
-                    activationTag, true, timeout);
+                    activationTag, true, timeout, long.max, retryCancel);
                 activating = true;
             }
             catch (Exception e) activationFailed(e);
@@ -1089,6 +1093,11 @@ final class JobWorker
         void activated(HttpResult r)
         {
             activating = false;
+            // The lease runs from when the activation went out, not from
+            // when it was queued for a long-poll slot.
+            import camunda.safeio : monoNowMs;
+            const leaseStartMs = activationSendClockMs(activationSentMs, clock.nowMs, monoNowMs,
+                r.response.sentAtMs);
             JSONValue[] jobs;
             typeof(transport.checked(r)) res;
             try res = transport.checked(r);
@@ -1152,7 +1161,7 @@ final class JobWorker
                 {
                     JobLease l;
                     l.token = leaseTokenOf(a);
-                    l.deadlineMs = jobLeaseDeadlineMs(activationSentMs, config.jobTimeoutMs,
+                    l.deadlineMs = jobLeaseDeadlineMs(leaseStartMs, config.jobTimeoutMs,
                         a.has_deadline ? a.deadline : 0, clock.nowMs, clock.nowWallMs);
                     l.hasCommandRetry = true;
                     l.commandRetry = commandRetry;
@@ -1813,6 +1822,30 @@ unittest // every held job lands in exactly one bucket
     assert(d.unknown == 0 && d.notApplied == 0 && d.unaccounted == 3);
     d = drainAccounting(1, 1, 0);
     assert(d.unknown == 1 && d.unaccounted == 0);
+}
+
+/// When an activation went out, on the worker's clock: its send time
+/// (`sentAtMono`, `monoNowMs`; 0 when the backend does not report it)
+/// carried over to the clock by its age, never before it was submitted
+/// (`submittedMs`) nor after now. Falls back to `submittedMs`.
+long activationSendClockMs(long submittedMs, long nowMs, long nowMono, long sentAtMono) pure nothrow @nogc
+{
+    if (sentAtMono <= 0 || sentAtMono > nowMono) return submittedMs;
+    const age = nowMono - sentAtMono;
+    long t = age > nowMs - submittedMs ? submittedMs : nowMs - age;
+    return t > nowMs ? nowMs : t;
+}
+
+unittest
+{
+    // Queued 5 s for a slot, sent 1 s ago: the lease starts at the send.
+    assert(activationSendClockMs(1_000, 7_000, 50_000, 49_000) == 6_000);
+    // No send time reported: when it was submitted.
+    assert(activationSendClockMs(1_000, 7_000, 50_000, 0) == 1_000);
+    // Never before submission (clock skew between the two clocks).
+    assert(activationSendClockMs(1_000, 7_000, 50_000, 40_000) == 1_000);
+    // A send time in the future of `nowMono` is ignored.
+    assert(activationSendClockMs(1_000, 7_000, 50_000, 60_000) == 1_000);
 }
 
 /// A job's lease deadline on the monotonic clock: the local bound

@@ -12,7 +12,7 @@ import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
 import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, TransportPoolState;
-import camunda.pooladmission : AdmissionPool, newTransportPool;
+import camunda.pooladmission : AdmissionCancelledException, AdmissionPool, newTransportPool;
 import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
@@ -314,7 +314,7 @@ final class Transport
             auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
             if (jobCommand)
                 payload = rawWithJobLeaseToken(contentType, rawBody, lease.token, fenced);
-            HttpResponse once(long sendBeforeMs)
+            HttpResponse once(long sendBeforeMs, RetryCancellation cancel)
             {
                 HttpRequest req = baseRequest(method, path, query, server);
                 req.contentType = contentType;
@@ -325,9 +325,9 @@ final class Transport
                 req.freshConnection = needsFreshConnection(method, path, fenced);
                 req.singleSend = needsSingleSend(method, path);
                 applySendBefore(req, sendBeforeMs);
-                return send(req);
+                return send(req, cancel);
             }
-            HttpResponse unbounded() { return once(long.max); }
+            HttpResponse unbounded() { return once(long.max, null); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
             else if (isInitiatingCall(method, path))
                 res = withInitiatingRetry!HttpResponse(_config.retry, _clock, &unbounded,
@@ -389,7 +389,7 @@ final class Transport
             auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
             if (jobCommand) payload = withJobLeaseToken(payload, lease.token);
             const fenced = jobCommand && hasLeaseToken(payload);
-            HttpResponse once(long sendBeforeMs)
+            HttpResponse once(long sendBeforeMs, RetryCancellation cancel)
             {
                 HttpRequest req = baseRequest(method, path, query, server);
                 if (shouldSendJsonBody(method, payload))
@@ -401,9 +401,9 @@ final class Transport
                 req.freshConnection = needsFreshConnection(method, path, fenced);
                 req.singleSend = needsSingleSend(method, path);
                 applySendBefore(req, sendBeforeMs);
-                return send(req);
+                return send(req, cancel);
             }
-            HttpResponse unbounded() { return once(long.max); }
+            HttpResponse unbounded() { return once(long.max, null); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
             else if (isInitiatingCall(method, path))
                 res = withInitiatingRetry!HttpResponse(_config.retry, _clock, &unbounded,
@@ -430,7 +430,7 @@ final class Transport
     /// `once` sends one attempt no later than its argument, the latest
     /// send time on `_clock` (see `applySendBefore`).
     private HttpResponse jobCommandWithRetry(string path, JobLease lease, bool fenced,
-        scope HttpResponse delegate(long) @safe once)
+        scope HttpResponse delegate(long, RetryCancellation) @safe once)
     {
         const key = jobCommandKey(path);
         const kind = jobCommandKind(path);
@@ -471,7 +471,19 @@ final class Transport
             const sendBefore = attempt > 1
                 ? jobCommandSendBeforeMs(kind, fenced, unknownSeen, commandRetry, deadline)
                 : long.max;
-            try return once(sendBefore);
+            // A retry carries the cancellation into pool admission: it may
+            // wait for a slot past the worker's shutdown deadline.
+            try return once(sendBefore, attempt > 1 ? lease.cancel : null);
+            catch (AdmissionCancelledException e)
+            {
+                // Not sent: cancelled while waiting for a slot. The outcome
+                // is what the attempts so far left.
+                if (unknownSeen)
+                    jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt - 1,
+                        "retry cancelled at the job worker's shutdown deadline"));
+                noteJobCommandFailure(last, key, unknownSeen);
+                throw last;
+            }
             catch (SendDeadlineException e)
             {
                 // Not sent: the outcome stays what the earlier attempt left.
@@ -628,8 +640,19 @@ final class Transport
     void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
         bool longPoll, long timeoutMs, long sendBeforeMs)
     {
+        submitJson(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs, null);
+    }
+
+    /// ditto. A set `cancel` that reports cancelled before the request is
+    /// sent (while it waits for its auth headers or a pool slot) drops it,
+    /// delivered with `HttpResult.notSent`. It must be thread-safe.
+    void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
+        bool longPoll, long timeoutMs, long sendBeforeMs, RetryCancellation cancel)
+    {
         ensureOpen();
-        auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs);
+        auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs,
+            // Immutable holder; `RetryCancellation` is thread-safe by contract.
+            ThreadSafe!CancelRef.assumeThreadSafe(new CancelRef(cancel)));
         string[string] authHeaders;
         if (_auth.tryHeaders(authHeaders))
         {
@@ -746,7 +769,8 @@ final class Transport
         }
         // Never blocks: over the cap the call queues in its pool, which
         // admits it when a slot frees or fails it at its deadline (#199).
-        (req.longPoll ? _longPool : _pool).submit(req, p.sink, p.tag);
+        (req.longPoll ? _longPool : _pool).submit(req, p.sink, p.tag,
+            p.cancel.get is null ? null : p.cancel.get.get);
     }
 
     /// The preparation thread: gets the auth headers (which may fetch a
@@ -856,15 +880,15 @@ final class Transport
     /// Send `req` through its pool (see `AdmissionPool.perform`): long
     /// polls through their own, everything else through the ordinary one.
     /// The slot is released in the engine's completion sink.
-    private HttpResponse admitted(ref HttpRequest req)
+    private HttpResponse admitted(ref HttpRequest req, RetryCancellation cancel)
     {
-        auto r = (req.longPoll ? _longPool : _pool).perform(req);
+        auto r = (req.longPoll ? _longPool : _pool).perform(req, cancel);
         return r.get;
     }
 
-    private HttpResponse send(ref HttpRequest req)
+    private HttpResponse send(ref HttpRequest req, RetryCancellation cancel = null)
     {
-        auto res = admitted(req);
+        auto res = admitted(req, cancel);
         if (res.status >= 200 && res.status < 300)
         {
             authStep(AuthEvent.requestOk);
@@ -883,6 +907,15 @@ private struct Prepared
     bool longPoll;
     long timeoutMs;
     long sendBeforeMs = long.max; // on the transport clock; see `applySendBefore`
+    ThreadSafe!CancelRef cancel;
+}
+
+/// A `RetryCancellation` (an interface) as a class `ThreadSafe` can hold.
+private final class CancelRef
+{
+    private RetryCancellation c;
+    this(RetryCancellation c) { this.c = c; }
+    RetryCancellation get() { return c; }
 }
 
 /// `POST /jobs/activation` (with or without a leading slash or query): a
@@ -1157,6 +1190,8 @@ unittest
     assert(!isRawLongWait("POST", "/process-instances", "application/json",
         cast(const(ubyte)[]) `{"awaitCompletion":false}`));
     assert(isRawLongWait("POST", "/jobs/activation", "application/json", cast(const(ubyte)[]) `{}`));
+    assert(isRawLongWait("POST", "/process-instances", "application/json",
+        cast(const(ubyte)[]) `{"await\u0043ompletion":true}`));
 }
 
 /// Whether `contentType` is JSON (`application/json`, any parameters).
@@ -1503,10 +1538,12 @@ bool isLongWait(string method, string path, string jsonBody)
 {
     if (isJobActivation(method, path)) return true;
     if (method != "POST") return false;
-    import std.algorithm.searching : findSplitBefore, canFind;
+    import std.algorithm.searching : findSplitBefore;
     auto p = path.findSplitBefore("?")[0];
     if (p.length && p[0] == '/') p = p[1 .. $];
-    if (p != "process-instances" || !jsonBody.canFind("awaitCompletion")) return false;
+    // No substring pre-filter: JSON may spell the key with escapes
+    // (`"await\u0043ompletion"`), so only the parsed object decides.
+    if (p != "process-instances") return false;
     try
     {
         auto v = parseJSON(jsonBody);
@@ -1896,6 +1933,9 @@ unittest
     assert(!isLongWait("POST", "/process-instances", `{"processDefinitionId":"p"}`));
     assert(!isLongWait("POST", "/process-instances", `not json awaitCompletion`));
     assert(!isLongWait("GET", "/process-instances", `{"awaitCompletion":true}`));
+    // An escaped key is the same JSON member (review: escaped awaitCompletion).
+    assert(isLongWait("POST", "/process-instances", `{"await\u0043ompletion":true}`));
+    assert(!isLongWait("POST", "/process-instances", `{"await\u0043ompletion":false}`));
     assert(!isLongWait("POST", "/jobs/1/completion", `{}`));
 }
 
@@ -2710,7 +2750,9 @@ unittest
         joined = true;
         int sent;
         count.take(sent);
-        const want = cancelAt == 0 ? 1 : cancelAt;
+        // Set during attempt `cancelAt`: a retry (attempt > 1) carries the
+        // cancellation into pool admission, so that attempt is not sent.
+        const want = cancelAt == 0 ? 1 : cancelAt > 1 ? cancelAt - 1 : cancelAt;
         assert(sent == want, format("cancelAt %s: %s requests, want %s", cancelAt, sent, want));
         auto api = cast(ApiException) err;
         assert(api !is null && api.status == 503, err is null ? "no error" : err.msg);

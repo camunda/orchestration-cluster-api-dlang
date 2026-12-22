@@ -11,8 +11,28 @@ import camunda.config : CamundaConfig, HttpPoolOverflow;
 import camunda.contract : InitiationAdmission, InitiationOverflow, PoolAcquire, TransportPoolState, splitTiming;
 import camunda.errors : BackpressureException, CamundaException, NetworkException, SendDeadlineException, SendStage;
 import camunda.http : HttpEngine, HttpRequest, HttpResult, HttpSink, WireRequest, engineClosedError, toWire;
+import camunda.transport : RetryCancellation;
 import camunda.safeio : Chan, JoinHandle, Lock, Locked, ThreadSafe, cancelStopAtExit, monoNowMs,
     spawnBackground, stopAtExit;
+
+/// Raised when a call's `RetryCancellation` reports cancelled while it
+/// waits for a slot, or between admission and sending: nothing was sent.
+class AdmissionCancelledException : CamundaException
+{
+    this(string msg, string file = __FILE__, size_t line = __LINE__)
+    {
+        super(msg, file, line);
+    }
+}
+
+/// Whether `cancel` is set and reports cancelled (a throwing hook counts
+/// as cancelled: fail closed).
+private bool isCancelled(RetryCancellation cancel)
+{
+    if (cancel is null) return false;
+    try return cancel.retryCancelled();
+    catch (Exception) return true;
+}
 
 /// An admitted call: whether the kernel had it open a connection, and when.
 struct PoolSlot
@@ -187,6 +207,8 @@ private struct Waiter
     long startMs;
     /// Its own request timeout (`long.max`: none).
     long budgetMs;
+    /// When set and cancelled, the call is dropped unsent.
+    RetryCancellation cancel;
 }
 
 /// What to do, outside the locks, with a waiter the queue moved on.
@@ -281,6 +303,37 @@ final class AdmissionPool
 
     private enum sendBeforeMessage =
         "not sent: the latest send time passed while waiting for a transport pool slot";
+    private enum cancelledMessage =
+        "not sent: the call was cancelled while waiting for a transport pool slot";
+    /// How often a waiter with a cancellation rechecks it.
+    private enum cancelPollMs = 50;
+
+    /// What stops an admitted call from being sent now: the original
+    /// deadlines rechecked at the moment of sending (time may have passed
+    /// since admission, e.g. in another call's callback), and cancellation.
+    /// Returns `HttpResult.init` (no error) when it may go; otherwise the
+    /// not-sent result to deliver.
+    private static HttpResult preSend(long now, long startMs, long budgetMs, long sendBeforeMonoMs,
+        RetryCancellation cancel)
+    {
+        HttpResult f;
+        if (isCancelled(cancel))
+        {
+            f.notSent = true;
+            f.error = cancelledMessage;
+        }
+        else if (sendBeforeMonoMs != long.max && now >= sendBeforeMonoMs)
+        {
+            f.notSent = true;
+            f.error = sendBeforeMessage;
+        }
+        else if (budgetMs != long.max && now - startMs >= budgetMs)
+        {
+            f.error = budgetMessage(now - startMs);
+            f.stage = SendStage.notSent;
+        }
+        return f;
+    }
 
     /// Admit a call on this thread (`Pool_Acquire`): at once under the cap;
     /// over it, FAIL_FAST raises and BLOCK waits on this thread until a slot
@@ -288,13 +341,17 @@ final class AdmissionPool
     /// it has waited the pool's maximum. It never waits past the request's
     /// own timeout (`requestBudgetMs`, a not-sent `NetworkException`) or its
     /// latest send time (`sendBeforeMonoMs`, `SendDeadlineException`).
-    PoolSlot admit(long requestBudgetMs = long.max, long sendBeforeMonoMs = long.max)
+    /// A set `cancel` that reports cancelled ends the wait with
+    /// `AdmissionCancelledException` (rechecked every `cancelPollMs`).
+    PoolSlot admit(long requestBudgetMs = long.max, long sendBeforeMonoMs = long.max,
+        RetryCancellation cancel = null)
     {
         import core.atomic : atomicLoad;
         const start = monoNowMs;
         bool first = true;
         for (;;)
         {
+            if (isCancelled(cancel)) throw new AdmissionCancelledException(cancelledMessage);
             PoolAcquire r;
             long now;
             Expiry stop;
@@ -334,6 +391,7 @@ final class AdmissionPool
                 long left = _maxWaitMs - elapsed;
                 if (requestBudgetMs - elapsed < left) left = requestBudgetMs - elapsed;
                 if (sendBeforeMonoMs != long.max && sendBeforeMonoMs - now < left) left = sendBeforeMonoMs - now;
+                if (cancel !is null && cancelPollMs < left) left = cancelPollMs;
                 pool.await((ref const TransportPoolState p) => p.inFlight < p.cap || atomicLoad(_closing),
                     (ref TransportPoolState p) {}, left > 1 ? left : 1);
                 break;
@@ -349,11 +407,14 @@ final class AdmissionPool
     /// released, and fails when its deadline passes first (the pool's
     /// maximum wait, its request timeout, or its latest send time, which
     /// delivers `notSent`). Every result reaches `sink`, carrying `tag`.
-    void submit(ref HttpRequest req, ThreadSafe!HttpSink sink, long tag)
+    /// A set `cancel` that reports cancelled before the call is sent drops
+    /// it, delivered as not sent (e.g. a job worker's activation after the
+    /// worker gave up at its shutdown deadline).
+    void submit(ref HttpRequest req, ThreadSafe!HttpSink sink, long tag, RetryCancellation cancel = null)
     {
         import core.atomic : atomicStore;
         req.pooled = true;
-        auto w = Waiter(toWire(req), sink, tag, monoNowMs, req.timeoutMs > 0 ? req.timeoutMs : long.max);
+        auto w = Waiter(toWire(req), sink, tag, monoNowMs, req.timeoutMs > 0 ? req.timeoutMs : long.max, cancel);
         Action[] actions;
         bool startReaper, closed;
         _qlock.run({
@@ -433,7 +494,12 @@ final class AdmissionPool
             const waited = now - w.startMs;
             HttpResult f;
             const e = expiry(now, w.startMs, w.budgetMs, w.req.sendBeforeMonoMs, true);
-            if (e == Expiry.send)
+            if (isCancelled(w.cancel))
+            {
+                f.notSent = true;
+                f.error = cancelledMessage;
+            }
+            else if (e == Expiry.send)
             {
                 f.notSent = true;
                 f.error = sendBeforeMessage;
@@ -489,8 +555,18 @@ final class AdmissionPool
                 deliverQuietly(a.w, a.failure);
                 continue;
             }
+            // Recheck the original deadlines and cancellation now: earlier
+            // actions (callbacks) may have run since admission.
+            const now = monoNowMs;
+            auto late = preSend(now, a.w.startMs, a.w.budgetMs, a.w.req.sendBeforeMonoMs, a.w.cancel);
+            if (late.error.length)
+            {
+                release(a.slot, late);
+                deliverQuietly(a.w, late);
+                continue;
+            }
             auto req = a.w.req.toRequest;
-            if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, a.slot.waitedMs);
+            if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, now - a.w.startMs);
             auto sink = PoolSink.of(threadSafe, a.slot, a.w.sink);
             try _engine.submit(req, sink, a.w.tag);
             catch (Exception e)
@@ -598,6 +674,8 @@ final class AdmissionPool
             long d = w.req.sendBeforeMonoMs;
             if (w.budgetMs != long.max && w.startMs + w.budgetMs < d) d = w.startMs + w.budgetMs;
             if (_block && _maxWaitMs > 0 && w.startMs + _maxWaitMs < d) d = w.startMs + _maxWaitMs;
+            // A cancellation has no deadline: poll it.
+            if (w.cancel !is null && monoNowMs + cancelPollMs < d) d = monoNowMs + cancelPollMs;
             if (d < next) next = d;
         }
         return next == long.max ? monoNowMs + 1_000 : next;
@@ -633,11 +711,26 @@ final class AdmissionPool
     /// Admit, submit and wait on this thread for a synchronous call; the
     /// slot is released in the engine's completion sink, before the caller
     /// wakes. Returns the result, with the queued / server split.
-    HttpResult perform(ref HttpRequest req)
+    /// The original deadlines and `cancel` are rechecked after admission,
+    /// right before the call is handed to the engine.
+    HttpResult perform(ref HttpRequest req, RetryCancellation cancel = null)
     {
-        const slot = admit(req.timeoutMs > 0 ? req.timeoutMs : long.max, req.sendBeforeMonoMs);
+        const start = monoNowMs;
+        const budget = req.timeoutMs > 0 ? req.timeoutMs : long.max;
+        const slot = admit(budget, req.sendBeforeMonoMs, cancel);
+        const now = monoNowMs;
+        auto late = preSend(now, start, budget, req.sendBeforeMonoMs, cancel);
+        if (late.error.length)
+        {
+            release(slot, late);
+            if (late.error == cancelledMessage) throw new AdmissionCancelledException(late.error);
+            if (late.notSent) throw new SendDeadlineException(late.error);
+            auto n = new NetworkException(late.error);
+            n.stage = SendStage.notSent;
+            throw n;
+        }
         req.pooled = true;
-        if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, slot.waitedMs);
+        if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, now - start);
         auto ch = Chan!HttpResult.make;
         import camunda.http : ChanSink;
         try _engine.submit(req, PoolSink.of(threadSafe, slot, ChanSink.of(ch)), 0);
@@ -849,4 +942,80 @@ unittest
     assert(pool.expiry(25, 0, 20, 20, true) == Expiry.send);
     assert(pool.expiry(25, 0, 20, long.max, true) == Expiry.pool);
     assert(pool.expiry(5, 0, 10, long.max, true) == Expiry.none);
+}
+
+version (unittest) private final class FlagCancel : RetryCancellation
+{
+    import core.atomic : atomicLoad, atomicStore;
+    private shared bool on;
+    void set() { atomicStore(on, true); }
+    override bool retryCancelled() { return atomicLoad(on); }
+}
+
+// Review: cancellation reaches admission. A synchronous wait for a slot
+// ends with `AdmissionCancelledException`, and a queued async call (e.g. a
+// job worker's activation after it gave up) is delivered as not sent.
+unittest
+{
+    import std.exception : collectException;
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    const held = pool.admit();
+    auto c = new FlagCancel;
+    c.set();
+    const t0 = monoNowMs;
+    assert(collectException!AdmissionCancelledException(pool.admit(long.max, long.max, c)) !is null);
+    assert(monoNowMs - t0 < 5_000, "a cancelled wait did not end");
+
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 10_000;
+    auto q = new FlagCancel;
+    pool.submit(a, sink, 7, q);
+    assert(pool.queued == 1);
+    q.set();
+    HttpResult r;
+    ch.take(r);
+    assert(r.tag == 7 && r.notSent && r.error == AdmissionPool.cancelledMessage, r.error);
+
+    // Cancelled while queued, then a slot frees: still not sent.
+    auto q2 = new FlagCancel;
+    pool.submit(a, sink, 8, q2);
+    q2.set();
+    HttpResult freed;
+    freed.connectionsOpened = 0;
+    freed.connectionGone = 0;
+    pool.release(held, freed);
+    ch.take(r);
+    assert(r.tag == 8 && r.notSent, r.error);
+    assert(pool.snapshot.inFlight == 0);
+}
+
+// Review: the original deadlines are rechecked at send time, after admission.
+unittest
+{
+    // Latest send time passed: not sent.
+    auto s = AdmissionPool.preSend(100, 0, long.max, 50, null);
+    assert(s.notSent && s.error == AdmissionPool.sendBeforeMessage);
+    // Request budget spent: a not-sent timeout.
+    auto b = AdmissionPool.preSend(100, 0, 80, long.max, null);
+    assert(b.error.length && b.stage == SendStage.notSent);
+    // Still within both: may go.
+    assert(!AdmissionPool.preSend(10, 0, 80, 50, null).error.length);
+    // Cancelled wins; a throwing hook counts as cancelled.
+    auto c = new FlagCancel;
+    c.set();
+    assert(AdmissionPool.preSend(10, 0, 80, 50, c).error == AdmissionPool.cancelledMessage);
+    static final class Throws : RetryCancellation
+    {
+        override bool retryCancelled() { throw new Exception("x"); }
+    }
+    assert(AdmissionPool.preSend(10, 0, 80, 50, new Throws).notSent);
 }
