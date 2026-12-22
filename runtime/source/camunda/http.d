@@ -520,6 +520,15 @@ struct HttpResult
     /// open, -1 unknown (WinHTTP, or a libcurl without CURLINFO_ACTIVESOCKET).
     int connectionGone = -1;
 
+    /// Whether the call certainly never went on the wire: a send deadline,
+    /// a pool refusal, a configuration or authentication failure, or a
+    /// network error before any request byte was sent.
+    bool neverSent() const pure nothrow @nogc
+    {
+        return notSent || poolRejected || configError || authError
+            || (error.length > 0 && stage == SendStage.notSent);
+    }
+
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
     /// `NetworkException` when there is none.
@@ -1891,4 +1900,18 @@ unittest
     req.pooled = true;
     const w = toWire(req);
     assert(w.pooled && w.toRequest().pooled);
+}
+
+@("HttpResult.neverSent covers every never-sent shape")
+unittest
+{
+    HttpResult r;
+    assert(!r.neverSent);
+    r.notSent = true; assert(r.neverSent);
+    r = HttpResult.init; r.poolRejected = true; assert(r.neverSent);
+    r = HttpResult.init; r.configError = true; assert(r.neverSent);
+    r = HttpResult.init; r.authError = true; assert(r.neverSent);
+    r = HttpResult.init; r.error = "x"; r.stage = SendStage.notSent; assert(r.neverSent);
+    r = HttpResult.init; r.error = "x"; r.stage = SendStage.sent; assert(!r.neverSent);
+    r = HttpResult.init; r.stage = SendStage.notSent; assert(!r.neverSent);
 }

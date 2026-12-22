@@ -118,8 +118,7 @@ unittest
 void releaseSlot(ref TransportPoolState p, bool reserved, const ref HttpResult r) pure nothrow @nogc
 {
     const failed = r.error.length > 0;
-    const neverSent = r.notSent || r.poolRejected || r.configError || r.authError
-        || (failed && r.stage == SendStage.notSent);
+    const neverSent = r.neverSent;
     long opened = r.connectionsOpened;
     int gone = r.connectionGone;
     if (opened < 0) opened = reserved && !neverSent ? 1 : 0;

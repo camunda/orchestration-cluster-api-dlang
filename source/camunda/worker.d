@@ -1404,7 +1404,7 @@ final class JobWorker
                     Event q;
                     while (events.tryTake(q))
                     {
-                        if (q.kind == Event.Kind.http && q.http.notSent)
+                        if (q.kind == Event.Kind.http && q.http.neverSent)
                             if (auto p = q.http.tag in inFlight)
                             {
                                 retrying[q.http.tag] = *p;
