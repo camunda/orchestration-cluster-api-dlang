@@ -36,6 +36,47 @@ private enum : int { curlOptSslCertBlob = 40_291, curlOptSslKeyBlob = 40_292, cu
 private enum : int { curlOptPostFieldSizeLarge = 30_120, curlOptCopyPostFields = 10_165 }
 // libcurl >= 7.80: CURLOPT_PREREQFUNCTION, CURLOPT_PREREQDATA.
 private enum : int { curlOptPrereqFunction = 20_312, curlOptPrereqData = 10_313 }
+// CURLOPT_SHARE, CURLOPT_OPENSOCKETFUNCTION/DATA, CURLOPT_CLOSESOCKETFUNCTION/DATA
+// (7.21.7), CURLOPT_FORBID_REUSE.
+private enum : int
+{
+    curlOptShare = 10_100,
+    curlOptOpenSocketFunction = 20_163,
+    curlOptOpenSocketData = 10_164,
+    curlOptCloseSocketFunction = 20_208,
+    curlOptCloseSocketData = 10_209,
+    curlOptForbidReuse = 75,
+}
+// CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT (7.57).
+private enum : int { curlShOptShare = 1, curlLockDataConnect = 5 }
+
+/// The connection cache of one transport pool (ordinary or long-poll) on
+/// the I/O thread: its own libcurl share, so a socket only ever carries the
+/// requests of the pool that opened it, and the sockets it holds, counted
+/// by libcurl's open and close socket callbacks (not inferred from
+/// per-transfer counters).
+private final class PoolSockets
+{
+    HttpEngine engine;
+    bool longPoll;
+    /// The libcurl share holding this pool's connection cache (null: this
+    /// libcurl cannot share connections, the multi handle's cache is used).
+    void* share;
+    /// Sockets open in this pool (connecting, carrying a request, or idle
+    /// in the cache).
+    int live;
+    /// Most sockets the pool keeps: a transfer that would open one more is
+    /// not cached afterwards.
+    int cap;
+    /// Pooled transfers of this pool on the multi handle.
+    int active;
+
+    void changed(int delta) nothrow
+    {
+        live += delta;
+        engine.socketsChanged(longPoll, delta);
+    }
+}
 
 /// `struct curl_blob`; CURL_BLOB_COPY makes libcurl keep its own copy.
 private struct CurlBlob
@@ -90,6 +131,44 @@ private final class Transfer
     bool resendStopped;
     /// When the transfer was added to the multi handle (`monoNowMs`).
     long startedMs;
+    /// The pool whose connection cache it uses (null: an unpooled request,
+    /// on the multi handle's own cache).
+    PoolSockets pool;
+}
+
+/// `struct curl_sockaddr`: the address libcurl wants a socket for.
+private struct CurlSockAddr
+{
+    int family;
+    int socktype;
+    int protocol;
+    uint addrlen;
+}
+
+/// libcurl's open-socket callback for pooled transfers: opens the socket
+/// libcurl asked for and counts it in the transfer's pool.
+/// `@trusted`: `data` is the `Transfer` registered with
+/// CURLOPT_OPENSOCKETDATA, alive in `active` while libcurl dials for it;
+/// `address` is libcurl's, read for its three plain integer fields.
+private extern (C) int onOpenSocket(void* data, int purpose, CurlSockAddr* address) @trusted nothrow
+{
+    import core.sys.posix.sys.socket : socket;
+    auto t = cast(Transfer) data;
+    const fd = socket(address.family, address.socktype, address.protocol);
+    if (fd >= 0 && t.pool !is null) t.pool.changed(1);
+    return fd; // -1 is CURL_SOCKET_BAD: libcurl reports the failure
+}
+
+/// libcurl's close-socket callback for sockets `onOpenSocket` opened.
+/// `@trusted`: `data` is the `PoolSockets` registered with
+/// CURLOPT_CLOSESOCKETDATA; the I/O thread keeps it alive until its share
+/// (and so every connection that names it) is cleaned up.
+private extern (C) int onCloseSocket(void* data, int fd) @trusted nothrow
+{
+    import core.sys.posix.unistd : close;
+    auto p = cast(PoolSockets) data;
+    p.changed(-1);
+    return close(fd);
 }
 
 version (unittest) private shared long prereqDelayMs; // test hook: slow connection setup
@@ -168,8 +247,12 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
     auto engine = engineRef.get;
     import camunda.http : engineThreadOf;
     engineThreadOf = engine;
-    auto multi = newMulti(engine.maxConnections + engine.longPollConnections);
+    void*[2] shares;
+    auto multi = newMulti(engine.maxConnections + engine.longPollConnections, shares);
     engine.attach(multi);
+    // One connection cache per pool (#223): created after `multi`, freed
+    // before it (`scope (exit)` runs in reverse).
+    auto pools = [newPoolSockets(engine, false, shares[0]), newPoolSockets(engine, true, shares[1])];
     // A dying I/O thread must not leave the engine marked running.
     scope (failure) engine.crashed();
     Transfer[size_t] active; // by easy handle address
@@ -179,7 +262,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
     scope (exit)
     {
         foreach (t; active) abandon(multi, t);
-        freeAll(multi, spare);
+        freeAll(multi, spare, pools);
     }
     long idleSince = monoNowMs;
     for (;;)
@@ -222,6 +305,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
             auto t = new Transfer;
             t.sub = w;
             t.sub.req.timeoutMs = left;
+            if (w.req.pooled) t.pool = pools[w.req.longPoll ? 1 : 0];
             HttpResult failed;
             if (!start(multi, t, spare, failed))
             {
@@ -232,6 +316,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
             t.startedMs = monoNowMs;
             active[easyKey(t.easy)] = t;
             if (!w.req.longPoll) ordinary++;
+            if (t.pool !is null) t.pool.active++;
         }
         waiting = later;
         if (!active.length && !waiting.length)
@@ -249,6 +334,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
             auto t = active[done.key];
             active.remove(done.key);
             if (!t.sub.req.longPoll) ordinary--;
+            if (t.pool !is null) t.pool.active--;
             long connects;
             auto r = finish(multi, t, done.code, spare, connects);
             engine.counted(connects);
@@ -277,21 +363,48 @@ private struct Done
     int code;
 }
 
-/// A new multi handle.
+/// A new multi handle, and in `shares` one libcurl share of connections
+/// per transport pool (ordinary, long-poll).
 /// `@trusted`: `curl_multi_init` takes no arguments.
 /// Its connection cache keeps `maxConnections` (ordinary and long-poll
 /// connections together) alive: libcurl's default (four per handle currently added)
 /// shrinks as transfers finish, closing pooled connections only for the
 /// next burst to reopen them.
 /// `@trusted`: `curl_multi_init` takes no arguments; CURLMOPT_MAXCONNECTS
-/// takes a long.
-private CURLM* newMulti(int maxConnections) @trusted
+/// takes a long; `curl_share_setopt` takes an option and one int.
+/// Each share is cleaned up once, by `freeAll` (or here on failure).
+private CURLM* newMulti(int maxConnections, out void*[2] shares) @trusted
 {
-    import etc.c.curl : curl_multi_init, curl_multi_setopt, CurlMOption;
+    import etc.c.curl : curl_multi_init, curl_multi_setopt, CurlMOption, curl_share_cleanup,
+        curl_share_init, curl_share_setopt, CurlShOption;
     auto m = curl_multi_init();
     if (m is null) assert(0, "curl_multi_init failed");
     curl_multi_setopt(m, CurlMOption.maxconnects, cast(c_long) maxConnections);
+    // One share of connections per pool (null when this libcurl cannot
+    // share them); `freeAll` cleans each up once.
+    foreach (ref sh; shares)
+    {
+        sh = curl_share_init();
+        if (sh !is null && curl_share_setopt(sh, cast(CurlShOption) curlShOptShare, curlLockDataConnect) != 0)
+        {
+            curl_share_cleanup(sh);
+            sh = null;
+        }
+    }
     return m;
+}
+
+/// The connection cache of `engine`'s ordinary or long-poll pool: a libcurl
+/// share of connections. On a libcurl that cannot share connections the
+/// share is null and the pool's transfers use the multi handle's cache.
+private PoolSockets newPoolSockets(HttpEngine engine, bool longPoll, void* share)
+{
+    auto p = new PoolSockets;
+    p.engine = engine;
+    p.longPoll = longPoll;
+    p.cap = engine.pooledSocketCap(longPoll);
+    p.share = share;
+    return p;
 }
 
 /// Run what is ready, wait (up to `timeoutMs`, or until a wakeup) for more,
@@ -372,7 +485,8 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     curl_easy_setopt(e, CurlOption.timeout_ms, cast(c_long) req.timeoutMs);
     curl_easy_setopt(e, CurlOption.connecttimeout_ms, cast(c_long) req.timeoutMs);
     // No silent re-send on a reused connection (see `WireRequest.freshConnection`).
-    if (req.freshConnection) curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
+    bool fresh = req.freshConnection;
+    if (fresh) curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
     // The latest send time is checked again once the connection is set up,
     // right before the request goes out. libcurl before 7.80 lacks that
     // hook, and no relative timeout is an absolute pre-send guard there, so
@@ -419,6 +533,7 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
         {
             curl_easy_setopt(e, cast(CurlOption) curlOptPrereqFunction, null);
             curl_easy_setopt(e, CurlOption.fresh_connect, cast(c_long) 1);
+            fresh = true;
             if (curl_easy_setopt(e, CurlOption.http_version,
                     cast(c_long) 2 /* CURL_HTTP_VERSION_1_1 */) != 0)
                 return fail("single-send request: cannot force HTTP/1.1 on a libcurl"
@@ -512,6 +627,23 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     foreach (l; lines) list = curl_slist_append(list, l.toStringz);
     t.headers = list;
     curl_easy_setopt(e, CurlOption.httpheader, list);
+
+    // Connection cache (#223). A recycled handle keeps the share it was
+    // last given, so it is set (or cleared) on every transfer.
+    auto pool = t.pool;
+    curl_easy_setopt(e, cast(CurlOption) curlOptShare, pool is null ? null : pool.share);
+    if (pool !is null)
+    {
+        curl_easy_setopt(e, cast(CurlOption) curlOptOpenSocketFunction, &onOpenSocket);
+        curl_easy_setopt(e, cast(CurlOption) curlOptOpenSocketData, cast(void*) t);
+        curl_easy_setopt(e, cast(CurlOption) curlOptCloseSocketFunction, &onCloseSocket);
+        curl_easy_setopt(e, cast(CurlOption) curlOptCloseSocketData, cast(void*) pool);
+        // The pool keeps at most `cap` sockets. A transfer that opens one
+        // more (a fresh connection, or none idle) when the pool is full
+        // closes it afterwards instead of leaving it in the cache.
+        if (pool.live >= pool.cap && (fresh || pool.live - pool.active <= 0))
+            curl_easy_setopt(e, cast(CurlOption) curlOptForbidReuse, cast(c_long) 1);
+    }
     curl_multi_add_handle(multi, e);
     return true;
 }
@@ -562,8 +694,18 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
         Sock sock = cast(Sock) -1;
         if (curl_easy_getinfo(t.easy, activeSocket, &sock) == 0) gone = sock == cast(Sock) -1 ? 1 : 0;
     }
+    // No connection was ever acquired (a refused or failed dial, a DNS
+    // failure): no socket of the pool closed, whatever ACTIVESOCKET says
+    // (#223).
+    if (gone == 1 && opened == 0 && pretransfer <= 0 && requestSize <= 0) gone = 0;
     connects = opened;
     curl_multi_remove_handle(multi, t.easy);
+    // The pool's sockets once this transfer is done with its connection
+    // (cached, or closed on `Connection: close` or FORBID_REUSE).
+    const sockets = t.pool is null || t.pool.share is null ? -1L : t.pool.live;
+    const seq = t.pool is null ? 0L : t.pool.engine.nextSocketSeq();
+    r.poolSockets = sockets;
+    r.socketSeq = seq;
     curl_slist_free_all(cast(curl_slist*) t.headers);
     t.headers = null;
     recycle(spare, t.easy);
@@ -575,6 +717,8 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
         auto d = sendDeadlineResult(t.sub);
         d.connectionsOpened = opened;
         d.connectionGone = gone;
+        d.poolSockets = sockets;
+        d.socketSeq = seq;
         return d;
     }
     if (code != 0 && t.resendStopped)
@@ -632,13 +776,21 @@ private void abandon(CURLM* multi, Transfer t) @trusted
     curl_slist_free_all(cast(curl_slist*) t.headers);
 }
 
-/// Free the spare handles and the multi handle (closing its connections).
-/// `@trusted`: every handle in `spare` is off `multi` and freed once; the
-/// engine detached `multi` before this runs, so no thread wakes it.
-private void freeAll(CURLM* multi, CURL*[] spare) @trusted
+/// Free the spare handles, the pools' shares and the multi handle (closing
+/// their connections).
+/// `@trusted`: every handle in `spare` is off `multi` and freed once, so no
+/// easy handle uses a share when it is cleaned up; the engine detached
+/// `multi` before this runs, so no thread wakes it.
+private void freeAll(CURLM* multi, CURL*[] spare, PoolSockets[] pools) @trusted
 {
-    import etc.c.curl : curl_easy_cleanup, curl_multi_cleanup;
+    import etc.c.curl : curl_easy_cleanup, curl_multi_cleanup, curl_share_cleanup;
     foreach (e; spare) curl_easy_cleanup(e);
+    foreach (p; pools)
+        if (p.share !is null)
+        {
+            curl_share_cleanup(p.share);
+            p.share = null;
+        }
     curl_multi_cleanup(multi);
 }
 
