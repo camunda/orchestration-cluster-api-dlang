@@ -560,6 +560,13 @@ struct HttpResult
 
 /// Where an `HttpEngine` delivers results. `deliver` runs on the I/O
 /// thread: it must be quick, must not throw, and must be thread-safe.
+///
+/// Shutdown contract (#200): `deliver` may call the owner's `close`
+/// (`Transport.close`, `AdmissionPool.close`); there `close` only requests
+/// the shutdown and returns at once. `deliver` must not wait for another
+/// thread to finish `close`: that thread may be joining the one running
+/// `deliver`. A `close` on any other thread returns after every `deliver`
+/// it ended has finished.
 abstract class HttpSink
 {
     abstract void deliver(HttpResult result) @safe;

@@ -139,8 +139,9 @@ final class Transport
     private Lock _closeLock;
     /// Set (under `_closeLock`) by the first `close`.
     private bool _closeStarted;
-    /// Set once the first `close` has finished; later callers wait for it.
-    private shared Locked!bool _closedSignal;
+    /// The shutdown state (`CloseState`): later callers wait for `done`,
+    /// or take over a shutdown left `pending`.
+    private shared Locked!int _closedSignal;
     // Job leases registered by this client's job workers, by job key.
     private Lock _leaseLock;
     // A key holds more than one lease only while activations of the same
@@ -198,7 +199,10 @@ final class Transport
         _authLock = new Lock;
         _authBackoff = AuthBackoffState.make();
         _prep = Chan!Prepared.make;
-        _closedSignal = new shared Locked!bool(false);
+        {
+            import camunda.pooladmission : CloseState;
+            _closedSignal = new shared Locked!int(CloseState.running);
+        }
         // Programmatic headers win over CAMUNDA_DEFAULT_HEADERS on the same
         // (case-insensitive) name. Validate here too: `options.headers` is a
         // public field, so direct assignment bypasses `withHeader`; every
@@ -725,20 +729,24 @@ final class Transport
     /// running. OAuth token requests run on this transport's engine, so a
     /// token request in flight is ended too. Idempotent and thread-safe.
     ///
-    /// One shutdown order (#200): (1) under `_closeLock` mark the
-    /// transport closing; detach the work queued in both pools and release
-    /// its slots, calling no caller code; (2) stop the engine and join
-    /// every thread; (3) set `_closedSignal`; (4) only then deliver the
-    /// detached results. A callback that waits for another thread's `close`
-    /// therefore never blocks the signal that thread waits for. Called on a
-    /// thread `close` joins (the preparation thread, a pool reaper, an
-    /// engine thread), steps 2 to 4 run on a separate thread and `close`
-    /// returns at once, whether or not a shutdown has already started. A
-    /// concurrent `close` elsewhere waits until the first one has
-    /// finished; re-entrantly from the closing thread it returns at once.
+    /// Callback contract (#200), for every result sink and callback this
+    /// transport runs: (a) a callback may call `close`; there it only
+    /// requests the shutdown and returns at once; (b) a callback must not
+    /// wait for another thread to finish `close` (that thread may be
+    /// joining the thread running the callback); (c) `close` on any other
+    /// thread returns after every callback has finished.
+    ///
+    /// The first caller is elected under `_closeLock` and alone detaches
+    /// the queued work (calling no caller code), stops the engine, joins
+    /// every thread, delivers the detached results (no lock held), drops
+    /// the exit registration, and only then sets the close signal. Called
+    /// on a thread `close` joins (the preparation thread, a pool reaper, an
+    /// engine thread), that runs on a separate thread; if that thread
+    /// cannot start, the shutdown stays pending and the next `close` from
+    /// another thread (or the runtime exit hook) finishes it.
     void close()
     {
-        import camunda.pooladmission : AdmissionPool;
+        import camunda.pooladmission : AdmissionPool, CloseState;
         bool first;
         JoinHandle h;
         size_t exitStop;
@@ -760,22 +768,33 @@ final class Transport
         if (!first)
         {
             if (onCloseThread) return;
-            _closedSignal.await((ref const bool b) => b, (ref bool b) {});
+            bool takeOver;
+            _closedSignal.await((ref const int s) => s != CloseState.running, (ref int s) {
+                takeOver = s == CloseState.pending;
+                if (takeOver) s = CloseState.running;
+            });
+            if (takeOver)
+            {
+                auto w = _closeWork;
+                finishClose(w.h, w.exitStop, w.pool, w.longPool);
+            }
             return;
         }
-        // Step 1: nothing here calls caller code.
+        // Nothing here calls caller code.
         auto dp = _pool.detach();
         auto dl = _longPool.detach();
         if (onCloseThread)
         {
             _closeWork = CloseWork(h, exitStop, dp, dl);
-            if (finishInBackground()) return;
-            _closeWork = CloseWork.init;
+            if (!finishInBackground())
+                _closedSignal.update((ref int s) { s = CloseState.pending; });
+            return;
         }
         finishClose(h, exitStop, dp, dl);
     }
 
-    /// What `close` hands to its background thread.
+    /// What the elected `close` hands to its background thread, or leaves
+    /// pending for the next `close`.
     private static struct CloseWork
     {
         JoinHandle h;
@@ -785,8 +804,8 @@ final class Transport
     private CloseWork _closeWork;
     version (unittest) private bool _failCloseSpawn;
 
-    /// Steps 2 to 4 of `close` on a separate thread; false when it could
-    /// not start (the caller then finishes inline).
+    /// The rest of `close` on a separate thread; false when it could not
+    /// start (the shutdown then stays pending).
     private bool finishInBackground()
     {
         import camunda.safeio : spawnDaemon;
@@ -803,34 +822,31 @@ final class Transport
     {
         auto t = self.get;
         auto w = t._closeWork;
-        t._closeWork = CloseWork.init;
         t.finishClose(w.h, w.exitStop, w.pool, w.longPool);
     }
 
-    /// Steps 2 to 4 of `close`.
+    /// Stop and join everything, deliver the detached results, drop the
+    /// exit registration, then set the close signal (in that order, also
+    /// on failure). The exit hook therefore waits through delivery.
     private void finishClose(JoinHandle h, size_t exitStop, AdmissionPool.Detached dp,
         AdmissionPool.Detached dl)
     {
-        import camunda.pooladmission : closingHere, removeOne;
+        import camunda.pooladmission : CloseState, closingHere, removeOne;
         closingHere ~= cast(Object) this;
         scope (exit) closingHere = removeOne(closingHere, cast(Object) this);
         Prepared[] left;
-        // Step 4, last: also when a step before it fails.
+        scope (exit) _closedSignal.update((ref int s) { s = CloseState.done; });
+        // Stay registered until every result is delivered: runtime
+        // shutdown must not finish while this closer still runs callbacks.
+        scope (exit) cancelStopAtExit(exitStop);
         scope (exit)
         {
             dp.deliver();
             dl.deliver();
             foreach (ref q; left) refuse(q);
         }
-        // Step 3: every thread is joined once the signal is set, so a
-        // waiting `close` returns as late as this one would (set on
-        // failure too).
-        scope (exit) _closedSignal.update((ref bool b) { b = true; });
-        // Stay registered until the queue is drained: runtime shutdown
-        // must not finish while this closer still touches `_prep`.
-        scope (exit) cancelStopAtExit(exitStop);
-        // Step 2. Stop authentication: no new token wait, disk cache I/O
-        // or token request starts, so the join below waits for none.
+        // Stop authentication: no new token wait, disk cache I/O or token
+        // request starts, so the join below waits for none.
         _auth.close();
         // Close the engine: that ends a token request in flight (it runs
         // on this engine), so joining a pool reaper refreshing an admitted
@@ -3732,66 +3748,6 @@ unittest
 
 version (unittest)
 {
-    /// Closes the transport on another thread and waits (bounded) for it.
-    private final class CloseWaitingSink : HttpSink
-    {
-        import core.atomic : atomicStore;
-        private Transport t;
-        shared bool finished, called;
-        this(Transport t) { this.t = t; }
-        private static void closer(ThreadSafe!Transport t, Chan!int done)
-        {
-            t.get.close();
-            done.put(1);
-        }
-        override void deliver(HttpResult result)
-        {
-            atomicStore(called, true);
-            auto done = Chan!int.make;
-            auto h = spawnBackground(&closer, ThreadSafe!Transport.assumeThreadSafe(t), done);
-            int v;
-            if (done.takeFor(v, 5_000))
-            {
-                atomicStore(finished, true);
-                h.join(false);
-            }
-        }
-    }
-}
-
-// A queued request's sink that waits for a concurrent `close` gets it:
-// `close` delivers the queued results with no lock held.
-unittest
-{
-    import camunda.safeio : monoNowMs;
-    import core.atomic : atomicLoad;
-    auto t = new Transport(CamundaOptions.create
-        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
-        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
-        .withKey("CAMUNDA_CLIENT_ID", "id")
-        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
-        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
-        .withKey("CAMUNDA_OAUTH_CACHE_DIR", "unused-cache-dir"));
-    auto io = new BlockingCacheIo(true, true);
-    scope (exit) io.release();
-    t.auth.diskCacheIo = io;
-    t.auth.diskCacheTimeoutMs = 60_000;
-    // The first request holds the preparation thread in a cache read; the
-    // second stays queued behind it.
-    auto ch = Chan!HttpResult.make;
-    t.submitJson("POST", "/jobs/1/completion", "{}", ChanSink.of(ch), 1);
-    const deadline = monoNowMs + 10_000;
-    while (atomicLoad(io.reads) == 0 && monoNowMs < deadline) { int v; Chan!int.make.takeFor(v, 5); }
-    assert(atomicLoad(io.reads) == 1, "the cache read did not start");
-    auto sink = new CloseWaitingSink(t);
-    t.submitJson("POST", "/jobs/2/completion", "{}", ThreadSafe!HttpSink.assumeThreadSafe(sink), 2);
-    t.close();
-    assert(atomicLoad(sink.called), "the queued request was not ended");
-    assert(atomicLoad(sink.finished), "a concurrent close did not finish while the sink waited");
-}
-
-version (unittest)
-{
     /// Calls `close` on the delivering thread and records that it returned.
     private final class CloseCallingSink : HttpSink
     {
@@ -3921,24 +3877,22 @@ unittest
     assert(t.isClosed);
 }
 
-// Review (#200): a queued call's result is delivered only after the close
-// signal is set, so its callback may wait for another thread to finish
-// `close` (that thread waits for the signal).
+// Review (#200): if the shutdown thread cannot start when a callback on a
+// pool reaper calls `close`, the callback still returns at once (it never
+// joins its own thread inline); the shutdown stays pending and the next
+// `close` from another thread finishes it, after the callback has ended.
 unittest
 {
-    import camunda.safeio : Chan, spawn;
-    static final class WaitForOtherClose : HttpSink
+    import camunda.safeio : Chan;
+    static final class CloseOnReject : HttpSink
     {
         ThreadSafe!Transport t;
-        Chan!bool done;
-        this(ThreadSafe!Transport t, Chan!bool c) { this.t = t; done = c; }
-        static void closer(ThreadSafe!Transport t, Chan!bool c) { t.get.close(); c.put(true); }
+        Chan!bool returned;
+        this(ThreadSafe!Transport t, Chan!bool c) { this.t = t; returned = c; }
         override void deliver(HttpResult r)
         {
-            auto other = Chan!bool.make;
-            spawn(&closer, t, other).detach;
-            bool x;
-            done.put(other.takeFor(x, 5_000) && x);
+            t.get.close();
+            returned.put(true);
         }
     }
     auto t = new Transport(CamundaOptions.create
@@ -3946,11 +3900,13 @@ unittest
         .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
         .withKey("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", "1")
         .withKey("CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS", "30000"));
+    t._failCloseSpawn = true;
     const held = t._pool.admit();
     auto ch = Chan!bool.make;
-    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new WaitForOtherClose(t.threadSafe, ch)); // fields fixed
-    t.submitJson("POST", "/x", "{}", sink, 1, false, 30_000); // queued for the held slot
-    t.close();
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new CloseOnReject(t.threadSafe, ch)); // fields fixed
+    t.submitJson("POST", "/x", "{}", sink, 1, false, 100); // expires on the reaper
     bool ok;
-    assert(ch.takeFor(ok, 10_000) && ok, "the other close waited for the queued callback");
+    assert(ch.takeFor(ok, 10_000) && ok, "close on the reaper did not return with no shutdown thread");
+    t.close(); // takes over the pending shutdown
+    assert(t.isClosed);
 }

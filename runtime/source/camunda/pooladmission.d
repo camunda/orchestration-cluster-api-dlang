@@ -37,6 +37,14 @@ private Object reaperOf;
 version (unittest) package bool onSomeReaper() { return reaperOf !is null; }
 package Object[] closingHere;
 
+/// The state behind a close signal (`AdmissionPool`, `Transport`).
+package enum CloseState : int
+{
+    running, /// no close yet, or the elected closer is still running
+    pending, /// the closer could not start its thread: the next `close` finishes it
+    done,    /// every thread joined and every detached result delivered
+}
+
 /// `xs` without its first occurrence of `x`.
 package Object[] removeOne(Object[] xs, Object x)
 {
@@ -347,8 +355,9 @@ final class AdmissionPool
     private Lock _closeLock;
     /// Set (under `_closeLock`) by the first `close`.
     private bool _closeStarted;
-    /// Set once the first `close` has finished; later callers wait for it.
-    private shared Locked!bool _closedSignal;
+    /// The shutdown state (`CloseState`): later callers wait for `done`,
+    /// or take over a shutdown left `pending`.
+    private shared Locked!int _closedSignal;
     private JoinHandle _reaper;
     private size_t _exitStop;
 
@@ -369,7 +378,7 @@ final class AdmissionPool
         _qlock = new Lock;
         _threadLock = new Lock;
         _closeLock = new Lock;
-        _closedSignal = new shared Locked!bool(false);
+        _closedSignal = new shared Locked!int(CloseState.running);
         // The engine closes every idle cached socket when it drops its
         // cache: count them closed, so the next admission never reuses one.
         auto self = this;
@@ -1128,43 +1137,51 @@ final class AdmissionPool
     /// Refuse new calls, end the queued ones (the engine is closed), and
     /// join the reaper. Idempotent and thread-safe.
     ///
-    /// One shutdown order (#200): (1) mark the pool closing, detach the
-    /// queued work and release its slots, calling no caller code; (2) join
-    /// the reaper; (3) set `_closedSignal`; (4) only then deliver the
-    /// detached results, so a callback that waits for another thread's
-    /// `close` never blocks the signal that thread waits for. Called on
-    /// this pool's reaper or on an engine thread, steps 2 to 4 run on a
-    /// separate thread and `close` returns at once, whether or not a
-    /// shutdown has already started. A concurrent `close` elsewhere waits
-    /// until the first one has finished; re-entrantly from the closing
-    /// thread (a sink the closer runs) it returns at once.
+    /// Callback contract (#200), for every result sink this pool delivers
+    /// to: (a) a callback may call `close`; there it only requests the
+    /// shutdown and returns at once; (b) a callback must not wait for
+    /// another thread to finish `close` (that thread may be joining the
+    /// thread running the callback); (c) `close` on any other thread
+    /// returns after every callback has finished.
+    ///
+    /// The first caller is elected under `_closeLock` and alone detaches
+    /// the queued work, joins the reaper, delivers the detached results
+    /// (no lock held), and only then sets the close signal. On this pool's
+    /// reaper or an engine thread, that runs on a separate thread; if that
+    /// thread cannot start, the shutdown stays pending and the next
+    /// `close` from another thread (or the exit hook) finishes it.
     void close()
     {
-        auto d = detach();
         bool first;
         _closeLock.run({
             first = !_closeStarted;
             _closeStarted = true;
         });
+        const here = onCloseThread || onEngineThread;
         if (!first)
         {
-            // Detached by the first `close`; nothing is left here.
-            d.deliver();
-            if (onCloseThread || onEngineThread) return;
-            _closedSignal.await((ref const bool b) => b, (ref bool b) {});
+            if (here) return;
+            bool takeOver;
+            _closedSignal.await((ref const int s) => s != CloseState.running, (ref int s) {
+                takeOver = s == CloseState.pending;
+                if (takeOver) s = CloseState.running;
+            });
+            if (takeOver) finishClose(_closeDetached);
             return;
         }
-        if (onCloseThread || onEngineThread)
+        auto d = detach();
+        if (here)
         {
             _closeDetached = d;
-            if (finishInBackground()) return;
-            _closeDetached = Detached.init;
+            if (!finishInBackground())
+                _closedSignal.update((ref int s) { s = CloseState.pending; });
+            return;
         }
         finishClose(d);
     }
 
-    /// Steps 2 to 4 of `close` on a separate thread; false when it could
-    /// not start (the caller then finishes inline).
+    /// Steps after the election, run on a separate thread; false when it
+    /// could not start (the shutdown then stays pending).
     private bool finishInBackground()
     {
         import camunda.safeio : spawnDaemon;
@@ -1180,36 +1197,34 @@ final class AdmissionPool
     private static void finishCloseOn(ThreadSafe!AdmissionPool self)
     {
         auto q = self.get;
-        auto d = q._closeDetached;
-        q._closeDetached = Detached.init;
-        q.finishClose(d);
+        q.finishClose(q._closeDetached);
     }
 
-    /// Steps 2 to 4 of `close`: join, signal, deliver `d`.
+    /// Join the reaper, deliver `d`, drop the exit registration, then set
+    /// the close signal (in that order, also on failure).
     private void finishClose(Detached d)
     {
         closingHere ~= cast(Object) this;
         scope (exit) closingHere = removeOne(closingHere, cast(Object) this);
-        // Delivered last, also when joining fails.
+        size_t exitStop;
+        scope (exit) _closedSignal.update((ref int s) { s = CloseState.done; });
+        scope (exit) cancelStopAtExit(exitStop);
         scope (exit) d.deliver();
-        scope (exit) _closedSignal.update((ref bool b) { b = true; });
         // A hand-off that won against `close` finishes before `close`
         // returns, so the engine is closed only after it has the call.
         import camunda.safeio : sleepMs;
         while (_qlock.run({ return _sending; }) > 0) sleepMs(1);
         JoinHandle h;
-        size_t exitStop;
         _threadLock.run({
             h = _reaper;
             _reaper = JoinHandle.init;
             exitStop = _exitStop;
             _exitStop = 0;
         });
-        scope (exit) cancelStopAtExit(exitStop);
         h.join(false);
     }
 
-    /// Work `close` took off the pool, delivered after the close signal.
+    /// Work `close` took off the pool, delivered by the elected closer.
     package static struct Detached
     {
         private Waiter[] waiters;
@@ -1217,7 +1232,7 @@ final class AdmissionPool
 
         /// One closed result per call (an unadmitted deferred call keeps
         /// the result it already carries). Calls caller code: never under
-        /// a lock, and only after the close signal.
+        /// a lock.
         void deliver()
         {
             auto ws = waiters;
@@ -1230,7 +1245,7 @@ final class AdmissionPool
         }
     }
 
-    /// Handed from `close` to its background thread (see `finishClose`).
+    /// The elected closer's detached work (see `finishClose`).
     private Detached _closeDetached;
     version (unittest) private bool _failCloseSpawn;
 
@@ -2286,4 +2301,41 @@ unittest
     pool.close();
     HttpResult r;
     assert(ch.takeFor(r, 5_000) && r.tag == 4 && r.error.length, "no result after close");
+}
+
+// Review (#200): if the shutdown thread cannot start when a rejection
+// callback on the reaper calls `close`, the callback still returns at once
+// (it never joins its own reaper inline); the shutdown stays pending and
+// the next `close` from another thread finishes it.
+unittest
+{
+    static final class CloseOnReject : HttpSink
+    {
+        ThreadSafe!AdmissionPool p;
+        Chan!bool returned;
+        this(ThreadSafe!AdmissionPool p, Chan!bool c) { this.p = p; returned = c; }
+        override void deliver(HttpResult r)
+        {
+            p.get.close();
+            returned.put(true);
+        }
+    }
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    pool._failCloseSpawn = true;
+    const held = pool.admit();
+    auto ch = Chan!bool.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new CloseOnReject(pool.threadSafe, ch)); // fields fixed
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 100; // expires on the reaper
+    pool.submit(a, sink, 1);
+    bool ok;
+    assert(ch.takeFor(ok, 10_000) && ok, "close on the reaper did not return with no shutdown thread");
+    pool.close(); // takes over the pending shutdown and joins the reaper
+    assert(pool._closedSignal.get == CloseState.done);
 }
