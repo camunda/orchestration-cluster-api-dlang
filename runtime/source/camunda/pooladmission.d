@@ -9,7 +9,7 @@ module camunda.pooladmission;
 
 import camunda.config : CamundaConfig, HttpPoolOverflow;
 import camunda.contract : InitiationAdmission, InitiationOverflow, PoolAcquire, TransportPoolState, splitTiming;
-import camunda.errors : BackpressureException, CamundaException, NetworkException, SendDeadlineException, SendStage;
+import camunda.errors : BackpressureException, CamundaException, PoolRejectedException, NetworkException, SendDeadlineException, SendStage;
 import camunda.http : HttpEngine, HttpRequest, HttpResult, HttpSink, WireRequest, engineClosedError, toWire;
 import camunda.transport : RetryCancellation;
 import camunda.safeio : Chan, JoinHandle, Lock, Locked, ThreadSafe, cancelStopAtExit, monoNowMs,
@@ -464,13 +464,19 @@ final class AdmissionPool
     /// A snapshot of the kernel state.
     TransportPoolState snapshot() { return pool.get(); }
 
+    /// Tests: hold (`true`) or free (`false`) one slot as a call in flight would.
+    version (unittest) package void holdSlotForTest(bool hold)
+    {
+        pool.update((ref TransportPoolState p) { if (hold) p.acquire(0); else p.release(); });
+    }
+
     /// Calls waiting in the asynchronous queue.
     size_t queued() { return _qlock.run(() => _waiters.length); }
 
-    private BackpressureException rejected(long waitedMs) const
+    private PoolRejectedException rejected(long waitedMs) const
     {
         import std.conv : to;
-        return new BackpressureException("transport pool full: " ~ _cap.to!string
+        return new PoolRejectedException("transport pool full: " ~ _cap.to!string
             ~ " calls in flight (" ~ _capName ~ ")"
             ~ (_block ? ", waited " ~ waitedMs.to!string ~ " ms" : ""));
     }

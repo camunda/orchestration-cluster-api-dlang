@@ -11,7 +11,8 @@ import camunda.auth;
 import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
-import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, TransportPoolState;
+import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, PoolCallKind, RetryAction, TransportPoolState,
+    poolRejectionStep;
 import camunda.pooladmission : AdmissionAuth, AdmissionCancelledException, AdmissionPool, newTransportPool;
 import camunda.errors;
 import camunda.http;
@@ -474,6 +475,8 @@ final class Transport
         const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
         uint attempt;
         bool unknownSeen; // an earlier attempt's outcome was unknown
+        long poolRejections; // local transport pool rejections (nothing sent)
+        PoolRejectedException lastRejection; // reported if a pool retry cannot go out in time
         Exception last;
         for (;;)
         {
@@ -500,13 +503,46 @@ final class Transport
             // The lease bound again, enforced at the last moment before
             // the bytes go out: authentication and the wait for a
             // connection may take longer than the check above allowed for.
-            const sendBefore = attempt > 1
+            long sendBefore = attempt > 1
                 ? jobCommandSendBeforeMs(kind, fenced, unknownSeen, commandRetry, deadline)
                 : long.max;
+            // A retry after a local pool rejection is bounded by the lease
+            // whatever the wire-attempt count: a slow sleep or slow
+            // authentication must not send it after the lease expired.
+            if (poolRejections > 0 && deadline != long.max && deadline < sendBefore)
+                sendBefore = deadline;
             // Every attempt, the first included, carries the cancellation
             // into pool admission: it may wait for a slot past the worker's
             // shutdown deadline, when no worker reads its result.
             try return once(sendBefore, lease.cancel);
+            catch (PoolRejectedException e)
+            {
+                // Rejected locally by a full transport pool: never sent.
+                // Retry while the retry would go out before the lease
+                // deadline (transport.pool-rejected-command), so a pending
+                // long poll cannot fail a finished handler's command.
+                attempt--;
+                const now = _clock.nowMs;
+                const leaseDeadline = deadline == long.max || deadline < 0 ? 0 : deadline;
+                const d = poolRejectionStep(PoolCallKind.jobCommand, ++poolRejections, now < 0 ? 0 : now,
+                    leaseDeadline, _config.retry.baseDelayMs, _config.retry.maxDelayMs);
+                if (d.action != RetryAction.retry || (lease.cancel !is null && lease.cancel.retryCancelled()))
+                {
+                    // The outcome is what the attempts so far left.
+                    if (last is null)
+                    {
+                        noteJobCommandFailure(e, key, false);
+                        throw e;
+                    }
+                    if (unknownSeen)
+                        jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
+                    noteJobCommandFailure(last, key, unknownSeen);
+                    throw last;
+                }
+                lastRejection = e;
+                _clock.sleep(d.delayMs);
+                continue;
+            }
             catch (AdmissionCancelledException e)
             {
                 // The first attempt: nothing was sent at all.
@@ -526,12 +562,32 @@ final class Transport
             catch (SendDeadlineException e)
             {
                 // Not sent: the outcome stays what the earlier attempt left.
+                if (last is null)
+                {
+                    // Only pool rejections so far: the lease bound passed
+                    // before the pool retry could go out. Nothing was sent.
+                    // A missing pre-send hook is permanent: keep its
+                    // diagnostic rather than report pool exhaustion.
+                    import camunda.retry : sendHookMissingReason;
+                    const missing = sendHookMissingReason(e);
+                    if (missing !is null)
+                        jobCommandLog(_config.logLevel, LogLevel.warn, missing);
+                    Exception first = missing is null && lastRejection !is null ? lastRejection : e;
+                    noteJobCommandFailure(first, key, false);
+                    throw first;
+                }
                 import camunda.retry : sendHookMissingReason;
                 const hookReason = sendHookMissingReason(e);
-                jobCommandLog(_config.logLevel, LogLevel.warn, hookReason is null
-                    ? unknownOutcomeMessage(key, kind, attempt - 1)
-                    : unknownOutcomeMessage(key, kind, attempt - 1, hookReason));
-                noteJobCommandFailure(last, key, true);
+                // Only an earlier unknown outcome makes this one unknown: a
+                // retry after known failures (429/503, pool rejections) that
+                // was not sent leaves the command definitely unapplied.
+                if (unknownSeen)
+                    jobCommandLog(_config.logLevel, LogLevel.warn, hookReason is null
+                        ? unknownOutcomeMessage(key, kind, attempt - 1)
+                        : unknownOutcomeMessage(key, kind, attempt - 1, hookReason));
+                else if (hookReason !is null)
+                    jobCommandLog(_config.logLevel, LogLevel.warn, hookReason);
+                noteJobCommandFailure(last, key, unknownSeen);
                 throw last;
             }
             catch (Exception e)
@@ -4099,4 +4155,117 @@ unittest
     assert(st.open == 0 && st.idleStreams == 0, "ordinary pool after retire " ~ st.to!string);
     assert(lp.open == 0 && lp.idleStreams == 0, "long-poll pool after retire " ~ lp.to!string);
     assert(sockets == 0, sockets.to!string ~ " sockets left open after retire");
+}
+
+// transport.pool-rejected-command: a job command the full transport pool
+// rejects locally (nothing sent) is retried with the contract backoff while
+// the retry is sent before the lease deadline; an ordinary request fails at
+// once (fake clock, FAIL_FAST pool of one).
+unittest
+{
+    import camunda.clock : TestClock;
+    import std.conv : to;
+    import std.exception : collectException;
+    import std.format : format;
+    import camunda.http : sendHookMode, SendHookMode;
+    import core.atomic : atomicLoad, atomicStore;
+    foreach (scenario; ["admitted", "deadline", "ordinary", "late", "missing"])
+    {
+        // WinHTTP ignores the libcurl-only hook mode and always honours a
+        // send deadline, so the missing-hook scenario does not apply there.
+        version (Windows) if (scenario == "missing") continue;
+        // The admitted retry has a latest send time: emulate the pre-send
+        // hook so it goes out on libcurl 7.68-7.79 too.
+        const savedHookMode = atomicLoad(sendHookMode);
+        if (scenario == "admitted") atomicStore(sendHookMode, cast(int) SendHookMode.emulated);
+        // libcurl < 7.80 without emulation: no pre-send hook at all.
+        if (scenario == "missing") atomicStore(sendHookMode, cast(int) SendHookMode.missing);
+        scope (exit) atomicStore(sendHookMode, savedHookMode);
+        auto port = Chan!int.make;
+        auto count = Chan!int.make;
+        auto quit = Chan!int.make;
+        auto server = spawnBackground(&statusThenOkServer, 500, 0, port, count, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        auto clock = new TestClock(10_000);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+            "CAMUNDA_SDK_HTTP_POOL_OVERFLOW": "FAIL_FAST",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "100",
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "2000",
+        ];
+        auto t = new Transport(o.withClock(clock));
+        scope (exit) t.close();
+        JobLease lease;
+        lease.deadlineMs = 11_000;
+        t.registerJobLease("1", lease);
+        // The pool is full (a pending long poll) until the third try.
+        t._pool.holdSlotForTest(true);
+        int tries;
+        afterAuthHook = (string) {
+            if (++tries == 3 && scenario == "admitted") t._pool.holdSlotForTest(false);
+            if (tries == 2 && scenario == "missing") t._pool.holdSlotForTest(false);
+            // Slow authentication carries the pool retry past the lease.
+            if (tries == 2 && scenario == "late")
+            {
+                t._pool.holdSlotForTest(false);
+                clock.advance(1_000);
+            }
+        };
+        scope (exit) afterAuthHook = null;
+        Exception err;
+        if (scenario == "ordinary")
+            err = collectException(t.requestJson("POST", "/process-instances", JSONValue.emptyObject, null));
+        else
+            err = collectException(t.requestJson("POST", "/jobs/1/completion", JSONValue.emptyObject, null));
+        quit.put(1);
+        server.join();
+        joined = true;
+        int sent;
+        count.take(sent);
+        final switch (scenario)
+        {
+        case "admitted":
+            assert(err is null, err is null ? "" : err.msg);
+            assert(tries == 3 && sent == 1, format("%s tries, %s sent", tries, sent));
+            assert(clock.nowMs == 10_300, clock.nowMs.to!string); // 100 + 200 ms backoff
+            break;
+        case "deadline":
+            // Retries at 10_100, 10_300, 10_700; the next (800 ms) would land
+            // past the 11_000 deadline.
+            assert(cast(PoolRejectedException) err !is null, err is null ? "no error" : err.msg);
+            assert(isJobCommandFailureFor(err, "1"));
+            assert(tries == 4 && sent == 0, format("%s tries, %s sent", tries, sent));
+            assert(clock.nowMs == 10_700, clock.nowMs.to!string);
+            break;
+        case "late":
+            // The retry is not sent after the lease deadline; the
+            // rejection is what is reported.
+            assert(cast(PoolRejectedException) err !is null, err is null ? "no error" : err.msg);
+            assert(isJobCommandFailureFor(err, "1"));
+            assert(tries == 2 && sent == 0, format("%s tries, %s sent", tries, sent));
+            break;
+        case "missing":
+            // The retry cannot carry its send deadline without the hook:
+            // the missing-hook error, not the pool rejection, is reported.
+            {
+                import camunda.retry : sendHookMissingReason;
+                auto sde = cast(SendDeadlineException) err;
+                assert(sde !is null, err is null ? "no error" : typeid(err).name ~ ": " ~ err.msg);
+                assert(sendHookMissingReason(sde) !is null, sde.msg);
+                assert(isJobCommandFailureFor(err, "1"));
+                assert(tries == 2 && sent == 0, format("%s tries, %s sent", tries, sent));
+            }
+            break;
+        case "ordinary":
+            assert(cast(PoolRejectedException) err !is null, err is null ? "no error" : err.msg);
+            assert(tries == 1 && sent == 0 && clock.nowMs == 10_000, format("%s tries, %s sent", tries, sent));
+            break;
+        }
+    }
 }

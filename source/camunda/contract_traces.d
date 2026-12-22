@@ -794,6 +794,7 @@ unittest // initiation.json: initiation limiter, initiationStep and call-class r
 unittest // transport_pool.json: Transport_Pool_State parity (transport.pool-overflow)
 {
     size_t steps;
+    size_t rejectionSteps;
     foreach (c; casesOf(import("transport_pool.json"), "transportPool"))
     {
         const name = c["name"].str;
@@ -837,6 +838,14 @@ unittest // transport_pool.json: Transport_Pool_State parity (transport.pool-ove
                 assert(t.queuedMs == num(output, "queuedMs"), where);
                 assert(t.serverMs == num(output, "serverMs"), where);
                 break;
+            case "rejectionStep":
+                const kindName = ev["kind"].str;
+                assert(kindName == "jobCommand" || kindName == "ordinary", where ~ ": unknown kind " ~ kindName);
+                const kind = kindName == "jobCommand" ? PoolCallKind.jobCommand : PoolCallKind.ordinary;
+                expectDecision(poolRejectionStep(kind, num(ev, "attempt"), num(ev, "nowMs"),
+                    num(ev, "deadlineMs"), num(ev, "baseMs"), num(ev, "maxDelayMs")), output, where);
+                rejectionSteps++;
+                break;
             default:
                 assert(false, where ~ ": unknown event " ~ ev["type"].str);
             }
@@ -857,4 +866,5 @@ unittest // transport_pool.json: Transport_Pool_State parity (transport.pool-ove
         }
     }
     assert(steps > 0);
+    assert(rejectionSteps > 0);
 }

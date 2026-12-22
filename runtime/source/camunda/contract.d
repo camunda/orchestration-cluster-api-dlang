@@ -1766,6 +1766,50 @@ CallTiming splitTiming(long admittedAtMs, long sentAtMs, long respondedAtMs)
     return CallTiming(sentAtMs - admittedAtMs, respondedAtMs - sentAtMs);
 }
 
+/// What kind of call the transport pool rejected locally
+/// (`Pool_Call_Kind`, transport.pool-rejected-command).
+enum PoolCallKind
+{
+    /// A terminal job command (complete / fail / throw error).
+    jobCommand,
+    /// A user's ordinary request.
+    ordinary,
+}
+
+/// What to do with a call the transport pool rejected locally, before it
+/// was sent (`Pool_Rejection_Step`, transport.pool-rejected-command).
+///
+/// - `ordinary`: the rejection is final (`giveUp`, `terminal`).
+/// - `jobCommand`: retry after `retryDelayMs(attempt, baseMs, maxDelayMs)`
+///   while the retry would be sent before the lease deadline
+///   (`nowMs + delay < deadlineMs`), else `giveUp`, `exhausted`.
+///   `deadlineMs` 0 (unknown) gives up at once.
+RetryDecision poolRejectionStep(PoolCallKind kind, long attempt, long nowMs, long deadlineMs,
+    long baseMs, long maxDelayMs)
+{
+    const a = clampInt(attempt, 1, maxAttempts);
+    if (kind == PoolCallKind.ordinary)
+        return RetryDecision(RetryAction.giveUp, GiveUpReason.terminal, 0, a);
+    const d = retryDelayMs(a, baseMs, maxDelayMs);
+    if (deadlineMs > nowMs && d < deadlineMs - nowMs)
+        return RetryDecision(RetryAction.retry, GiveUpReason.none, d, a < maxAttempts ? a + 1 : maxAttempts);
+    return RetryDecision(RetryAction.giveUp, GiveUpReason.exhausted, 0, a);
+}
+
+unittest
+{
+    with (PoolCallKind)
+    {
+        assert(poolRejectionStep(ordinary, 1, 0, 1_000_000, 100, 2000)
+            == RetryDecision(RetryAction.giveUp, GiveUpReason.terminal, 0, 1));
+        assert(poolRejectionStep(jobCommand, 3, 300, 1000, 100, 2000)
+            == RetryDecision(RetryAction.retry, GiveUpReason.none, 400, 4));
+        assert(poolRejectionStep(jobCommand, 4, 700, 1000, 100, 2000)
+            == RetryDecision(RetryAction.giveUp, GiveUpReason.exhausted, 0, 4));
+        assert(poolRejectionStep(jobCommand, 1, 0, 0, 100, 2000).reason == GiveUpReason.exhausted);
+    }
+}
+
 /// The answer to `TransportPoolState.acquire`.
 struct PoolAcquire
 {

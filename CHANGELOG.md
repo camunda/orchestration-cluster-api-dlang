@@ -1,3 +1,10 @@
+# [11.0.0-alpha.63](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.62...v11.0.0-alpha.63) (2026-12-22)
+
+
+### Bug Fixes
+
+* **transport:** retry job commands a full transport pool rejects locally ([#222](https://github.com/camunda/orchestration-cluster-api-dlang/issues/222)) ([38722fb](https://github.com/camunda/orchestration-cluster-api-dlang/commit/38722fb4320fbadc7ecdd93fa803029ee8eae6e9)), closes [#214](https://github.com/camunda/orchestration-cluster-api-dlang/issues/214)
+
 # [11.0.0-alpha.62](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.61...v11.0.0-alpha.62) (2026-12-22)
 
 
