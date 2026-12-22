@@ -70,6 +70,10 @@ private final class PoolSockets
     int cap;
     /// Pooled transfers of this pool on the multi handle.
     int active;
+    /// Transfers that may still open a socket the cache keeps (admitted
+    /// under the cap, socket not opened yet): counted against `cap` so
+    /// concurrent fresh transfers cannot all pass on the same `live`.
+    int pending;
 
     void changed(int delta) nothrow
     {
@@ -134,6 +138,53 @@ private final class Transfer
     /// The pool whose connection cache it uses (null: an unpooled request,
     /// on the multi handle's own cache).
     PoolSockets pool;
+    /// It holds one of `pool.pending` until its socket opens or it ends.
+    bool pendingOpen;
+}
+
+/// Give back `t`'s pending-open reservation, if it holds one.
+private void dropPending(Transfer t) nothrow @nogc
+{
+    if (t.pendingOpen && t.pool !is null)
+    {
+        t.pendingOpen = false;
+        t.pool.pending--;
+    }
+}
+
+/// Whether a transfer that may open a socket must not cache it: the
+/// sockets open plus those other transfers may still open reach `cap`.
+/// Otherwise it reserves one of those (`pending`).
+private bool mustForbidReuse(PoolSockets pool, Transfer t, bool fresh) nothrow @nogc
+{
+    if (!fresh && pool.live - pool.active > 0) return false; // an idle one to reuse
+    if (pool.live + pool.pending >= pool.cap) return true;
+    pool.pending++;
+    t.pendingOpen = true;
+    return false;
+}
+
+unittest
+{
+    // Cap 2, one warm socket: of two concurrent fresh transfers only the
+    // first may keep its socket.
+    auto pool = new PoolSockets;
+    pool.cap = 2;
+    pool.live = 1;
+    auto a = new Transfer, b = new Transfer;
+    a.pool = b.pool = pool;
+    assert(!mustForbidReuse(pool, a, true));
+    pool.active++;
+    assert(mustForbidReuse(pool, b, true));
+    // Its socket opened: the reservation becomes a live socket.
+    dropPending(a);
+    pool.live++;
+    assert(pool.pending == 0 && pool.live == 2);
+    // No idle socket and the cap reached: forbidden.
+    auto c = new Transfer;
+    c.pool = pool;
+    pool.active = 2;
+    assert(mustForbidReuse(pool, c, false));
 }
 
 /// `struct curl_sockaddr`: the address libcurl wants a socket for.
@@ -155,7 +206,11 @@ private extern (C) int onOpenSocket(void* data, int purpose, CurlSockAddr* addre
     import core.sys.posix.sys.socket : socket;
     auto t = cast(Transfer) data;
     const fd = socket(address.family, address.socktype, address.protocol);
-    if (fd >= 0 && t.pool !is null) t.pool.changed(1);
+    if (fd >= 0 && t.pool !is null)
+    {
+        dropPending(t);
+        t.pool.changed(1);
+    }
     return fd; // -1 is CURL_SOCKET_BAD: libcurl reports the failure
 }
 
@@ -309,6 +364,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
             HttpResult failed;
             if (!start(multi, t, spare, failed))
             {
+                dropPending(t);
                 engine.counted(0);
                 deliver(t.sub, failed);
                 continue;
@@ -641,7 +697,7 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
         // The pool keeps at most `cap` sockets. A transfer that opens one
         // more (a fresh connection, or none idle) when the pool is full
         // closes it afterwards instead of leaving it in the cache.
-        if (pool.live >= pool.cap && (fresh || pool.live - pool.active <= 0))
+        if (mustForbidReuse(pool, t, fresh))
             curl_easy_setopt(e, cast(CurlOption) curlOptForbidReuse, cast(c_long) 1);
     }
     curl_multi_add_handle(multi, e);
@@ -699,6 +755,7 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     // (#223).
     if (gone == 1 && opened == 0 && pretransfer <= 0 && requestSize <= 0) gone = 0;
     connects = opened;
+    dropPending(t);
     curl_multi_remove_handle(multi, t.easy);
     // The pool's sockets once this transfer is done with its connection
     // (cached, or closed on `Connection: close` or FORBID_REUSE).
@@ -770,6 +827,7 @@ private void recycle(ref CURL*[] spare, CURL* easy) @trusted
 private void abandon(CURLM* multi, Transfer t) @trusted
 {
     import etc.c.curl : curl_easy_cleanup, curl_multi_remove_handle, curl_slist, curl_slist_free_all;
+    dropPending(t);
     if (t.easy is null) return;
     curl_multi_remove_handle(multi, t.easy);
     curl_easy_cleanup(t.easy);
