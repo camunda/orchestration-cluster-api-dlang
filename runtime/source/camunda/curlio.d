@@ -171,6 +171,57 @@ unittest
     assert(urlOrigin("https://h") == "https://h");
 }
 
+/// The pool's reuse key of `req`: its origin plus a digest of its TLS
+/// settings. libcurl reuses a connection only for the same origin with the
+/// same TLS options, so a request that differs in any of them is treated as
+/// another origin. Only a SHA-256 digest of the settings is kept: key
+/// material and passwords never appear in the key (nor in logs or errors).
+private string reuseKey(R)(const ref R req)
+{
+    import std.digest.sha : SHA256;
+    import std.digest : toHexString;
+    const origin = urlOrigin(req.url);
+    if (!origin.length) return origin;
+    SHA256 h;
+    h.start();
+    void field(scope const(char)[] v)
+    {
+        ulong n = v.length;
+        ubyte[8] len;
+        foreach (i; 0 .. 8) len[i] = cast(ubyte)(n >> (8 * i));
+        h.put(len[]);
+        h.put(cast(const(ubyte)[]) v);
+    }
+    foreach (v; [req.caPath, req.caPem, req.certPath, req.certPem, req.keyPath,
+            req.keyPem, req.keyPassphrase, req.keystorePath, req.keystorePassword])
+        field(v);
+    field(req.revocationHardFail ? "1" : "0");
+    auto d = h.finish();
+    return origin ~ "#" ~ toHexString(d).idup;
+}
+
+unittest
+{
+    HttpRequest x, y;
+    x.url = y.url = "https://h:1/v2/a";
+    x.caPath = "/ca-x.pem";
+    y.caPath = "/ca-y.pem";
+    assert(reuseKey(x) == reuseKey(x));
+    assert(reuseKey(x) != reuseKey(y));
+    // Field boundaries count: moving bytes between fields changes the key.
+    HttpRequest a, b;
+    a.url = b.url = x.url;
+    a.certPath = "ab"; b.certPath = "a"; b.keyPath = "b";
+    assert(reuseKey(a) != reuseKey(b));
+    // The key never carries secret material.
+    HttpRequest k;
+    k.url = x.url;
+    k.keyPem = "SECRET-KEY";
+    k.keystorePassword = "SECRET-PW";
+    import std.algorithm.searching : canFind;
+    assert(!reuseKey(k).canFind("SECRET"));
+}
+
 /// Give back `t`'s pending-open reservation, if it holds one.
 private void dropPending(Transfer t) nothrow @nogc
 {
@@ -183,7 +234,9 @@ private void dropPending(Transfer t) nothrow @nogc
 
 /// Whether a transfer that may open a socket must not cache it: the
 /// sockets open plus those other transfers may still open reach `cap`.
-/// Otherwise it reserves one of those (`pending`).
+/// Otherwise it reserves one of those (`pending`). `start` acts on the
+/// answer for a fresh connection; `openOverCap` enforces the cap for every
+/// socket libcurl really opens.
 private bool mustForbidReuse(PoolSockets pool, Transfer t, bool fresh) nothrow @nogc
 {
     // An idle socket is only reusable for a request to the same origin; with
@@ -239,6 +292,52 @@ unittest
     assert(mustForbidReuse(pool, a, false));
 }
 
+unittest
+{
+    // Cap 1, one idle socket to origin A with TLS config X: a non-fresh
+    // request to A with TLS config Y cannot reuse it (libcurl will not), so
+    // it must not cache its socket; with config X it reuses the idle one.
+    HttpRequest rx, ry;
+    rx.url = ry.url = "https://127.0.0.1:1/v2/topology";
+    rx.caPath = "/x/ca.pem";
+    ry.caPath = "/y/ca.pem";
+    ry.certPem = "cert";
+    auto pool = new PoolSockets;
+    pool.cap = 1;
+    pool.live = 1;
+    pool.origin = reuseKey(rx);
+    auto x = new Transfer, y = new Transfer;
+    x.pool = y.pool = pool;
+    x.origin = reuseKey(rx);
+    y.origin = reuseKey(ry);
+    assert(mustForbidReuse(pool, y, false));  // other TLS config: forbidden
+    assert(!mustForbidReuse(pool, x, false)); // same TLS config: reuse
+}
+
+/// Whether a socket opened now must not stay in the pool's cache: the
+/// pool already holds `cap` sockets. Decided when libcurl really opens one
+/// (the I/O thread opens them one at a time, so `live` is exact), not when
+/// the transfer starts: a transfer may expect an idle socket and still get
+/// a new one, or expect none and find one (forbidding reuse then would
+/// close a good cached socket).
+private bool openOverCap(PoolSockets pool) nothrow @nogc
+{
+    return pool.live >= pool.cap;
+}
+
+unittest
+{
+    // Cap 1: the first socket stays cached; one more opened while it is
+    // open (whatever the transfer expected) is closed after its transfer.
+    auto pool = new PoolSockets;
+    pool.cap = 1;
+    assert(!openOverCap(pool));
+    pool.live = 1;
+    assert(openOverCap(pool));
+    pool.cap = 2;
+    assert(!openOverCap(pool));
+}
+
 /// `struct curl_sockaddr`: the address libcurl wants a socket for.
 private struct CurlSockAddr
 {
@@ -253,13 +352,20 @@ private struct CurlSockAddr
 /// `@trusted`: `data` is the `Transfer` registered with
 /// CURLOPT_OPENSOCKETDATA, alive in `active` while libcurl dials for it;
 /// `address` is libcurl's, read for its three plain integer fields.
+/// CURLOPT_FORBID_REUSE takes a long and is read when the transfer is done
+/// with its connection, so setting it on `t.easy` (the handle dialling) here
+/// still applies to the socket being opened.
 private extern (C) int onOpenSocket(void* data, int purpose, CurlSockAddr* address) @trusted nothrow
 {
     import core.sys.posix.sys.socket : socket;
+    import etc.c.curl : CurlOption, curl_easy_setopt;
     auto t = cast(Transfer) data;
     const fd = socket(address.family, address.socktype, address.protocol);
     if (fd >= 0 && t.pool !is null)
     {
+        // At the cap, the socket must not stay in the cache.
+        if (openOverCap(t.pool))
+            try curl_easy_setopt(t.easy, cast(CurlOption) curlOptForbidReuse, cast(c_long) 1); catch (Exception) {}
         dropPending(t);
         t.pool.changed(1);
         if (!t.pool.origin.length) t.pool.origin = t.origin;
@@ -415,7 +521,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
             t.sub = w;
             t.sub.req.timeoutMs = left;
             if (w.req.pooled) t.pool = pools[w.req.longPoll ? 1 : 0];
-            t.origin = urlOrigin(w.req.url);
+            t.origin = reuseKey(w.req);
             HttpResult failed;
             if (!start(multi, t, spare, failed))
             {
@@ -752,7 +858,11 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
         // The pool keeps at most `cap` sockets. A transfer that opens one
         // more (a fresh connection, or none idle) when the pool is full
         // closes it afterwards instead of leaving it in the cache.
-        if (mustForbidReuse(pool, t, fresh))
+        // Only a fresh connection certainly opens a socket: forbid its reuse
+        // now. Any other transfer may still find an idle socket (forbidding
+        // reuse then would close a good cached one): `onOpenSocket` forbids
+        // it only if it does open one past the cap.
+        if (mustForbidReuse(pool, t, fresh) && fresh)
             curl_easy_setopt(e, cast(CurlOption) curlOptForbidReuse, cast(c_long) 1);
     }
     curl_multi_add_handle(multi, e);
@@ -789,6 +899,9 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     c_long requestSize = 0;
     curl_easy_getinfo(t.easy, CurlInfo.pretransfer_time, &pretransfer);
     curl_easy_getinfo(t.easy, CurlInfo.request_size, &requestSize);
+    // Whether a TLS handshake completed (0: none, or a plain connection).
+    double appConnect = 0;
+    curl_easy_getinfo(t.easy, CurlInfo.appconnect_time, &appConnect);
     // Transfer start until the last byte arrived (#199: `serverMs`). Read
     // here, not on delivery: `step` may return several transfers at once,
     // and copying an earlier one's body must not count toward this one.
@@ -808,7 +921,7 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     // No connection was ever acquired (a refused or failed dial, a DNS
     // failure): no socket of the pool closed, whatever ACTIVESOCKET says
     // (#223).
-    if (gone == 1 && opened == 0 && pretransfer <= 0 && requestSize <= 0) gone = 0;
+    if (gone == 1 && opened == 0 && sendStageOf(pretransfer, requestSize, code) == SendStage.notSent) gone = 0;
     connects = opened;
     dropPending(t);
     curl_multi_remove_handle(multi, t.easy);
@@ -846,7 +959,8 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
         r.error = rcText(code) ~ (detail.length ? ": " ~ detail.idup : "");
         // Stage (#168): no pretransfer and no request byte means the failure
         // (a timeout included) hit during DNS, connect or TLS: not sent.
-        r.stage = sendStageOf(pretransfer, requestSize);
+        r.stage = sendStageOf(pretransfer, requestSize, code, opened > 0
+            && appConnect <= 0 && isHttps(t.sub.req.url));
         return r;
     }
     r.response.status = cast(int) status;
@@ -1006,9 +1120,33 @@ unittest
 /// The stage of a failed libcurl transfer (#168): before `pretransfer`
 /// (DNS, connect, TLS) and with no request byte written, it was not sent;
 /// otherwise the request may have reached the server.
-SendStage sendStageOf(double pretransferSeconds, long requestSize) pure nothrow @nogc
+/// Newer libcurl (8.x) also reports a pretransfer time for a transfer
+/// that failed before it: so with no request byte written, a failed
+/// resolve or connect (`code` 5, 6, 7) or a TLS handshake that never
+/// completed on the transfer's new connection (`tlsUnfinished`) is not
+/// sent either, whatever the pretransfer time says.
+SendStage sendStageOf(double pretransferSeconds, long requestSize, int code = 0,
+    bool tlsUnfinished = false) pure nothrow @nogc
 {
-    return pretransferSeconds > 0 || requestSize > 0 ? SendStage.sent : SendStage.notSent;
+    if (requestSize > 0) return SendStage.sent;
+    if (code == 5 || code == 6 || code == 7 || tlsUnfinished) return SendStage.notSent;
+    return pretransferSeconds > 0 ? SendStage.sent : SendStage.notSent;
+}
+
+private bool isHttps(string url) pure nothrow @nogc
+{
+    return url.length >= 8 && (url[0 .. 8] == "https://" || url[0 .. 8] == "HTTPS://");
+}
+
+unittest
+{
+    // libcurl 8.x: a refused dial or an unfinished TLS handshake reports a
+    // pretransfer time, but nothing was sent.
+    assert(sendStageOf(0.0002, 0, 7) == SendStage.notSent);
+    assert(sendStageOf(0.3, 0, 28, true) == SendStage.notSent);
+    assert(sendStageOf(0.3, 0, 28, false) == SendStage.sent);
+    assert(sendStageOf(0.3, 61, 28, true) == SendStage.sent);
+    assert(isHttps("https://h") && !isHttps("http://h"));
 }
 
 unittest
