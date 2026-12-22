@@ -243,7 +243,8 @@ final class WorkerControl : JobCommandStats
     // Test-only: timed waits the dispatcher entered with an activation
     // backoff pending, after it checked `stopping`.
     version (unittest) private shared long backoffWaits;
-    // Test-only: the scheduled activation retry, as a `monoNowMs` time,
+    // Test-only: the scheduled activation retry on the worker's clock
+    // (a `monoNowMs` time for the live clock),
     // published before `backoffWaits` is counted.
     version (unittest) private shared long backoffRetryAtMono;
 
@@ -1423,9 +1424,10 @@ final class JobWorker
             if (wanted && !activating) deadline = min(deadline, max(now + 1, max(nextActivationMs, authHoldUntilMs)));
             version (unittest) if (wanted && !activating && nextActivationMs > now)
             {
-                import camunda.safeio : monoNowMs;
                 import core.atomic : atomicStore;
-                atomicStore(ctl.backoffRetryAtMono, monoNowMs + (nextActivationMs - now));
+                // Clock time: for the live clock (the only one tests read
+                // this with) `nowMs` is `monoNowMs`, so no rebasing needed.
+                atomicStore(ctl.backoffRetryAtMono, nextActivationMs);
                 ctl.count!"backoffWaits";
             }
             const got = deadline == long.max ? events.take(ev) : takeUntil(events, ev, clock, deadline);
