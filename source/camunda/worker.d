@@ -1390,6 +1390,31 @@ final class JobWorker
                 // A queued retry whose earlier attempt had an unknown
                 // outcome may have landed: it counts as unknown, not as
                 // not applied.
+                // A command still queued for a pool slot was never sent:
+                // abandon the run first (its cancellation fires; a handler
+                // that takes a ticket from now on sees the flag and skips
+                // it), have the pools deliver those commands as not sent
+                // now, and account them like a command waiting for its
+                // retry: not applied, unless an earlier attempt's outcome
+                // was unknown. Other events are left in the queue.
+                ctl.abandon();
+                transport.sweepCancelled();
+                {
+                    Event[] other;
+                    Event q;
+                    while (events.tryTake(q))
+                    {
+                        if (q.kind == Event.Kind.http && q.http.notSent)
+                            if (auto p = q.http.tag in inFlight)
+                            {
+                                retrying[q.http.tag] = *p;
+                                inFlight.remove(q.http.tag);
+                                continue;
+                            }
+                        other ~= q;
+                    }
+                    foreach (ref o; other) events.put(o);
+                }
                 size_t retryUnknown;
                 foreach (ref p; retrying) if (p.unknownSeen) retryUnknown++;
                 const drained = drainAccounting(slots.inFlight, inFlight.length + retryUnknown,
@@ -1411,9 +1436,6 @@ final class JobWorker
                 // An activation long poll may outlast the timeout; the jobs
                 // it returns are not seen here, so record the request.
                 if (activating) ctl.count!"abandonedActivations";
-                // Before the queue is drained: a handler that takes a
-                // ticket from now on sees the flag and skips it.
-                ctl.abandon();
                 abandoned = true;
                 break;
             }
@@ -3909,6 +3931,38 @@ unittest
     const s = worker.stats;
     assert(s.activated == 2 && s.unaccounted == 2, format("%s", s));
     assert(ran == 1, format("a queued job ran after shutdown (%s runs)", ran));
+}
+
+// Review: a job command still queued for a pool slot at the shutdown
+// timeout was never sent: it counts as not applied, not as an unknown
+// outcome. With one connection, the first completion is in flight (the
+// engine answers late) and the second waits for the slot.
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+    auto port = Chan!int.make;
+    auto done = Chan!string.make;
+    auto quit = Chan!int.make;
+    auto server = spawn(&fakeJobServerWith, 2, 1_000L, port, done, quit);
+    scope (exit) { quit.put(1); server.join(); }
+    int p;
+    port.take(p);
+    auto client = CamundaClient.fromEnv([
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+        "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000",
+    ]);
+    auto worker = client.createJobWorker(
+        JobWorkerConfig.create("t").maxJobs(2).threads(2).coreThreads(2).shutdownTimeout(300));
+    worker.config.pollIntervalMs = 10;
+    auto stopper = spawn(&stopWhenActivated, worker.control);
+    worker.run(&sleepyHandler, 0L);
+    stopper.join();
+    const s = worker.stats;
+    assert(s.activated == 2 && s.outcomeUnknown == 1 && s.actionFailures == 1 && s.unaccounted == 0,
+        format("%s", s));
 }
 
 // With several handler threads, no queued job runs after a shutdown timeout,

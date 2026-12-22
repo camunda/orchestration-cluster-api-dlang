@@ -125,10 +125,12 @@ void releaseSlot(ref TransportPoolState p, bool reserved, const ref HttpResult r
     if (opened < 0) opened = reserved && !neverSent ? 1 : 0;
     if (gone < 0) gone = failed && !neverSent ? 1 : 0;
     // A dial that never carried the request is not an open connection,
-    // and its failure is not a disconnect.
-    if (neverSent && gone == 1 && opened > 0)
+    // and its failure is not a disconnect. A refused dial may report no
+    // open at all: with a reservation, rolling the reservation back is the
+    // only change; no other (healthy) connection is recorded closed.
+    if (neverSent && gone == 1 && (opened > 0 || reserved))
     {
-        opened--;
+        if (opened > 0) opened--;
         gone = 0;
     }
     const res = reserved ? 1 : 0;
@@ -217,6 +219,26 @@ unittest // releaseSlot: actual opens and closes, reservations rolled back
     assert(!w.acquire(0).newConnection);
     releaseSlot(w, false, dropped);
     assert(w.open == 0 && w.lost == 1 && w.inFlight == 0);
+
+    // A refused dial reporting no open (gone or not) while another call is
+    // in flight: only the reservation is rolled back; the busy connection
+    // stays counted.
+    foreach (goneFlag; [0, 1, -1])
+    {
+        HttpResult noOpen;
+        noOpen.error = "Couldn't connect to server";
+        noOpen.stage = SendStage.notSent;
+        noOpen.connectionsOpened = 0;
+        noOpen.connectionGone = goneFlag;
+        auto m = TransportPoolState.make(3, 1, InitiationOverflow.failFast, 0);
+        assert(m.acquire(0).newConnection); // in flight on a healthy socket
+        assert(m.acquire(0).newConnection); // reserves a second
+        releaseSlot(m, true, noOpen);
+        assert(m.open == 1 && m.lost == 0 && m.inFlight == 1 && m.orphaned == 0,
+            "a refused dial removed a healthy connection");
+        releaseSlot(m, true, ok);
+        assert(m.open == 1 && m.inFlight == 0 && m.reconnects == 0);
+    }
 }
 
 /// An asynchronous call waiting for a slot.
@@ -230,6 +252,11 @@ private struct Waiter
     long budgetMs;
     /// When set and cancelled, the call is dropped unsent.
     RetryCancellation cancel;
+    /// Set once the kernel has answered `wait` for it. Before that (its
+    /// first probe) the pool's maximum wait does not apply, as on the
+    /// synchronous path: an idle pool admits it however long it took to
+    /// reach the queue.
+    bool probed;
 }
 
 /// What to do, outside the locks, with a waiter the queue moved on.
@@ -561,7 +588,11 @@ final class AdmissionPool
         {
             const waited = now - w.startMs;
             HttpResult f;
-            const e = expiry(now, w.startMs, w.budgetMs, w.req.sendBeforeMonoMs, true);
+            auto e = expiry(now, w.startMs, w.budgetMs, w.req.sendBeforeMonoMs, true);
+            // First probe: the pool's maximum wait starts after a `wait`.
+            // The request timeout still applies.
+            if (!w.probed && e == Expiry.pool)
+                e = w.budgetMs != long.max && waited >= w.budgetMs ? Expiry.budget : Expiry.none;
             if (among(cancelled, w.cancel))
             {
                 f.notSent = true;
@@ -597,8 +628,9 @@ final class AdmissionPool
         {
             // BLOCK with a zero maximum wait: ask the kernel with zero wait,
             // so a clock tick since the call arrived cannot reject an idle
-            // pool (it admits, or rejects when full).
-            const waited = _block && _maxWaitMs == 0 ? 0 : now - w.startMs;
+            // pool (it admits, or rejects when full). A first probe also
+            // asks with zero wait.
+            const waited = !w.probed || (_block && _maxWaitMs == 0) ? 0 : now - w.startMs;
             const a = p.acquire(waited);
             if (a.admission == InitiationAdmission.wait) break;
             taken++;
@@ -614,6 +646,7 @@ final class AdmissionPool
             actions ~= Action(w, false, PoolSlot.init, f);
         }
         _waiters = keep[taken .. $];
+        foreach (ref w; _waiters) w.probed = true;
     }
 
     /// Submit the admitted calls, deliver the failed ones.
@@ -751,6 +784,20 @@ final class AdmissionPool
             if (d < next) next = d;
         }
         return next == long.max ? monoNowMs + 1_000 : next;
+    }
+
+    /// Deliver every queued call whose cancellation reports cancelled, now
+    /// and on this thread (delivered as not sent), instead of at the
+    /// reaper's next poll. Hooks are evaluated outside the locks.
+    void sweepCancelled()
+    {
+        auto cancelled = cancelledWaiters();
+        if (!cancelled.length) return;
+        Action[] actions;
+        _qlock.run({
+            if (!_closed) pool.update((ref TransportPoolState p) { step(p, monoNowMs, cancelled, actions); });
+        });
+        run(actions);
     }
 
     /// Refuse new calls, end the queued ones (the engine is closed), and
@@ -1082,6 +1129,51 @@ unittest
     pool._waiters ~= Waiter(toWire(a), sink, 1, monoNowMs - 5, long.max, null);
     pool.step(p, monoNowMs, null, actions);
     assert(actions.length == 1 && actions[0].admitted, "an idle pool rejected a zero-wait call");
+}
+
+// Review: an async call's first probe does not apply the pool's maximum
+// wait (time spent before it reached the queue, e.g. in a cancellation
+// hook, must not reject an idle pool); a later probe does.
+unittest
+{
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "1"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "GET";
+    a.url = "http://127.0.0.1:9/a";
+    // Idle pool, first probe 5 ms after arrival: admitted.
+    {
+        TransportPoolState p = pool.snapshot;
+        Action[] actions;
+        pool._waiters ~= Waiter(toWire(a), sink, 1, monoNowMs - 5, long.max, null);
+        pool.step(p, monoNowMs, null, actions);
+        assert(actions.length == 1 && actions[0].admitted, "first probe rejected on an idle pool");
+    }
+    // The request timeout still applies on the first probe.
+    {
+        TransportPoolState p = pool.snapshot;
+        Action[] actions;
+        pool._waiters = [Waiter(toWire(a), sink, 1, monoNowMs - 5, 2, null)];
+        pool.step(p, monoNowMs, null, actions);
+        assert(actions.length == 1 && !actions[0].admitted && !actions[0].failure.poolRejected);
+    }
+    // Full pool: the first probe waits; past the maximum wait it is rejected.
+    {
+        TransportPoolState p = pool.snapshot;
+        p.acquire(0);
+        Action[] actions;
+        pool._waiters = [Waiter(toWire(a), sink, 1, monoNowMs - 5, long.max, null)];
+        pool.step(p, monoNowMs, null, actions);
+        assert(actions.length == 0 && pool._waiters.length == 1 && pool._waiters[0].probed);
+        pool.step(p, monoNowMs, null, actions);
+        assert(actions.length == 1 && actions[0].failure.poolRejected);
+        pool._waiters = null;
+    }
 }
 
 version (unittest) private final class FlagCancel : RetryCancellation

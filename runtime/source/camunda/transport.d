@@ -884,6 +884,16 @@ final class Transport
     /// `awaitCompletion`; `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`).
     TransportPoolState longPollPoolState() { return _longPool.snapshot; }
 
+    /// Deliver, now and on this thread, every call queued for a pool slot
+    /// whose cancellation reports cancelled (as not sent), instead of at
+    /// the reaper's next poll. A job worker calls it at its shutdown
+    /// deadline, so a command still queued counts as not applied.
+    void sweepCancelled()
+    {
+        _pool.sweepCancelled();
+        _longPool.sweepCancelled();
+    }
+
     /// Send `req` through its pool (see `AdmissionPool.perform`): long
     /// polls through their own, everything else through the ordinary one.
     /// The slot is released in the engine's completion sink.
