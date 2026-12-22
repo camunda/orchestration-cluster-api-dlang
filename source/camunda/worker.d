@@ -4013,6 +4013,14 @@ version (unittest)
     /// a later activation asked for that many jobs). It serves until `quit`.
     private void scriptedJobServer(immutable(string)[] script, int settle, int finalAsk, Chan!int port, Chan!string done, Chan!int quit)
     {
+        scriptedJobServerCounted(script, settle, finalAsk, port, done, quit, Chan!int.init, false);
+    }
+
+    /// `scriptedJobServer` that, when `reportAsks` is set, reports the total number
+    /// of activation requests it received once it is told to quit.
+    private void scriptedJobServerCounted(immutable(string)[] script, int settle, int finalAsk, Chan!int port,
+        Chan!string done, Chan!int quit, Chan!int asks, bool reportAsks)
+    {
         import camunda.safeio : monoNowMs;
         import std.array : join;
         import std.conv : to;
@@ -4032,7 +4040,8 @@ version (unittest)
         bool[] dead;
         string[] log;
         size_t next;
-        int handedOut, completed;
+        int handedOut, completed, activationAsks;
+        scope (exit) if (reportAsks) asks.put(activationAsks);
         bool reported, askedFinal = finalAsk == 0;
         const t0 = monoNowMs;
         auto set = new SocketSet();
@@ -4075,6 +4084,7 @@ version (unittest)
                     if (head.startsWith("POST /v2/jobs/activation "))
                     {
                         const want = parseJSON(body_)["maxJobsToActivate"].integer;
+                        activationAsks++;
                         if (next >= script.length && want == finalAsk) askedFinal = true;
                         const step = next < script.length ? script[next++] : "0";
                         if (step == "429" || step == "503" || step == "401")
@@ -4561,8 +4571,9 @@ unittest
 }
 
 // Shutdown during the activation error backoff: a 503 opens a [1000, 2000]
-// ms window (default base, jitter at the top), `stop` lands inside it, and
-// `run` returns promptly without sending another activation.
+// ms window (default base, jitter at the top). `stop` is sent only once the
+// worker has counted the failure (it then enters the backoff), and `run`
+// returns promptly after it without sending another activation.
 unittest
 {
     import std.conv : to;
@@ -4572,8 +4583,10 @@ unittest
     immutable(string)[] script = ["503"];
     auto done = Chan!string.make;
     auto quit = Chan!int.make;
-    auto server = spawn(&scriptedJobServer, script, 0, 0, port, done, quit);
-    scope (exit) { quit.put(1); server.join(); }
+    auto asks = Chan!int.make;
+    auto server = spawn(&scriptedJobServerCounted, script, 0, 0, port, done, quit, asks, true);
+    bool joined;
+    scope (exit) if (!joined) { quit.put(1); server.join(); }
     int p;
     port.take(p);
     auto client = CamundaClient.fromEnv([
@@ -4584,12 +4597,21 @@ unittest
         JobWorkerConfig.create("t").maxJobs(2).threads(2).shutdownTimeout(2_000));
     worker.config.pollIntervalMs = 1;
     worker.fixedActivationJitter = 0.999_999;
-    auto stopper = spawn(&stopOnLogAfter, done, 300L, worker.control);
-    const started = monoNowMs;
+    auto stoppedAt = Chan!long.make;
+    auto stopper = spawn(&stopOnActivationFailure, worker.control, stoppedAt);
     worker.run(&pausingHandler, 0L);
+    const returned = monoNowMs;
     stopper.join();
+    long stopAt;
+    assert(stoppedAt.takeFor(stopAt, 1_000) && stopAt > 0, "the worker never recorded the 503");
+    quit.put(1);
+    server.join();
+    joined = true;
+    int seen;
+    assert(asks.takeFor(seen, 1_000), "server did not report its activation count");
     const s = worker.stats;
-    assert(monoNowMs - started < 1_000, format("stop waited out the error backoff: %s", s));
+    assert(returned - stopAt < 500, format("stop waited out the error backoff (%d ms): %s", returned - stopAt, s));
+    assert(seen == 1, format("server saw %d activations: %s", seen, s));
     assert(s.activationFailures == 1 && s.activated == 0 && s.unaccounted == 0, format("%s", s));
 }
 
@@ -4603,24 +4625,32 @@ unittest
     auto log = scriptedRun(["503", "429", "503", "503", "0"], 0, 0, 2, 0, s);
     auto a = activations(log);
     assert(a.length >= 5, format("%s", log));
-    long prev;
     foreach (i; 1 .. 5)
     {
+        // Only the lower bound: request gaps include HTTP and scheduling
+        // time, so exact doubling is left to the deterministic PollState tests.
         const gap = a[i][1] - a[i - 1][1];
         assert(gap >= 50 << (i - 1), format("gap %d too short (%d ms): %s", i, gap, log));
-        assert(gap > prev, format("backoff did not grow at %d: %s", i, log));
-        prev = gap;
     }
     assert(s.activationFailures == 4, format("%s", s));
 }
 
 version (unittest)
 {
-    private void stopOnLogAfter(Chan!string done, long ms, ThreadSafe!WorkerControl ctl)
+    /// Stop the worker once it has counted an activation failure (the
+    /// worker-side signal that it is entering the retry backoff); report the
+    /// stop time, or 0 on timeout.
+    private void stopOnActivationFailure(ThreadSafe!WorkerControl ctl, Chan!long stoppedAt)
     {
-        import camunda.safeio : sleepMs;
-        string log;
-        if (done.takeFor(log, 20_000)) sleepMs(ms);
+        import camunda.safeio : monoNowMs, sleepMs;
+        const deadline = monoNowMs + 20_000;
+        long at;
+        while (monoNowMs < deadline)
+        {
+            if (ctl.get.stats.activationFailures >= 1) { at = monoNowMs; break; }
+            sleepMs(1);
+        }
         ctl.get.stop();
+        stoppedAt.put(at);
     }
 }
