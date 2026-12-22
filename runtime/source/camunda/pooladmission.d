@@ -494,8 +494,13 @@ final class AdmissionPool
         auto w = Waiter(toWire(req), sink, tag, monoNowMs, req.timeoutMs > 0 ? req.timeoutMs : long.max, cancel);
         Action[] actions;
         bool startReaper, closed;
-        // Cancellation hooks are caller code: never run them under the locks.
-        auto cancelled = cancelledWaiters(isCancelled(cancel) ? cancel : null);
+        // Only this call's own hook runs here, outside the locks: the other
+        // waiters' hooks are caller code of other requests and are polled
+        // by the reaper, never on a submitting thread.
+        version (unittest) tlsInSubmit = true;
+        RetryCancellation[] cancelled;
+        if (isCancelled(cancel)) cancelled ~= cancel;
+        version (unittest) tlsInSubmit = false;
         _qlock.run({
             if (_closed)
             {
@@ -716,11 +721,10 @@ final class AdmissionPool
                 continue;
             }
             // `close` may have begun while the hook ran: never hand a call
-            // to the engine once the pool is closing (#199). `close` sets
-            // `_closing` before it joins the reaper, so the reaper always
-            // sees it here.
-            import core.atomic : atomicLoad;
-            if (atomicLoad(_closing))
+            // to the engine once the pool is closing (#199). The hand-off is
+            // registered under `_qlock`, and `close` waits for registered
+            // hand-offs, so a call that loses to `close` ends as not sent.
+            if (!beginHandOff())
             {
                 auto c = closedResult();
                 release(a.slot, c);
@@ -730,6 +734,7 @@ final class AdmissionPool
             auto req = a.w.req.toRequest;
             if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, now - a.w.startMs);
             auto sink = PoolSink.of(threadSafe, a.slot, a.w.sink);
+            scope (exit) endHandOff();
             try _engine.submit(req, sink, a.w.tag);
             catch (Exception e)
             {
@@ -802,6 +807,25 @@ final class AdmissionPool
         }
         foreach (ref w; ended) deliverQuietly(w, r);
     }
+
+    /// Register a hand-off to the engine, unless the pool is closed.
+    /// `close` waits for every registered hand-off to end.
+    private bool beginHandOff()
+    {
+        return _qlock.run({
+            if (_closed) return false;
+            _sending++;
+            return true;
+        });
+    }
+
+    private void endHandOff()
+    {
+        _qlock.run({ _sending--; });
+    }
+
+    /// Hand-offs to the engine in progress (under `_qlock`).
+    private size_t _sending;
 
     /// Admitted calls the reaper sends after rechecking their cancellation
     /// (under `_qlock`).
@@ -966,6 +990,10 @@ final class AdmissionPool
         });
         pool.update((ref TransportPoolState p) {}); // wake the reaper
         foreach (ref w; ended) deliverQuietly(w, closedResult());
+        // A hand-off that won against `close` finishes before `close`
+        // returns, so the engine is closed only after it has the call.
+        import camunda.safeio : sleepMs;
+        while (_qlock.run({ return _sending; }) > 0) sleepMs(1);
         JoinHandle h;
         size_t exitStop;
         _threadLock.run({
@@ -999,18 +1027,30 @@ final class AdmissionPool
             n.stage = SendStage.notSent;
             throw n;
         }
+        if (!beginHandOff())
+        {
+            // `close` began after admission: never sent.
+            auto c = closedResult();
+            release(slot, c);
+            throw new CamundaException(c.error);
+        }
         req.pooled = true;
         if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, now - start);
         auto ch = Chan!HttpResult.make;
         import camunda.http : ChanSink;
-        try _engine.submit(req, PoolSink.of(threadSafe, slot, ChanSink.of(ch)), 0);
-        catch (Exception e)
+        // Ends once the engine has the call, not when it completes: `close`
+        // waits only for the hand-off.
         {
-            HttpResult r;
-            r.error = e.msg;
-            r.configError = true;
-            release(slot, r);
-            throw e;
+            scope (exit) endHandOff();
+            try _engine.submit(req, PoolSink.of(threadSafe, slot, ChanSink.of(ch)), 0);
+            catch (Exception e)
+            {
+                HttpResult r;
+                r.error = e.msg;
+                r.configError = true;
+                release(slot, r);
+                throw e;
+            }
         }
         HttpResult r;
         ch.take(r);
@@ -1215,7 +1255,8 @@ unittest
 }
 
 version (unittest) private bool tlsInStep; // set while `step` runs (thread-local)
-version (unittest) private bool tlsInRelease; // set while `release` runs (thread-local)
+version (unittest) private bool tlsInRelease;
+version (unittest) private bool tlsInSubmit; // set while `submit` evaluates hooks (thread-local) // set while `release` runs (thread-local)
 
 // Review: cancellation hooks never run under the pool locks (they are
 // caller code and may take a lock another submitting thread holds).
@@ -1510,4 +1551,108 @@ unittest
     HttpResult r;
     ch.take(r);
     assert(r.tag == 9 && r.error == engineClosedError, r.error);
+}
+
+// Review (#199): `submit` evaluates only its own cancellation hook, never
+// another queued call's (that hook is other caller code and is polled by
+// the reaper).
+unittest
+{
+    static final class Probe : RetryCancellation
+    {
+        import core.atomic : atomicLoad, atomicStore;
+        private shared bool onSubmit;
+        bool calledOnSubmit() { return atomicLoad(onSubmit); }
+        void reset() { atomicStore(onSubmit, false); }
+        override bool retryCancelled()
+        {
+            if (tlsInSubmit) atomicStore(onSubmit, true);
+            return false;
+        }
+    }
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    const held = pool.admit();
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 10_000;
+    auto first = new Probe;
+    pool.submit(a, sink, 1, first);
+    first.reset(); // its own submit may evaluate it
+    pool.submit(a, sink, 2);
+    pool.submit(a, sink, 3, new FlagCancel);
+    assert(!first.calledOnSubmit, "submit ran another waiter's cancellation hook");
+    pool.close();
+    HttpResult r;
+    foreach (i; 0 .. 3) ch.take(r);
+    HttpResult none;
+    pool.release(held, none);
+}
+
+// Review (#199): a hand-off registered before `close` holds `close` until
+// it ends; after `close` none can be registered (the call ends not sent).
+unittest
+{
+    import camunda.safeio : sleepMs;
+    import core.atomic : atomicLoad, atomicStore;
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "0"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    assert(pool.beginHandOff());
+    static shared bool closed;
+    static void closer(ThreadSafe!AdmissionPool p) { p.get.close(); atomicStore(closed, true); }
+    auto h = spawnBackground(&closer, pool.threadSafe);
+    sleepMs(50);
+    assert(!atomicLoad(closed), "close returned while a hand-off was in progress");
+    pool.endHandOff();
+    h.join(false);
+    assert(atomicLoad(closed));
+    assert(!pool.beginHandOff(), "a hand-off was registered after close");
+}
+
+// Review (#199): a synchronous call that loses to `close` after admission
+// (here: while its cancellation hook runs) is released as not sent and
+// never reaches the engine.
+unittest
+{
+    import std.exception : collectException;
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    auto gate = new GateCancel;
+    gate.arm();
+    static void performer(ThreadSafe!AdmissionPool p, ThreadSafe!GateCancel g, Chan!string out_)
+    {
+        HttpRequest a;
+        a.method = "POST";
+        a.url = "http://127.0.0.1:9/a";
+        a.timeoutMs = 10_000;
+        try
+        {
+            p.get.perform(a, g.get);
+            out_.put("sent");
+        }
+        catch (Exception e) out_.put(e.msg);
+    }
+    auto res = Chan!string.make;
+    auto h = spawnBackground(&performer, pool.threadSafe,
+        ThreadSafe!GateCancel.assumeThreadSafe(gate), res); // the gate only uses atomics and channels
+    int x;
+    gate.entered.take(x); // admitted (or admitting), inside the hook
+    pool.close();
+    gate.go.put(1);
+    string msg;
+    res.take(msg);
+    h.join(false);
+    assert(msg == engineClosedError, msg);
+    assert(pool.snapshot.inFlight == 0);
 }
