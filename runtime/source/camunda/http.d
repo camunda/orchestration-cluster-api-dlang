@@ -519,6 +519,14 @@ struct HttpResult
     /// (`Connection: close`, a dropped or refused socket): 1 closed, 0 still
     /// open, -1 unknown (WinHTTP, or a libcurl without CURLINFO_ACTIVESOCKET).
     int connectionGone = -1;
+    /// Sockets open in the call's pool connection cache right after the
+    /// call was done with its connection; -1 when the backend cannot tell
+    /// (WinHTTP, an unpooled call). `socketSeq` orders these snapshots
+    /// (0: none): the transport pool reconciles its count of open
+    /// connections from the newest one once no call is in flight.
+    long poolSockets = -1;
+    /// ditto
+    long socketSeq;
 
     /// Whether the call certainly never went on the wire: a send deadline,
     /// a pool refusal, a configuration or authentication failure, or a
@@ -1138,6 +1146,56 @@ final class HttpEngine
     {
         auto fs = lock.run(() => cacheDropped.dup);
         foreach (f; fs) f();
+    }
+
+    version (Windows) {} else
+    {
+        /// Sockets open in the ordinary and long-poll pool caches (#223).
+        private shared int ordinarySockets, longPollSockets;
+        /// Most sockets the ordinary pool cache keeps (0: `maxConns`).
+        private shared int ordinarySocketCap;
+        private shared long socketSeq;
+
+        /// Sockets open in the ordinary (or long-poll) pool's connection
+        /// cache: connecting, carrying a request, or idle.
+        int pooledSocketsOpen(bool longPoll) const
+        {
+            import core.atomic : atomicLoad;
+            return longPoll ? atomicLoad(longPollSockets) : atomicLoad(ordinarySockets);
+        }
+
+        /// Keep at most `cap` sockets in the ordinary pool's cache (the
+        /// transport pool's connections; `maxConnections` also covers
+        /// unpooled requests). Takes effect for the next I/O thread.
+        package void limitPooledSockets(int cap)
+        {
+            import core.atomic : atomicStore;
+            atomicStore(ordinarySocketCap, cap > 0 ? cap : 0);
+        }
+
+        /// Most sockets the ordinary (or long-poll) pool cache keeps.
+        package int pooledSocketCap(bool longPoll) const
+        {
+            import core.atomic : atomicLoad;
+            if (longPoll) return longPollConns;
+            const c = atomicLoad(ordinarySocketCap);
+            return c > 0 && c < maxConns ? c : maxConns;
+        }
+
+        /// A pool cache opened (`delta` 1) or closed (-1) a socket.
+        package void socketsChanged(bool longPoll, int delta) nothrow @nogc
+        {
+            import core.atomic : atomicOp;
+            if (longPoll) atomicOp!"+="(longPollSockets, delta);
+            else atomicOp!"+="(ordinarySockets, delta);
+        }
+
+        /// The next socket snapshot number (from 1).
+        package long nextSocketSeq() nothrow @nogc
+        {
+            import core.atomic : atomicOp;
+            return atomicOp!"+="(socketSeq, 1);
+        }
     }
 
     package void counted(long newConnections)

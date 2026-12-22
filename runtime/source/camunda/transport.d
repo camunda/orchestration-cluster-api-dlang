@@ -183,6 +183,10 @@ final class Transport
         // limit; their own pool bounds them.
         _engine = new HttpEngine(newTransportPool(_config.httpMaxConnections, _config).connections + 1,
             newTransportPool(_config.httpMaxLongPolls, _config).connections);
+        // The extra engine slot is for unpooled requests (OAuth): the
+        // ordinary pool's own cache keeps only its connections (#223).
+        version (Windows) {} else
+            _engine.limitPooledSockets(newTransportPool(_config.httpMaxConnections, _config).connections);
         // An OAuth token may expire while a call waits for a pool slot:
         // the pools read the auth headers again after admission.
         auto admittedAuth = _config.authStrategy == AuthStrategy.oauth
@@ -3250,9 +3254,16 @@ version (Windows) {} else version (unittest)
 {
     /// Drop server for #176: answers `GET` with `200 {}` on a keep-alive
     /// connection and closes the connection after reading any `POST`,
-    /// without answering. Sends its port on `port`, then, once no
-    /// connection came for a second, the number of `POST`s it read.
+    /// without answering (but answers the first `answered` `POST`s like a
+    /// `GET`). Sends its port on `port`, then, once no connection came for
+    /// a second, the number of `POST`s it dropped.
     private void dropAfterSendServer(Chan!int port, Chan!int posts)
+    {
+        dropAfterSendServerAnswering(port, posts, 0);
+    }
+
+    /// ditto
+    private void dropAfterSendServerAnswering(Chan!int port, Chan!int posts, int answered)
     {
         import core.time : dur;
         import std.algorithm.searching : startsWith;
@@ -3284,7 +3295,8 @@ version (Windows) {} else version (unittest)
                     // few bytes) comes with or right after its head.
                     const isPost = got.startsWith("POST");
                     got = null;
-                    if (isPost)
+                    if (isPost && answered > 0) answered--;
+                    else if (isPost)
                     {
                         n++;
                         break; // the connection drops after the send
@@ -3354,7 +3366,7 @@ unittest
     import camunda.safeio : spawn;
     auto port = Chan!int.make;
     auto posts = Chan!int.make;
-    auto server = spawn(&dropAfterSendServer, port, posts);
+    auto server = spawn(&dropAfterSendServerAnswering, port, posts, 1);
     int p;
     port.take(p);
     auto t = new Transport(CamundaOptions.create
@@ -3362,8 +3374,10 @@ unittest
         .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
         .withKey("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", "1")
         .withClock(new TestClock));
-    // Warm up a keep-alive connection, so the activation reuses it.
-    t.requestJson("GET", "/topology", JSONValue.init, null);
+    // Warm up a keep-alive long-poll connection (each pool has its own
+    // cache, #223), so the next activation reuses it.
+    t.requestJson("POST", "/jobs/activation",
+        parseJSON(`{"type":"t","maxJobsToActivate":1,"timeout":1000}`), null);
     auto e = collectException(t.requestJson("POST", "/jobs/activation",
         parseJSON(`{"type":"t","maxJobsToActivate":1,"timeout":1000}`), null));
     t.close();
@@ -3448,8 +3462,10 @@ unittest
         .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
         .withKey("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", "1")
         .withClock(new TestClock));
-    // Warm up a keep-alive connection, so the activation reuses it.
-    t.requestJson("GET", "/topology", JSONValue.init, null);
+    // Warm up a keep-alive long-poll connection (each pool has its own
+    // cache, #223), so the activation reuses it.
+    t.requestJson("POST", "/jobs/activation",
+        parseJSON(`{"type":"t","maxJobsToActivate":1,"timeout":1000}`), null);
     Exception e;
     try t.requestJson("POST", "/jobs/activation",
         parseJSON(`{"type":"t","maxJobsToActivate":1,"timeout":1000}`), null);
@@ -3462,7 +3478,7 @@ unittest
     posts.take(n);
     server.join();
     assert(e is null, "the activation failed on a stale connection: " ~ (e is null ? "" : e.msg));
-    assert(n == 1, "activation answered " ~ n.to!string ~ " times, want 1");
+    assert(n == 2, "activations answered " ~ n.to!string ~ " times, want 2 (warm-up and re-send)");
     assert(lp.inFlight == 0, "activation left " ~ lp.inFlight.to!string ~ " long-poll slots held");
     assert(lp.open <= 1, "activation counted " ~ lp.open.to!string ~ " open long-poll connections");
 }
@@ -3965,6 +3981,180 @@ unittest
     assert(ch.takeFor(ok, 10_000) && ok, "close on the reaper did not return with no shutdown thread");
     t.close(); // takes over the pending shutdown
     assert(t.isClosed);
+}
+
+version (unittest)
+{
+    private void activateOnce(ThreadSafe!Transport t, Chan!int done)
+    {
+        int ok;
+        try
+        {
+            t.get.requestJson("POST", "/jobs/activation",
+                parseJSON(`{"type":"t","maxJobsToActivate":1,"timeout":1000}`), null);
+            ok = 1;
+        }
+        catch (Exception) {}
+        done.put(ok);
+    }
+
+    private Transport keepAliveTransport(int port, string maxConnections = "4")
+    {
+        import std.conv : to;
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ port.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": maxConnections,
+            "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "1",
+            "CAMUNDA_SDK_BACKPRESSURE_PROFILE": "LEGACY",
+        ];
+        return new Transport(o);
+    }
+}
+
+// #223: each pool has its own connection cache. An ordinary call made while
+// a long poll holds a socket reuses the ordinary pool's idle socket: no
+// reconnect is counted, and the long poll never takes the ordinary socket.
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import camunda.safeio : sleepMs, spawn;
+    auto port = Chan!int.make;
+    auto stats = Chan!int.make;
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&keepAliveServer, 400, port, stats, quit);
+    int p;
+    port.take(p);
+    auto t = keepAliveTransport(p);
+    t.requestJson("GET", "/topology", JSONValue.init, null); // ordinary socket, now idle
+    auto done = Chan!int.make;
+    auto poll = spawn(&activateOnce, t.threadSafe, done);
+    // Wait until the long poll holds its socket (the server holds the answer
+    // 400 ms), so the ordinary call below overlaps it.
+    foreach (_; 0 .. 500)
+    {
+        if (t._engine.pooledSocketsOpen(true) == 1) break;
+        sleepMs(10);
+    }
+    const longPollSockets = t._engine.pooledSocketsOpen(true);
+    t.requestJson("GET", "/topology", JSONValue.init, null);
+    int ok;
+    done.take(ok);
+    poll.join();
+    const st = t.poolState, lp = t.longPollPoolState;
+    const ordinarySockets = t._engine.pooledSocketsOpen(false);
+    t.close();
+    quit.put(1);
+    server.join();
+    int accepted, peak;
+    stats.take(accepted);
+    stats.take(peak);
+    assert(ok == 1, "the activation failed");
+    assert(longPollSockets == 1, longPollSockets.to!string ~ " long-poll sockets during the poll");
+    assert(ordinarySockets == 1, ordinarySockets.to!string ~ " ordinary sockets");
+    assert(st.reconnects == 0 && st.open == 1 && st.lost == 0, "ordinary pool " ~ st.to!string);
+    assert(lp.reconnects == 0 && lp.open == 1, "long-poll pool " ~ lp.to!string);
+    assert(accepted == 2, accepted.to!string ~ " connections, want one per pool");
+}
+
+// #223: the socket limit holds per pool, also for fresh-connection
+// transfers (libcurl caches those afterwards): with a cap of one,
+// sequential fresh-connection requests leave at most one cached socket.
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    auto port = Chan!int.make;
+    auto stats = Chan!int.make;
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&keepAliveServer, 0, port, stats, quit);
+    int p;
+    port.take(p);
+    auto engine = new HttpEngine(1, 1);
+    scope (exit) engine.close();
+    HttpRequest req;
+    req.method = "POST";
+    req.url = "http://127.0.0.1:" ~ p.to!string ~ "/v2/jobs/1/failure";
+    req.body_ = "{}";
+    req.timeoutMs = 5_000;
+    req.pooled = true;
+    req.freshConnection = true;
+    foreach (i; 0 .. 4)
+    {
+        const r = engine.perform(req);
+        assert(r.status == 200);
+        const n = engine.pooledSocketsOpen(false);
+        assert(n <= 1, "request " ~ i.to!string ~ " left " ~ n.to!string ~ " cached sockets for a cap of 1");
+    }
+    engine.close();
+    quit.put(1);
+    server.join();
+    int accepted, peak;
+    stats.take(accepted);
+    stats.take(peak);
+    assert(accepted == 4, accepted.to!string ~ " connections: fresh-connection requests reused one");
+}
+
+// #223: a refused dial acquires no socket: it reports no closed connection,
+// and the pool's count of open connections stays what the cache holds.
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import std.socket : InternetAddress, TcpSocket;
+    auto probe = new TcpSocket;
+    probe.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+    const closedPort = (cast(InternetAddress) probe.localAddress).port;
+    probe.close(); // nothing listens there now
+    auto engine = new HttpEngine(2, 1);
+    scope (exit) engine.close();
+    auto results = Chan!HttpResult.make;
+    HttpRequest req;
+    req.url = "http://127.0.0.1:" ~ closedPort.to!string ~ "/v2/topology";
+    req.timeoutMs = 5_000;
+    req.pooled = true;
+    engine.submit(req, ChanSink.of(results), 1);
+    HttpResult r;
+    results.take(r);
+    assert(r.error.length && r.neverSent, r.error);
+    assert(r.connectionGone == 0, "a refused dial reported a closed connection");
+    assert(r.connectionsOpened == 0 && r.poolSockets <= 0, r.to!string);
+    assert(engine.pooledSocketsOpen(false) == 0);
+}
+
+// #223: when the idle I/O thread retires it closes both pools' connection
+// caches, and both pools report no idle connections afterwards.
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import camunda.safeio : sleepMs, spawn;
+    auto port = Chan!int.make;
+    auto stats = Chan!int.make;
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&keepAliveServer, 0, port, stats, quit);
+    int p;
+    port.take(p);
+    auto t = keepAliveTransport(p);
+    t.requestJson("GET", "/topology", JSONValue.init, null);
+    auto done = Chan!int.make;
+    auto poll = spawn(&activateOnce, t.threadSafe, done);
+    int ok;
+    done.take(ok);
+    poll.join();
+    assert(ok == 1);
+    assert(t.poolState.open == 1 && t.longPollPoolState.open == 1);
+    sleepMs(HttpEngine.idleExitMs + 1_500);
+    const st = t.poolState, lp = t.longPollPoolState;
+    const sockets = t._engine.pooledSocketsOpen(false) + t._engine.pooledSocketsOpen(true);
+    t.close();
+    quit.put(1);
+    server.join();
+    assert(st.open == 0 && st.idleStreams == 0, "ordinary pool after retire " ~ st.to!string);
+    assert(lp.open == 0 && lp.idleStreams == 0, "long-poll pool after retire " ~ lp.to!string);
+    assert(sockets == 0, sockets.to!string ~ " sockets left open after retire");
 }
 
 // transport.pool-rejected-command: a job command the full transport pool

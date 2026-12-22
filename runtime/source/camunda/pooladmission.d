@@ -126,6 +126,57 @@ unittest
     assert(p.open == 0);
 }
 
+/// Set the open connections of idle pool `p` (no call in flight) to the
+/// `live` sockets its connection cache holds: closes the backend made
+/// count as lost. Extra sockets are a bookkeeping correction, not a
+/// reconnect: every socket the backend really opened was already counted
+/// when its call was released, so a surplus first takes back a loss
+/// counted for a socket that in fact stayed cached (a fresh transfer closed
+/// by FORBID_REUSE beside a warm one), then counts as opened.
+void reconcileSockets(ref TransportPoolState p, long live) pure nothrow @nogc
+{
+    if (p.inFlight != 0 || live < 0) return;
+    while (p.open > live) p.connectionClosed(0);
+    while (p.open < live)
+    {
+        p.open++;
+        if (p.lost > 0) p.lost--;
+    }
+}
+
+unittest
+{
+    auto p = TransportPoolState.make(2, 1, InitiationOverflow.failFast, 0);
+    p.acquire(0);
+    p.acquire(0);
+    p.release();
+    reconcileSockets(p, 0); // a call in flight: unchanged
+    assert(p.open == 2);
+    p.release();
+    reconcileSockets(p, 1);
+    assert(p.open == 1 && p.lost == 1 && p.reconnects == 0);
+    reconcileSockets(p, 2);
+    assert(p.open == 2 && p.lost == 0 && p.reconnects == 0);
+}
+
+unittest
+{
+    // Cap 1, one cached socket; a fresh transfer opens a second one that
+    // FORBID_REUSE closes. Its release counts the cached one lost and
+    // reconnected; reconciling to the one cached socket undoes the loss
+    // without counting a second reconnect.
+    auto p = TransportPoolState.make(1, 1, InitiationOverflow.failFast, 0);
+    p.acquire(0);
+    p.release();
+    p.connectionClosed(0);
+    p.acquire(0); // reconnect: lost 1 -> 0, reconnects 1
+    p.release();
+    p.connectionClosed(0); // the FORBID_REUSE close, counted as a loss
+    const before = p.reconnects;
+    reconcileSockets(p, 1);
+    assert(p.open == 1 && p.lost == 0 && p.reconnects == before);
+}
+
 /// Release a call in `p` (`Pool_Release`) from what the backend reported in
 /// `r` (`HttpResult.connectionsOpened` / `connectionGone`), applying the
 /// actual opens and closes together:
@@ -358,6 +409,11 @@ final class AdmissionPool
     /// The shutdown state (`CloseState`): later callers wait for `done`,
     /// or take over a shutdown left `pending`.
     private shared Locked!int _closedSignal;
+    /// The newest `HttpResult.socketSeq` seen (under `_qlock`).
+    private long _socketSeq;
+    /// The socket count of that snapshot, -1 when unknown or invalidated by
+    /// a cache drop (atomic: the drop callback does not take `_qlock`).
+    private shared long _socketCount = -1;
     private JoinHandle _reaper;
     private size_t _exitStop;
 
@@ -383,6 +439,8 @@ final class AdmissionPool
         // cache: count them closed, so the next admission never reuses one.
         auto self = this;
         engine.onCacheDropped(() nothrow @safe {
+            import core.atomic : atomicStore;
+            atomicStore(self._socketCount, -1L);
             try self.pool.update((ref TransportPoolState p) { dropIdleConnections(p); });
             catch (Exception) {}
         });
@@ -616,6 +674,19 @@ final class AdmissionPool
         _qlock.run({
             pool.update((ref TransportPoolState p) {
                 releaseSlot(p, slot.newConnection, r);
+                // The newest socket count of this pool's cache (#223): with
+                // no call in flight, the open connections are exactly the
+                // sockets the cache holds. The count is kept, so a last
+                // release without a snapshot (a call that never reached the
+                // engine) still reconciles against it.
+                import core.atomic : atomicLoad, atomicStore;
+                if (r.poolSockets >= 0 && r.socketSeq > _socketSeq)
+                {
+                    _socketSeq = r.socketSeq;
+                    atomicStore(_socketCount, r.poolSockets);
+                }
+                const known = atomicLoad(_socketCount);
+                if (p.inFlight == 0 && known >= 0) reconcileSockets(p, known);
                 if (!_closed) step(p, monoNowMs, null, actions);
             });
         });
