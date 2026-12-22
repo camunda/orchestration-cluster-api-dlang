@@ -1014,13 +1014,15 @@ final class JobWorker
             inFlight[tag] = p;
             // A retry carries its latest send time: the transport enforces it
             // after authentication and again when a connection is free.
+            // Every attempt carries the run's cancellation into admission.
             try
             {
                 version (unittest) if (failSubmitFromAttempt > 0 && p.attempts >= failSubmitFromAttempt)
                     throw new CamundaException("the HTTP engine is closed");
                 transport.submitJson("POST", p.command.path, p.command.body_, sink, tag,
                     false, 0, p.attempts > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
-                        p.unknownSeen, commandRetry, p.deadlineMs) : long.max);
+                        p.unknownSeen, commandRetry, p.deadlineMs) : long.max,
+                    retryCancel); // every attempt: one queued past the shutdown cutoff is never sent
             }
             catch (Exception e)
             {
@@ -1080,8 +1082,11 @@ final class JobWorker
                 // Before submitting: the local lease bound (sent + timeout)
                 // must never be later than the engine's deadline.
                 activationSentMs = clock.nowMs;
+                // Cancelled with the run: an activation still queued for a
+                // long-poll slot when the worker gives up at its shutdown
+                // deadline must never lease jobs nobody handles.
                 transport.submitJson("POST", "/jobs/activation", activationBody(slots.requestedBatchSize(aimd.currentLimit)), sink,
-                    activationTag, true, timeout);
+                    activationTag, true, timeout, long.max, retryCancel);
                 activating = true;
             }
             catch (Exception e) activationFailed(e);
@@ -1089,6 +1094,11 @@ final class JobWorker
         void activated(HttpResult r)
         {
             activating = false;
+            // The lease runs from when the activation went out, not from
+            // when it was queued for a long-poll slot.
+            import camunda.safeio : monoNowMs;
+            const leaseStartMs = activationSendClockMs(activationSentMs, clock.nowMs, monoNowMs,
+                r.response.sentAtMs);
             JSONValue[] jobs;
             typeof(transport.checked(r)) res;
             try res = transport.checked(r);
@@ -1152,7 +1162,7 @@ final class JobWorker
                 {
                     JobLease l;
                     l.token = leaseTokenOf(a);
-                    l.deadlineMs = jobLeaseDeadlineMs(activationSentMs, config.jobTimeoutMs,
+                    l.deadlineMs = jobLeaseDeadlineMs(leaseStartMs, config.jobTimeoutMs,
                         a.has_deadline ? a.deadline : 0, clock.nowMs, clock.nowWallMs);
                     l.hasCommandRetry = true;
                     l.commandRetry = commandRetry;
@@ -1380,6 +1390,40 @@ final class JobWorker
                 // A queued retry whose earlier attempt had an unknown
                 // outcome may have landed: it counts as unknown, not as
                 // not applied.
+                // A command still queued for a pool slot was never sent:
+                // abandon the run first (its cancellation fires; a handler
+                // that takes a ticket from now on sees the flag and skips
+                // it), have the pools deliver those commands as not sent
+                // now, and account them like a command waiting for its
+                // retry: not applied, unless an earlier attempt's outcome
+                // was unknown. Other events are left in the queue.
+                ctl.abandon();
+                transport.sweepCancelled();
+                {
+                    Event[] other;
+                    Event q;
+                    while (events.tryTake(q))
+                    {
+                        // An activation still queued for a long-poll slot
+                        // never reached the server: it leased no jobs, so
+                        // it is not an abandoned activation.
+                        if (q.kind == Event.Kind.http && q.http.neverSent
+                            && q.http.tag == activationTag && activating)
+                        {
+                            activating = false;
+                            continue;
+                        }
+                        if (q.kind == Event.Kind.http && q.http.neverSent)
+                            if (auto p = q.http.tag in inFlight)
+                            {
+                                retrying[q.http.tag] = *p;
+                                inFlight.remove(q.http.tag);
+                                continue;
+                            }
+                        other ~= q;
+                    }
+                    foreach (ref o; other) events.put(o);
+                }
                 size_t retryUnknown;
                 foreach (ref p; retrying) if (p.unknownSeen) retryUnknown++;
                 const drained = drainAccounting(slots.inFlight, inFlight.length + retryUnknown,
@@ -1401,9 +1445,6 @@ final class JobWorker
                 // An activation long poll may outlast the timeout; the jobs
                 // it returns are not seen here, so record the request.
                 if (activating) ctl.count!"abandonedActivations";
-                // Before the queue is drained: a handler that takes a
-                // ticket from now on sees the flag and skips it.
-                ctl.abandon();
                 abandoned = true;
                 break;
             }
@@ -1813,6 +1854,30 @@ unittest // every held job lands in exactly one bucket
     assert(d.unknown == 0 && d.notApplied == 0 && d.unaccounted == 3);
     d = drainAccounting(1, 1, 0);
     assert(d.unknown == 1 && d.unaccounted == 0);
+}
+
+/// When an activation went out, on the worker's clock: its send time
+/// (`sentAtMono`, `monoNowMs`; 0 when the backend does not report it)
+/// carried over to the clock by its age, never before it was submitted
+/// (`submittedMs`) nor after now. Falls back to `submittedMs`.
+long activationSendClockMs(long submittedMs, long nowMs, long nowMono, long sentAtMono) pure nothrow @nogc
+{
+    if (sentAtMono <= 0 || sentAtMono > nowMono) return submittedMs;
+    const age = nowMono - sentAtMono;
+    long t = age > nowMs - submittedMs ? submittedMs : nowMs - age;
+    return t > nowMs ? nowMs : t;
+}
+
+unittest
+{
+    // Queued 5 s for a slot, sent 1 s ago: the lease starts at the send.
+    assert(activationSendClockMs(1_000, 7_000, 50_000, 49_000) == 6_000);
+    // No send time reported: when it was submitted.
+    assert(activationSendClockMs(1_000, 7_000, 50_000, 0) == 1_000);
+    // Never before submission (clock skew between the two clocks).
+    assert(activationSendClockMs(1_000, 7_000, 50_000, 40_000) == 1_000);
+    // A send time in the future of `nowMono` is ignored.
+    assert(activationSendClockMs(1_000, 7_000, 50_000, 60_000) == 1_000);
 }
 
 /// A job's lease deadline on the monotonic clock: the local bound
@@ -3877,6 +3942,38 @@ unittest
     assert(ran == 1, format("a queued job ran after shutdown (%s runs)", ran));
 }
 
+// Review: a job command still queued for a pool slot at the shutdown
+// timeout was never sent: it counts as not applied, not as an unknown
+// outcome. With one connection, the first completion is in flight (the
+// engine answers late) and the second waits for the slot.
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+    auto port = Chan!int.make;
+    auto done = Chan!string.make;
+    auto quit = Chan!int.make;
+    auto server = spawn(&fakeJobServerWith, 2, 1_000L, port, done, quit);
+    scope (exit) { quit.put(1); server.join(); }
+    int p;
+    port.take(p);
+    auto client = CamundaClient.fromEnv([
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+        "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000",
+    ]);
+    auto worker = client.createJobWorker(
+        JobWorkerConfig.create("t").maxJobs(2).threads(2).coreThreads(2).shutdownTimeout(300));
+    worker.config.pollIntervalMs = 10;
+    auto stopper = spawn(&stopWhenActivated, worker.control);
+    worker.run(&sleepyHandler, 0L);
+    stopper.join();
+    const s = worker.stats;
+    assert(s.activated == 2 && s.outcomeUnknown == 1 && s.actionFailures == 1 && s.unaccounted == 0,
+        format("%s", s));
+}
+
 // With several handler threads, no queued job runs after a shutdown timeout,
 // even when a released handler takes the next ticket.
 unittest
@@ -3938,6 +4035,44 @@ unittest
     const s = worker.stats;
     assert(monoNowMs - started < 2_500, format("run waited for the activation: %s", s));
     assert(s.activated == 0 && s.abandonedActivations == 1 && s.unaccounted == 0, format("%s", s));
+}
+
+// Review (#200): an activation still queued for a long-poll slot at the
+// shutdown timeout never reached the server. It is delivered as never sent,
+// clears `activating`, and is not counted as an abandoned activation. The
+// only long-poll slot is held by another activation the engine answers late.
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+    import camunda.http : ChanSink, HttpResult, HttpSink;
+    import camunda.safeio : sleepMs;
+    auto port = Chan!int.make;
+    auto done = Chan!string.make;
+    auto quit = Chan!int.make;
+    auto server = spawn(&fakeJobServerWith, 0, 3_000L, port, done, quit);
+    scope (exit) { quit.put(1); server.join(); }
+    int p;
+    port.take(p);
+    auto client = CamundaClient.fromEnv([
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+        "CAMUNDA_SDK_HTTP_MAX_LONG_POLLS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000",
+    ]);
+    scope (exit) client.close();
+    auto holder = Chan!HttpResult.make;
+    client.transport.submitJson("POST", "/jobs/activation",
+        `{"type":"other","maxJobsToActivate":1,"timeout":30000}`,
+        ThreadSafe!HttpSink.assumeThreadSafe(new ChanSink(holder)), 1, true, 40_000);
+    sleepMs(100); // the holder takes the only long-poll slot
+    auto worker = client.createJobWorker(
+        JobWorkerConfig.create("t").maxJobs(1).threads(1).shutdownTimeout(100));
+    auto stopper = spawn(&stopAfter, worker.control, 200L);
+    worker.run(&slowActivationHandler);
+    stopper.join();
+    const s = worker.stats;
+    assert(s.activated == 0 && s.abandonedActivations == 0 && s.unaccounted == 0, format("%s", s));
 }
 
 // `stop` is seen while the worker idles between activations: a long poll

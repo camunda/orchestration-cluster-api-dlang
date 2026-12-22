@@ -1707,3 +1707,211 @@ unittest // handler: a raise is a fail with retries - 1, never a throw
     assert(d.command == HandlerCommand.none && d.reason == HandlerReason.leave);
     assert(activationFloor(32) == 8 && activationFloor(3) == 1);
 }
+
+// ─── 16. Transport pool (transport.pool-overflow / capacity / reuse) ────────
+//
+// Port of `Transport_Pool_State` (orchestration-cluster-api-ada#108): what
+// happens between "the kernel admitted this call" and "its bytes are on the
+// wire". Wire capacity = connections x streams (streams = 1 for HTTP/1.1).
+// Admitted in-flight never exceeds the cap, and the cap never exceeds wire
+// capacity, so an admitted call never waits in the HTTP library's own queue.
+// Over the cap a call is rejected at once (`failFast`) or waits in the kernel
+// (`block`) until it has waited `maxWaitMs`. A new connection is opened only
+// when every open stream is busy; a release keeps the connection (keep-alive)
+// and a connection opened to replace a closed one counts as a reconnect.
+
+enum int poolStreamsLast = 1_000;
+enum int poolConnectionsLast = 10_000;
+enum int reconnectCountLast = 1_000_000_000;
+
+/// Connections x streams.
+long wireCapacity(long connections, long streams)
+{
+    return connections * streams;
+}
+
+/// Connections needed to carry `cap` concurrent requests: ceil(cap / streams).
+int poolSizeFor(long cap, long streams)
+{
+    const c = clampInt(cap, 1, maxSlots);
+    const s = clampInt(streams, 1, poolStreamsLast);
+    const q = c / s;
+    return c % s == 0 ? q : q + 1;
+}
+
+/// How a pool is sized: from the admission cap (the default), or the cap is
+/// bounded to a fixed pool.
+enum PoolSizing
+{
+    fromCap,
+    boundedToPool,
+}
+
+/// Wire timing of one call (same definition in every SDK).
+struct CallTiming
+{
+    /// Admission until the request's bytes are on the wire.
+    long queuedMs;
+    /// Bytes on the wire until the response.
+    long serverMs;
+}
+
+/// Split a call's wall time at the moment its bytes went on the wire. Out of
+/// order inputs are clamped (sent into `[admitted, responded]`).
+CallTiming splitTiming(long admittedAtMs, long sentAtMs, long respondedAtMs)
+{
+    if (respondedAtMs < admittedAtMs) respondedAtMs = admittedAtMs;
+    if (sentAtMs < admittedAtMs) sentAtMs = admittedAtMs;
+    if (sentAtMs > respondedAtMs) sentAtMs = respondedAtMs;
+    return CallTiming(sentAtMs - admittedAtMs, respondedAtMs - sentAtMs);
+}
+
+/// The answer to `TransportPoolState.acquire`.
+struct PoolAcquire
+{
+    InitiationAdmission admission = InitiationAdmission.rejected;
+    /// The adapter opens one more connection for this call (else reuses one).
+    bool newConnection;
+}
+
+struct TransportPoolState
+{
+pure nothrow @nogc:
+
+    int connections = 1;
+    int streams = 1;
+    int cap = 1;
+    InitiationOverflow overflow = InitiationOverflow.failFast;
+    int maxWaitMs;
+    int inFlight;
+    /// Open connections.
+    int open;
+    /// Connections closed and not yet replaced.
+    int lost;
+    /// Calls in flight whose connection closed: they hold an admission slot
+    /// but no stream.
+    int orphaned;
+    int reconnects;
+
+    /// A pool sized from the admission cap (`Make_Transport_Pool`).
+    static TransportPoolState make(long cap, long streams, InitiationOverflow overflow, long maxWaitMs)
+    {
+        TransportPoolState p;
+        p.cap = clampInt(cap, 1, maxSlots);
+        p.streams = clampInt(streams, 1, poolStreamsLast);
+        p.connections = poolSizeFor(p.cap, p.streams);
+        p.overflow = overflow;
+        p.maxWaitMs = clampInt(maxWaitMs, 0, pollMsLast);
+        return p;
+    }
+
+    /// Admission bounded to a fixed pool (`Make_Bounded_Transport_Pool`):
+    /// cap = min(cap, wire capacity).
+    static TransportPoolState makeBounded(long connections, long streams, long cap,
+        InitiationOverflow overflow, long maxWaitMs)
+    {
+        TransportPoolState p;
+        p.connections = clampInt(connections, 1, poolConnectionsLast);
+        p.streams = clampInt(streams, 1, poolStreamsLast);
+        const wire = wireCapacity(p.connections, p.streams);
+        const c = clampInt(cap, 1, maxSlots);
+        p.cap = c < wire ? c : cast(int) wire;
+        p.overflow = overflow;
+        p.maxWaitMs = clampInt(maxWaitMs, 0, pollMsLast);
+        return p;
+    }
+
+    long wire() const { return wireCapacity(connections, streams); }
+
+    /// Calls in flight on connections that are still open.
+    int liveInFlight() const { return inFlight - orphaned; }
+
+    /// Free streams on the open connections.
+    int idleStreams() const
+    {
+        const total = open * streams;
+        return total > liveInFlight ? total - liveInFlight : 0;
+    }
+
+    /// Calls orphaned when one open connection closes (`Closed_Orphans`).
+    int closedOrphans(long calls) const
+    {
+        const live = liveInFlight;
+        const c = clampInt(calls, 0, int.max);
+        int reported = c;
+        if (streams < reported) reported = streams;
+        if (live < reported) reported = live;
+        const rest = (open - 1) * streams;
+        const forced = live > rest ? live - rest : 0;
+        return reported > forced ? reported : forced;
+    }
+
+    /// Ask to put one call on the wire (`Pool_Acquire`). `waitedMs`: how long
+    /// it has already waited (0 on its first try).
+    PoolAcquire acquire(long waitedMs)
+    {
+        PoolAcquire r;
+        if (overflow == InitiationOverflow.block && waitedMs > 0 && waitedMs >= maxWaitMs)
+            r.admission = InitiationAdmission.rejected;
+        else if (inFlight < cap)
+        {
+            if (idleStreams == 0)
+            {
+                r.newConnection = true;
+                open++;
+                if (lost > 0)
+                {
+                    lost--;
+                    if (reconnects < reconnectCountLast) reconnects++;
+                }
+            }
+            inFlight++;
+            r.admission = InitiationAdmission.admitted;
+        }
+        else if (overflow == InitiationOverflow.block && waitedMs < maxWaitMs)
+            r.admission = InitiationAdmission.wait;
+        else
+            r.admission = InitiationAdmission.rejected;
+        return r;
+    }
+
+    /// A call is done (`Pool_Release`); its connection stays open.
+    /// `onClosedConnection`: its connection closed while it was in flight.
+    void release(bool onClosedConnection = false)
+    {
+        if (onClosedConnection && orphaned > 0)
+        {
+            orphaned--;
+            inFlight--;
+        }
+        else if (inFlight > 0)
+        {
+            inFlight--;
+            if (orphaned > inFlight) orphaned = inFlight;
+        }
+    }
+
+    /// An open connection closed (`Pool_Connection_Closed`) with `calls` in
+    /// flight on it. No-op when none is open.
+    void connectionClosed(long calls = 0)
+    {
+        if (open > 0)
+        {
+            orphaned += closedOrphans(calls);
+            open--;
+            lost++;
+        }
+    }
+}
+
+unittest // transport pool: sized from the cap, keep-alive, timing
+{
+    assert(poolSizeFor(5, 2) == 3 && poolSizeFor(4, 2) == 2 && poolSizeFor(3, 1) == 3);
+    auto p = TransportPoolState.make(2, 1, InitiationOverflow.failFast, 0);
+    assert(p.acquire(0) == PoolAcquire(InitiationAdmission.admitted, true));
+    p.release();
+    assert(p.acquire(0) == PoolAcquire(InitiationAdmission.admitted, false) && p.open == 1);
+    assert(splitTiming(2000, 2007, 2057) == CallTiming(7, 50));
+    auto b = TransportPoolState.makeBounded(2, 1, 100, InitiationOverflow.block, 50);
+    assert(b.cap == 2);
+}

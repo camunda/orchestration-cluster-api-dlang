@@ -58,6 +58,8 @@ struct HttpRequest
     bool revocationHardFail;
     /// Send the request bytes at most once: see `WireRequest.singleSend`.
     bool singleSend;
+    /// Admitted by the transport pool: see `WireRequest.pooled`.
+    bool pooled;
 }
 
 struct HttpResponse
@@ -66,6 +68,16 @@ struct HttpResponse
     string body_;
     immutable(ubyte)[] bytes;
     string contentType;
+    /// New connections the request opened (0: it reused a pooled one;
+    /// unknown on Windows, reported as 0).
+    long connects;
+    /// When the request's bytes went on the wire, and when its response
+    /// arrived (`monoNowMs`); 0 when unknown.
+    long sentAtMs, respondedAtMs;
+    /// Filled by `Transport` from the transport pool (transport.pool-overflow):
+    /// admission until the bytes were on the wire, and from then until the
+    /// response.
+    long queuedMs, serverMs;
 }
 
 /// The active backend of libcurl's `ssl_version` string.
@@ -373,6 +385,11 @@ struct WireRequest
     /// error after sending); without libcurl's pre-send hook (before 7.80)
     /// the request goes on a new connection instead.
     bool singleSend;
+    /// Admitted by the transport pool, which counts one stream per
+    /// connection: the request is kept on HTTP/1.1 so HTTP/2 never
+    /// multiplexes two calls on one socket. Other requests (OAuth token
+    /// fetches, standalone `perform`) keep HTTP/2 negotiation.
+    bool pooled;
 
     /// The request this was made from.
     HttpRequest toRequest() const
@@ -399,6 +416,7 @@ struct WireRequest
         r.freshConnection = freshConnection;
         r.sendBeforeMonoMs = sendBeforeMonoMs;
         r.singleSend = singleSend;
+        r.pooled = pooled;
         return r;
     }
 }
@@ -452,6 +470,7 @@ WireRequest toWire(const ref HttpRequest req)
     w.freshConnection = req.freshConnection;
     w.sendBeforeMonoMs = req.sendBeforeMonoMs;
     w.singleSend = req.singleSend;
+    w.pooled = req.pooled;
     return w;
 }
 
@@ -488,6 +507,27 @@ struct HttpResult
     /// With `authError`: the token endpoint answered 2xx with an unusable
     /// body (`AuthException.malformed`). Appended last, as `authOutage`.
     bool authMalformed;
+    /// The transport pool refused the call before sending it: `get` throws a
+    /// status-0 `BackpressureException`, as the blocking path does.
+    bool poolRejected;
+    /// New connections the backend opened for this call, whatever its
+    /// outcome; -1 when the backend cannot tell (WinHTTP). The transport
+    /// pool reconciles its count of open connections from this and
+    /// `connectionGone`, and rolls back a reservation the call never used.
+    long connectionsOpened = -1;
+    /// Whether the connection the call last used was closed when it ended
+    /// (`Connection: close`, a dropped or refused socket): 1 closed, 0 still
+    /// open, -1 unknown (WinHTTP, or a libcurl without CURLINFO_ACTIVESOCKET).
+    int connectionGone = -1;
+
+    /// Whether the call certainly never went on the wire: a send deadline,
+    /// a pool refusal, a configuration or authentication failure, or a
+    /// network error before any request byte was sent.
+    bool neverSent() const pure nothrow @nogc
+    {
+        return notSent || poolRejected || configError || authError
+            || (error.length > 0 && stage == SendStage.notSent);
+    }
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
@@ -505,6 +545,7 @@ struct HttpResult
             throw a;
         }
         if (abandoned) throw new RequestAbandonedException(error);
+        if (poolRejected) throw new BackpressureException(error);
         if (notSent) throw new SendDeadlineException(error);
         if (configError) throw new CamundaException(error);
         if (error.length)
@@ -519,6 +560,13 @@ struct HttpResult
 
 /// Where an `HttpEngine` delivers results. `deliver` runs on the I/O
 /// thread: it must be quick, must not throw, and must be thread-safe.
+///
+/// Shutdown contract (#200): `deliver` may call the owner's `close`
+/// (`Transport.close`, `AdmissionPool.close`); there `close` only requests
+/// the shutdown and returns at once. `deliver` must not wait for another
+/// thread to finish `close`: that thread may be joining the one running
+/// `deliver`. A `close` on any other thread returns after every `deliver`
+/// it ended has finished.
 abstract class HttpSink
 {
     abstract void deliver(HttpResult result) @safe;
@@ -618,6 +666,19 @@ HttpResult closedResult(ref const Submission s)
     return r;
 }
 
+/// The result for a queued submission that was never sent because the
+/// I/O thread failed to start.
+HttpResult startFailedResult(ref const Submission s, string why)
+{
+    HttpResult r;
+    r.tag = s.tag;
+    // A configuration error, not a send deadline: nothing was attempted, so
+    // there is no earlier error to rethrow and no retry would help.
+    r.configError = true;
+    r.error = "not sent: the HTTP I/O thread failed to start: " ~ why;
+    return r;
+}
+
 /// The result for a request in flight when the engine closed: it was sent,
 /// so the server may have applied it. Not retried, and reported as an
 /// unknown outcome rather than a configuration error.
@@ -645,15 +706,30 @@ HttpResult abandonedResult(ref const Submission s)
 /// The I/O thread starts with the first request and exits after a few
 /// seconds without work (closing its connections); the next request starts
 /// it again. `close` stops and joins every thread the engine started.
+/// The engine whose thread this is (I/O, pool or reaper thread); see
+/// `HttpEngine.onEngineThread`.
+package Object engineThreadOf;
+
 final class HttpEngine
 {
     private Lock lock;
     private Lock closeLock;
+    /// Test hook, under `lock` right before the I/O thread starts: true
+    /// fails the start.
+    version (unittest) private bool delegate() @safe _failSpawn;
     /// Set by `close`: no request is accepted, the threads exit.
     private bool closed;
     private Chan!Submission queue;
     private int maxConns;
+    /// Long polls the connection cache keeps room for (outside `maxConns`).
+    private int longPollConns = 8;
     private shared long opened, sent;
+    version (Windows) {} else
+    {
+        /// Numbers each queued submission, so a failed I/O thread start can
+        /// tell the submission whose `submit` throws from the others.
+        private long nextSubmitId;
+    }
     version (Windows)
     {
         /// Threads serving ordinary requests (at most `maxConns`), and the
@@ -694,8 +770,18 @@ final class HttpEngine
     /// Idle time after which the I/O thread exits.
     enum long idleExitMs = 5_000;
 
+    /// An engine for at most `maxConnections` ordinary requests at once
+    /// (and the default 8 long-poll connections).
     this(int maxConnections = 16)
     {
+        this(maxConnections, 8);
+    }
+
+    /// `longPolls`: connections the long-poll pool may hold on this engine,
+    /// so the shared connection cache keeps them alive too.
+    this(int maxConnections, int longPolls)
+    {
+        longPollConns = longPolls > 0 ? longPolls : 8;
         lock = new Lock;
         closeLock = new Lock;
         queue = Chan!Submission.make;
@@ -712,6 +798,9 @@ final class HttpEngine
 
     /// Most ordinary requests in flight at once.
     int maxConnections() const { return maxConns; }
+
+    /// Long-poll connections the connection cache is sized for.
+    int longPollConnections() const { return longPollConns; }
 
     /// Connections opened so far (libcurl's count of new connections).
     long connectionsOpened() const
@@ -755,53 +844,81 @@ final class HttpEngine
                     refused = true;
                     return;
                 }
+                // Start any thread before the request is published: if a
+                // start throws, nothing is queued, so no thread can still
+                // send the request (and release its pool slot) after the
+                // caller has been told it failed (#199). The threads take
+                // `lock` before they look at the queue, so none misses it.
                 if (s.req.longPoll)
                 {
-                    pollQueue.put(s);
-                    if (++pollWaiting > pollIdle)
+                    if (pollWaiting + 1 > pollIdle)
                     {
                         pollThreads++;
-                        startThread(&poolLoop, true);
+                        try startThread(&poolLoop, true);
+                        catch (Exception e)
+                        {
+                            pollThreads--;
+                            throw e;
+                        }
                     }
+                    pollWaiting++;
+                    pollQueue.put(s);
                 }
                 else
                 {
-                    s.id = ++nextId;
-                    live[s.id] = true;
-                    pending ~= s;
                     if (!reaping)
                     {
                         reaping = true;
-                        startThread(&reapLoop);
+                        try startThread(&reapLoop);
+                        catch (Exception e)
+                        {
+                            reaping = false;
+                            throw e;
+                        }
                     }
-                    queue.put(s);
-                    if (++waiting > idle && threads < maxConns)
+                    if (waiting + 1 > idle && threads < maxConns)
                     {
                         threads++;
-                        startThread(&poolLoop, false);
+                        try startThread(&poolLoop, false);
+                        catch (Exception e)
+                        {
+                            threads--;
+                            throw e;
+                        }
                     }
+                    s.id = ++nextId;
+                    live[s.id] = true;
+                    pending ~= s;
+                    waiting++;
+                    queue.put(s);
                 }
             });
         }
         else
         {
+            // The last I/O thread may still be retiring (`detach` or
+            // `crashed`): it notifies the cache-dropped callbacks, which
+            // take `lock`, after giving up the engine. Its notification
+            // must land before a replacement thread opens (and reports)
+            // new connections, or it would count those closed (#199). So
+            // the replacement is started only after the retiring thread is
+            // joined, outside `lock`, under `closeLock`: `close` holds it
+            // too, so it never misses (or double-joins) a retiring thread.
+            bool start;
             lock.run({
                 if (closed)
                 {
                     refused = true;
                     return;
                 }
+                s.id = ++nextSubmitId;
                 queue.put(s);
                 if (!running)
                 {
-                    import camunda.curlio : ioLoop;
+                    // Claim the start; later submits only queue (no
+                    // `multi` to wake) until the new thread attaches.
                     running = true;
-                    // The last I/O thread gave up the engine (`detach` or
-                    // `crashed`) and takes no lock after that, so this
-                    // join only waits for it to return.
-                    io.join(false);
-                    io = spawnBackground(&ioLoop, threadSafe);
-                    stopThreadsAtExit();
+                    start = true;
                 }
                 else if (multi !is null)
                 {
@@ -809,8 +926,76 @@ final class HttpEngine
                     multiWakeup(multi);
                 }
             });
+            if (start) startIoThread(s.id);
         }
     }
+
+    version (Windows) {} else
+    {
+        /// Join the retiring I/O thread, then start its replacement (or,
+        /// once closed, end what is queued). Called by the `submit` that
+        /// claimed the start.
+        private void startIoThread(long ownId)
+        {
+            // Results are delivered only after `closeLock` is released: a
+            // sink is caller code and may wait for a lock held by a thread
+            // in `close`, which waits for `closeLock` (#200).
+            Submission[] ended;
+            HttpResult[] results;
+            Exception failure;
+            scope (exit)
+                foreach (i, ref q; ended) deliverQuietly(q, results[i]);
+            closeLock.run({
+                auto retired = lock.run({ auto h = io; io = JoinHandle.init; return h; });
+                retired.join(false);
+                const spawned = lock.run({
+                    if (closed) return false;
+                    import camunda.curlio : ioLoop;
+                    try
+                    {
+                        version (unittest)
+                            if (_failSpawn !is null && _failSpawn()) throw new Exception("injected thread start failure");
+                        io = spawnBackground(&ioLoop, threadSafe);
+                    }
+                    catch (Exception e)
+                    {
+                        // No thread owns the queue: take back everything
+                        // queued for this start (#199). The caller's own
+                        // submission fails by the exception `submit`
+                        // rethrows; every other one gets a not-sent result,
+                        // so each is ended exactly once and a later start
+                        // never sends one whose slot was released.
+                        failure = e;
+                        running = false;
+                        Submission q;
+                        while (queue.tryTake(q))
+                            if (q.id != ownId)
+                            {
+                                ended ~= q;
+                                results ~= startFailedResult(q, e.msg);
+                            }
+                        return false;
+                    }
+                    stopThreadsAtExit();
+                    return true;
+                });
+                if (spawned || failure !is null) return;
+                // `close` ran first (it drains under `closeLock` too) or is
+                // waiting for us: end anything queued meanwhile.
+                Submission q;
+                while (queue.tryTake(q))
+                {
+                    ended ~= q;
+                    results ~= closedResult(q);
+                }
+            });
+            if (failure !is null) throw failure;
+        }
+    }
+
+    /// Whether the calling thread is one this engine started (its I/O
+    /// thread, or a Windows pool or reaper thread): `close` joins it.
+    bool onEngineThread() const { return engineThreadOf is cast(const Object) this; }
 
     /// Stop the engine: refuse new requests (`submit` throws), end the
     /// queued ones (and on POSIX the ones in flight) with a
@@ -823,6 +1008,12 @@ final class HttpEngine
     /// call also waits for the threads.
     void close()
     {
+        // Ended requests are delivered after `closeLock` is released (see
+        // `startIoThread`).
+        Submission[] ended;
+        HttpResult[] results;
+        scope (exit)
+            foreach (i, ref q; ended) deliverQuietly(q, results[i]);
         closeLock.run({
             // Take the registration and mark closed together, so no thread
             // started after this point can register a new one. Cancel it
@@ -849,8 +1040,17 @@ final class HttpEngine
                 // A request no thread took (they all exited): end it.
                 Submission s;
                 while (queue.tryTake(s))
-                    if (s.id != stopSignal && lock.run({ return live.remove(s.id); })) deliverQuietly(s, closedResult(s));
-                while (pollQueue.tryTake(s)) if (s.id != stopSignal) deliverQuietly(s, closedResult(s));
+                    if (s.id != stopSignal && lock.run({ return live.remove(s.id); }))
+                    {
+                        ended ~= s;
+                        results ~= closedResult(s);
+                    }
+                while (pollQueue.tryTake(s))
+                    if (s.id != stopSignal)
+                    {
+                        ended ~= s;
+                        results ~= closedResult(s);
+                    }
             }
             else
             {
@@ -869,7 +1069,11 @@ final class HttpEngine
                 // Nothing is queued without a running I/O thread, but end
                 // anything left rather than drop it silently.
                 Submission s;
-                while (queue.tryTake(s)) deliverQuietly(s, closedResult(s));
+                while (queue.tryTake(s))
+                {
+                    ended ~= s;
+                    results ~= closedResult(s);
+                }
             }
         });
     }
@@ -907,6 +1111,35 @@ final class HttpEngine
         catch (Exception) {}
     }
 
+    /// Register `f`, called (on the engine's I/O thread, with no engine
+    /// lock held) each time the engine drops its connection cache: every
+    /// idle pooled connection is closed then (e.g. the idle I/O thread
+    /// exits). Admission pools use it to forget those sockets.
+    ///
+    /// Internal bookkeeping only (`package`, #200): `f` runs on the retiring
+    /// I/O thread after `detach` has marked the engine stopped, so it must
+    /// never call `submit` (that would restart the engine and join the very
+    /// thread it runs on) or any caller code.
+    package void onCacheDropped(void delegate() @safe nothrow f)
+    {
+        lock.run({ cacheDropped ~= f; });
+    }
+
+    private void delegate() @safe nothrow[] cacheDropped;
+
+    // #200: the cache-drop notification is not a public callback; caller
+    // code reaching it could resubmit from the retiring I/O thread.
+    unittest
+    {
+        static assert(__traits(getVisibility, HttpEngine.onCacheDropped) == "package");
+    }
+
+    private void notifyCacheDropped()
+    {
+        auto fs = lock.run(() => cacheDropped.dup);
+        foreach (f; fs) f();
+    }
+
     package void counted(long newConnections)
     {
         import core.atomic : atomicOp;
@@ -925,12 +1158,15 @@ final class HttpEngine
         /// stopped) unless a request arrived meanwhile.
         package bool detach()
         {
-            return lock.run({
+            const gone = lock.run({
                 if (queue.tryTake(pendingAfterDetach)) return false;
                 running = false;
                 multi = null;
                 return true;
             });
+            // The multi handle and its connection cache go with the thread.
+            if (gone) notifyCacheDropped();
+            return gone;
         }
 
         /// Whether `close` was called (the I/O thread then ends everything
@@ -951,6 +1187,7 @@ final class HttpEngine
                 running = false;
                 multi = null;
             });
+            notifyCacheDropped();
         }
     }
 
@@ -975,6 +1212,7 @@ final class HttpEngine
         private static void poolLoop(ThreadSafe!HttpEngine self, bool polls)
         {
             auto e = self.get;
+            engineThreadOf = e;
             auto q = polls ? e.pollQueue : e.queue;
             for (;;)
             {
@@ -1014,6 +1252,11 @@ final class HttpEngine
                     auto req = s.req.toRequest;
                     req.timeoutMs = left;
                     r.response = winHttpPerform(req);
+                    // WinHTTP does not say when the request went out
+                    // (connection setup and certificate checks happen
+                    // inside the call), so `sentAtMs` stays 0 and the pool
+                    // leaves the queued / server split unset (#199).
+                    r.response.respondedAtMs = monoNowMs;
                 }
                 catch (SendDeadlineException ex) r = sendDeadlineResult(s);
                 catch (NetworkException ex)
@@ -1025,6 +1268,14 @@ final class HttpEngine
                 {
                     r.error = ex.msg;
                     r.configError = true;
+                }
+                // Without keep-alive (`freshConnection`) the call opens
+                // its own connection and WinHTTP closes it afterwards;
+                // otherwise WinHTTP's pool does not say (-1: unknown).
+                if (s.req.freshConnection && !r.notSent && !r.configError && r.stage != SendStage.notSent)
+                {
+                    r.connectionsOpened = 1;
+                    r.connectionGone = 1;
                 }
                 e.counted(0);
                 try s.sink.get.deliver(r);
@@ -1040,6 +1291,7 @@ final class HttpEngine
         {
             import camunda.safeio : monoNowMs, sleepMs;
             auto e = self.get;
+            engineThreadOf = e;
             for (;;)
             {
                 Submission[] expired;
@@ -1821,4 +2073,105 @@ unittest
     assert(u !is null && calls == 1, u is null ? "not an unknown outcome" : u.msg);
     auto net = cast(NetworkException) u.next;
     assert(net !is null && net.stage == SendStage.sent && !isNotSent(net));
+}
+
+unittest
+{
+    // A pool rejection is backpressure, never a retryable network error.
+    HttpResult r;
+    r.error = "transport pool full";
+    r.stage = SendStage.notSent;
+    r.poolRejected = true;
+    bool bp;
+    try r.get;
+    catch (BackpressureException e) bp = e.status == 0;
+    assert(bp);
+}
+
+// Only pool-admitted requests are pinned to HTTP/1.1 (curlio.d): the flag
+// must survive the copy to the I/O thread and back, and default to off so
+// OAuth token fetches and standalone calls keep HTTP/2 negotiation.
+unittest
+{
+    HttpRequest req;
+    req.method = "GET";
+    req.url = "http://localhost/";
+    assert(!toWire(req).pooled);
+    req.pooled = true;
+    const w = toWire(req);
+    assert(w.pooled && w.toRequest().pooled);
+}
+
+@("HttpResult.neverSent covers every never-sent shape")
+unittest
+{
+    HttpResult r;
+    assert(!r.neverSent);
+    r.notSent = true; assert(r.neverSent);
+    r = HttpResult.init; r.poolRejected = true; assert(r.neverSent);
+    r = HttpResult.init; r.configError = true; assert(r.neverSent);
+    r = HttpResult.init; r.authError = true; assert(r.neverSent);
+    r = HttpResult.init; r.error = "x"; r.stage = SendStage.notSent; assert(r.neverSent);
+    r = HttpResult.init; r.error = "x"; r.stage = SendStage.sent; assert(!r.neverSent);
+    r = HttpResult.init; r.stage = SendStage.notSent; assert(!r.neverSent);
+}
+
+@("an I/O thread start failure is a configuration error, not a send deadline")
+unittest
+{
+    import std.exception : collectException;
+    Submission s;
+    s.tag = 3;
+    auto r = startFailedResult(s, "boom");
+    assert(r.tag == 3 && r.configError && !r.notSent && r.neverSent);
+    auto e = collectException!CamundaException(r.get());
+    assert(e !is null && cast(SendDeadlineException) e is null, e is null ? "none" : e.msg);
+}
+
+version (Windows) {} else
+@("a failed I/O thread start ends the other queued requests outside closeLock (#200)")
+unittest
+{
+    import camunda.safeio : spawn;
+    // The orphan's sink waits for a concurrent `close`; it must be able to
+    // finish, so the orphan is delivered with `closeLock` released.
+    static final class WaitsForClose : HttpSink
+    {
+        ThreadSafe!HttpEngine engine;
+        Chan!bool closed;
+        Chan!HttpResult got;
+        this(ThreadSafe!HttpEngine e, Chan!bool c, Chan!HttpResult g) { engine = e; closed = c; got = g; }
+        static void closer(ThreadSafe!HttpEngine e, Chan!bool c) { e.get.close(); c.put(true); }
+        override void deliver(HttpResult r)
+        {
+            spawn(&closer, engine, closed);
+            bool done;
+            const finished = closed.takeFor(done, 2_000) && done;
+            if (finished) got.put(r);
+            else got.put(HttpResult.init); // tag 0: delivered under closeLock
+        }
+    }
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto closed = Chan!bool.make;
+    auto got = Chan!HttpResult.make;
+    // A channel is thread-safe, and the engine locks its own state.
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(
+        new WaitsForClose(engine.threadSafe, closed, got));
+    engine._failSpawn = () @safe {
+        Submission orphan;
+        orphan.sink = sink;
+        orphan.tag = 7;
+        orphan.id = -1;
+        engine.queue.put(orphan);
+        return true;
+    };
+    HttpRequest req;
+    req.method = "GET";
+    req.url = "http://127.0.0.1:9/";
+    import std.exception : collectException;
+    assert(collectException(engine.submit(req, ChanSink.of(Chan!HttpResult.make), 1)) !is null);
+    HttpResult r;
+    assert(got.takeFor(r, 10_000), "orphan not ended");
+    assert(r.tag == 7 && r.configError, "the orphan was delivered under closeLock");
 }

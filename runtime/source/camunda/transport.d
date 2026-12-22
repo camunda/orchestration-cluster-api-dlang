@@ -11,12 +11,13 @@ import camunda.auth;
 import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
-import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken;
+import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, TransportPoolState;
+import camunda.pooladmission : AdmissionAuth, AdmissionCancelledException, AdmissionPool, newTransportPool;
 import camunda.errors;
 import camunda.http;
 import camunda.jsonx;
 import camunda.retry;
-import camunda.safeio : Chan, JoinHandle, Lock, ThreadSafe, cancelStopAtExit, monoNowMs, spawnBackground, stopAtExit;
+import camunda.safeio : Chan, JoinHandle, Lock, Locked, ThreadSafe, cancelStopAtExit, monoNowMs, spawnBackground, stopAtExit;
 import camunda.version_ : sdkUserAgent;
 import std.json;
 
@@ -115,6 +116,19 @@ final class Transport
     private Lock _prepLock;
     private Chan!Prepared _prep;
     private bool _prepRunning;
+    /// Requests queued for the preparation thread and not yet dispatched
+    /// or ended (under `_prepLock`), so `sweepCancelled` reaches them.
+    private Prepared[] _awaitingAuth;
+    /// Requests the preparation thread has claimed for dispatch and not
+    /// yet handed to their pool (or ended), under `_prepLock`: in neither
+    /// `_awaitingAuth` nor a pool's queue, so `sweepCancelled` waits for
+    /// them (#200).
+    private size_t _dispatching;
+    /// Test hook, run before a claimed request is handed on. Declared in
+    /// every build (only unittests set it), so the class layout does not
+    /// depend on `-unittest`: the runtime library and a unittest build of
+    /// its users must agree on field offsets.
+    package void delegate() @safe beforeDispatchHook;
     private bool _closed;
     // The preparation thread (running, or the last one); joined by the next
     // start and by `close`.
@@ -123,6 +137,11 @@ final class Transport
     /// starts, and after `close`).
     private size_t _exitStop;
     private Lock _closeLock;
+    /// Set (under `_closeLock`) by the first `close`.
+    private bool _closeStarted;
+    /// The shutdown state (`CloseState`): later callers wait for `done`,
+    /// or take over a shutdown left `pending`.
+    private shared Locked!int _closedSignal;
     // Job leases registered by this client's job workers, by job key.
     private Lock _leaseLock;
     // A key holds more than one lease only while activations of the same
@@ -133,6 +152,12 @@ final class Transport
     // (camunda.contract.AuthBackoffState), under `_authLock`.
     private Lock _authLock;
     private AuthBackoffState _authBackoff;
+    // transport.pool-overflow: every REST call is admitted by one of two
+    // instances of the kernel (camunda.contract.TransportPoolState) before
+    // it reaches the engine: ordinary calls (`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`)
+    // and long polls (`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`), so long polls can
+    // never take the slots job completions need.
+    private AdmissionPool _pool, _longPool;
 
     /// This transport as a value other threads may hold (`spawn` arguments).
     ThreadSafe!Transport threadSafe()
@@ -150,7 +175,21 @@ final class Transport
         _clock = options.clock is null ? liveClock() : options.clock;
         _auth = new Authentication(_config, _clock);
         _bp = new BackpressureManager(_config.backpressureProfile, _clock);
-        _engine = new HttpEngine(_config.httpMaxConnections);
+        // The engine carries the ordinary pool's wire capacity, plus one
+        // connection for the OAuth token request (it runs on this engine,
+        // outside the pools), so an admitted call never waits in the
+        // engine's queue. Long polls do not count against the engine's
+        // limit; their own pool bounds them.
+        _engine = new HttpEngine(newTransportPool(_config.httpMaxConnections, _config).connections + 1,
+            newTransportPool(_config.httpMaxLongPolls, _config).connections);
+        // An OAuth token may expire while a call waits for a pool slot:
+        // the pools read the auth headers again after admission.
+        auto admittedAuth = _config.authStrategy == AuthStrategy.oauth
+            && !hasHeaderNamed(mergeHeadersCaseInsensitive(_config.defaultHeaders, options.headers), "authorization") ? new OAuthAdmission(_auth) : null;
+        _pool = new AdmissionPool(_engine, _config.httpMaxConnections, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", _config,
+            admittedAuth);
+        _longPool = new AdmissionPool(_engine, _config.httpMaxLongPolls, "CAMUNDA_SDK_HTTP_MAX_LONG_POLLS", _config,
+            admittedAuth);
         // OAuth token requests run on this transport's engine, so `close`
         // ends and joins them too (never on the shared default engine).
         _auth.engine = _engine;
@@ -160,6 +199,10 @@ final class Transport
         _authLock = new Lock;
         _authBackoff = AuthBackoffState.make();
         _prep = Chan!Prepared.make;
+        {
+            import camunda.pooladmission : CloseState;
+            _closedSignal = new shared Locked!int(CloseState.running);
+        }
         // Programmatic headers win over CAMUNDA_DEFAULT_HEADERS on the same
         // (case-insensitive) name. Validate here too: `options.headers` is a
         // public field, so direct assignment bypasses `withHeader`; every
@@ -299,17 +342,20 @@ final class Transport
             auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
             if (jobCommand)
                 payload = rawWithJobLeaseToken(contentType, rawBody, lease.token, fenced);
-            HttpResponse once(long sendBeforeMs)
+            HttpResponse once(long sendBeforeMs, RetryCancellation cancel)
             {
                 HttpRequest req = baseRequest(method, path, query, server);
                 req.contentType = contentType;
                 req.rawBody = payload.dup;
+                // A raw JSON create that awaits completion waits like one
+                // built from a `JSONValue`: keep it off the ordinary pool.
+                req.longPoll = req.longPoll || isRawLongWait(method, path, effectiveContentType(req), req.rawBody);
                 req.freshConnection = needsFreshConnection(method, path, fenced);
                 req.singleSend = needsSingleSend(method, path);
                 applySendBefore(req, sendBeforeMs);
-                return send(req);
+                return send(req, cancel);
             }
-            HttpResponse unbounded() { return once(long.max); }
+            HttpResponse unbounded() { return once(long.max, null); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
             else if (isInitiatingCall(method, path))
                 res = withInitiatingRetry!HttpResponse(_config.retry, _clock, &unbounded,
@@ -371,7 +417,7 @@ final class Transport
             auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
             if (jobCommand) payload = withJobLeaseToken(payload, lease.token);
             const fenced = jobCommand && hasLeaseToken(payload);
-            HttpResponse once(long sendBeforeMs)
+            HttpResponse once(long sendBeforeMs, RetryCancellation cancel)
             {
                 HttpRequest req = baseRequest(method, path, query, server);
                 if (shouldSendJsonBody(method, payload))
@@ -383,9 +429,9 @@ final class Transport
                 req.freshConnection = needsFreshConnection(method, path, fenced);
                 req.singleSend = needsSingleSend(method, path);
                 applySendBefore(req, sendBeforeMs);
-                return send(req);
+                return send(req, cancel);
             }
-            HttpResponse unbounded() { return once(long.max); }
+            HttpResponse unbounded() { return once(long.max, null); }
             if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
             else if (isInitiatingCall(method, path))
                 res = withInitiatingRetry!HttpResponse(_config.retry, _clock, &unbounded,
@@ -412,7 +458,7 @@ final class Transport
     /// `once` sends one attempt no later than its argument, the latest
     /// send time on `_clock` (see `applySendBefore`).
     private HttpResponse jobCommandWithRetry(string path, JobLease lease, bool fenced,
-        scope HttpResponse delegate(long) @safe once)
+        scope HttpResponse delegate(long, RetryCancellation) @safe once)
     {
         const key = jobCommandKey(path);
         const kind = jobCommandKind(path);
@@ -453,7 +499,26 @@ final class Transport
             const sendBefore = attempt > 1
                 ? jobCommandSendBeforeMs(kind, fenced, unknownSeen, commandRetry, deadline)
                 : long.max;
-            try return once(sendBefore);
+            // Every attempt, the first included, carries the cancellation
+            // into pool admission: it may wait for a slot past the worker's
+            // shutdown deadline, when no worker reads its result.
+            try return once(sendBefore, lease.cancel);
+            catch (AdmissionCancelledException e)
+            {
+                // The first attempt: nothing was sent at all.
+                if (last is null)
+                {
+                    noteJobCommandFailure(e, key, false);
+                    throw e;
+                }
+                // Not sent: cancelled while waiting for a slot. The outcome
+                // is what the attempts so far left.
+                if (unknownSeen)
+                    jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt - 1,
+                        "retry cancelled at the job worker's shutdown deadline"));
+                noteJobCommandFailure(last, key, unknownSeen);
+                throw last;
+            }
             catch (SendDeadlineException e)
             {
                 // Not sent: the outcome stays what the earlier attempt left.
@@ -610,8 +675,19 @@ final class Transport
     void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
         bool longPoll, long timeoutMs, long sendBeforeMs)
     {
+        submitJson(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs, null);
+    }
+
+    /// ditto. A set `cancel` that reports cancelled before the request is
+    /// sent (while it waits for its auth headers or a pool slot) drops it,
+    /// delivered with `HttpResult.notSent`. It must be thread-safe.
+    void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
+        bool longPoll, long timeoutMs, long sendBeforeMs, RetryCancellation cancel)
+    {
         ensureOpen();
-        auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs);
+        auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs,
+            // Immutable holder; `RetryCancellation` is thread-safe by contract.
+            ThreadSafe!CancelRef.assumeThreadSafe(new CancelRef(cancel)));
         string[string] authHeaders;
         if (_auth.tryHeaders(authHeaders))
         {
@@ -620,6 +696,7 @@ final class Transport
         }
         const refused = _prepLock.run({
             if (_closed) return true;
+            _awaitingAuth ~= p;
             _prep.put(p);
             if (!_prepRunning)
             {
@@ -651,34 +728,167 @@ final class Transport
     /// thread the transport started. Once it returns, none of them is
     /// running. OAuth token requests run on this transport's engine, so a
     /// token request in flight is ended too. Idempotent and thread-safe.
+    ///
+    /// Callback contract (#200), for every result sink and callback this
+    /// transport runs: (a) a callback may call `close`; there it only
+    /// requests the shutdown and returns at once; (b) a callback must not
+    /// wait for another thread to finish `close` (that thread may be
+    /// joining the thread running the callback); (c) `close` on any other
+    /// thread returns after every callback has finished.
+    ///
+    /// The first caller is elected under `_closeLock` and alone detaches
+    /// the queued work (calling no caller code), stops the engine, joins
+    /// every thread, delivers the detached results (no lock held), drops
+    /// the exit registration, and only then sets the close signal. Called
+    /// on a thread `close` joins (the preparation thread, a pool reaper, an
+    /// engine thread), that runs on a separate thread; if that thread
+    /// cannot start, the shutdown stays pending and the next `close` from
+    /// another thread (or the runtime exit hook) finishes it.
     void close()
     {
+        import camunda.pooladmission : AdmissionPool, CloseState;
+        bool first;
+        JoinHandle h;
+        size_t exitStop;
         _closeLock.run({
-            JoinHandle h;
-            size_t exitStop;
+            first = !_closeStarted;
+            _closeStarted = true;
+            if (!first) return;
             _prepLock.run({
-                exitStop = _exitStop;
-                _exitStop = 0;
                 _closed = true;
-                h = _prepThread;
-                _prepThread = JoinHandle.init;
                 // Wake the preparation thread now (a `Prepared` with no
                 // method is the stop signal).
                 if (_prepRunning) _prep.put(Prepared.init);
+                exitStop = _exitStop;
+                _exitStop = 0;
+                h = _prepThread;
+                _prepThread = JoinHandle.init;
             });
-            // Stop authentication: no new token wait, disk cache I/O or
-            // token request starts, so the join below waits for none.
-            _auth.close();
-            // Close the engine first: it ends a token request in flight
-            // (it runs on this engine), so the join below does not wait
-            // for it.
-            _engine.close();
-            // Stay registered until the queue is drained: runtime shutdown
-            // must not finish while this closer still touches `_prep`.
-            scope (exit) cancelStopAtExit(exitStop);
-            h.join(false);
-            Prepared p;
-            while (_prep.tryTake(p)) if (p.method.length) refuse(p);
+        });
+        if (!first)
+        {
+            if (onCloseThread) return;
+            bool takeOver;
+            _closedSignal.await((ref const int s) => s != CloseState.running, (ref int s) {
+                takeOver = s == CloseState.pending;
+                if (takeOver) s = CloseState.running;
+            });
+            if (takeOver)
+            {
+                auto w = _closeWork;
+                finishClose(w.h, w.exitStop, w.pool, w.longPool);
+            }
+            return;
+        }
+        // Nothing here calls caller code.
+        auto dp = _pool.detach();
+        auto dl = _longPool.detach();
+        if (onCloseThread)
+        {
+            _closeWork = CloseWork(h, exitStop, dp, dl);
+            if (!finishInBackground())
+                _closedSignal.update((ref int s) { s = CloseState.pending; });
+            return;
+        }
+        finishClose(h, exitStop, dp, dl);
+    }
+
+    /// What the elected `close` hands to its background thread, or leaves
+    /// pending for the next `close`.
+    private static struct CloseWork
+    {
+        JoinHandle h;
+        size_t exitStop;
+        AdmissionPool.Detached pool, longPool;
+    }
+    private CloseWork _closeWork;
+    version (unittest) private bool _failCloseSpawn;
+
+    /// The rest of `close` on a separate thread; false when it could not
+    /// start (the shutdown then stays pending).
+    private bool finishInBackground()
+    {
+        import camunda.safeio : spawnDaemon;
+        try
+        {
+            version (unittest) if (_failCloseSpawn) throw new Exception("injected close thread failure");
+            spawnDaemon(&finishCloseOn, threadSafe);
+            return true;
+        }
+        catch (Exception) return false;
+    }
+
+    private static void finishCloseOn(ThreadSafe!Transport self)
+    {
+        auto t = self.get;
+        auto w = t._closeWork;
+        t.finishClose(w.h, w.exitStop, w.pool, w.longPool);
+    }
+
+    /// Stop and join everything, deliver the detached results, drop the
+    /// exit registration, then set the close signal (in that order, also
+    /// on failure). The exit hook therefore waits through delivery.
+    private void finishClose(JoinHandle h, size_t exitStop, AdmissionPool.Detached dp,
+        AdmissionPool.Detached dl)
+    {
+        import camunda.pooladmission : CloseState, closingHere, removeOne;
+        closingHere ~= cast(Object) this;
+        scope (exit) closingHere = removeOne(closingHere, cast(Object) this);
+        Prepared[] left;
+        scope (exit) _closedSignal.update((ref int s) { s = CloseState.done; });
+        // Stay registered until every result is delivered: runtime
+        // shutdown must not finish while this closer still runs callbacks.
+        scope (exit) cancelStopAtExit(exitStop);
+        scope (exit)
+        {
+            dp.deliver();
+            dl.deliver();
+            foreach (ref q; left) refuse(q);
+        }
+        // Stop authentication: no new token wait, disk cache I/O or token
+        // request starts, so the join below waits for none.
+        _auth.close();
+        // Close the engine: that ends a token request in flight (it runs
+        // on this engine), so joining a pool reaper refreshing an admitted
+        // call's token never waits for it.
+        _engine.close();
+        _pool.close();
+        _longPool.close();
+        h.join(false);
+        Prepared p;
+        while (_prep.tryTake(p)) if (p.method.length && settle(p)) left ~= p;
+    }
+
+    /// Whether the calling thread is one `close` joins (the preparation
+    /// thread, a pool reaper, an engine thread) or the thread running the first `close`.
+    private bool onCloseThread()
+    {
+        import camunda.pooladmission : closingHere;
+        foreach (o; closingHere) if (o is cast(Object) this) return true;
+        return prepOf is cast(Object) this || _pool.onCloseThread || _longPool.onCloseThread
+            || _engine.onEngineThread;
+    }
+
+    /// Claim `p` for its one terminal outcome (dispatch or a result) and
+    /// stop tracking it; false when another thread already ended it.
+    private bool settle(ref Prepared p, bool forDispatch = false)
+    {
+        // True exactly once, so a request swept while it waits for its auth
+        // headers is never dispatched or delivered again when
+        // authentication returns (#200).
+        auto ref_ = p.cancel.get;
+        return _prepLock.run({
+            foreach (i, ref q; _awaitingAuth)
+                if (q.cancel.get is ref_)
+                {
+                    _awaitingAuth = _awaitingAuth[0 .. i] ~ _awaitingAuth[i + 1 .. $];
+                    break;
+                }
+            if (ref_.ended) return false;
+            ref_.ended = true;
+            // Counted until `prepLoop` has handed it on (see `_dispatching`).
+            if (forDispatch) _dispatching++;
+            return true;
         });
     }
 
@@ -722,7 +932,10 @@ final class Transport
             catch (Exception) {}
             return;
         }
-        _engine.submit(req, p.sink, p.tag);
+        // Never blocks: over the cap the call queues in its pool, which
+        // admits it when a slot frees or fails it at its deadline (#199).
+        (req.longPoll ? _longPool : _pool).submit(req, p.sink, p.tag,
+            p.cancel.get is null ? null : p.cancel.get.get);
     }
 
     /// The preparation thread: gets the auth headers (which may fetch a
@@ -731,6 +944,7 @@ final class Transport
     private static void prepLoop(ThreadSafe!Transport self)
     {
         auto t = self.get;
+        prepOf = t;
         for (;;)
         {
             Prepared p;
@@ -747,21 +961,31 @@ final class Transport
             });
             if (exit)
             {
-                // Closing: `close` ends what is still queued.
-                if (got && p.method.length) refuse(p);
+                // Closing: hand it back, so `close` ends it after its join,
+                // with no lock held (a sink here may wait for another closer).
+                if (got && p.method.length) t._prep.put(p);
                 return;
             }
-            try t.dispatch(p, t._auth.headers());
+            string[string] headers;
+            Exception failure;
+            try headers = t._auth.headers();
+            catch (Exception e) failure = e;
+            // `sweepCancelled` may have ended it while it waited. Claimed
+            // for dispatch, it stays visible to the sweep until handed on.
+            if (!t.settle(p, true)) continue;
+            scope (exit) t._prepLock.run({ t._dispatching--; });
+            if (t.beforeDispatchHook !is null) t.beforeDispatchHook();
+            if (failure !is null)
+            {
+                auto r = authFailureResult(failure, p.tag);
+                try p.sink.get.deliver(r);
+                catch (Exception) {}
+                continue;
+            }
+            try t.dispatch(p, headers);
             catch (Exception e)
             {
-                HttpResult r;
-                r.tag = p.tag;
-                r.error = e.msg;
-                r.authError = (cast(AuthException) e) !is null;
-                r.authClosing = r.authError && (cast(AuthException) e).closing;
-                if (auto ae = cast(AuthException) e) { r.authOutage = ae.outage; r.authMalformed = ae.malformed; }
-                r.abandoned = (cast(RequestAbandonedException) e) !is null;
-                r.configError = !r.authError && !r.abandoned && !isRetryable(e);
+                auto r = authFailureResult(e, p.tag);
                 try p.sink.get.deliver(r);
                 catch (Exception) {}
             }
@@ -821,9 +1045,61 @@ final class Transport
         return _authLock.run({ return _authBackoff.windowOpen(_clock.nowMs); });
     }
 
-    private HttpResponse send(ref HttpRequest req)
+    /// A snapshot of the ordinary transport pool (transport.pool-overflow):
+    /// cap, connections, calls in flight, open connections and reconnects.
+    TransportPoolState poolState() { return _pool.snapshot; }
+
+    /// A snapshot of the long-poll transport pool (job activation,
+    /// `awaitCompletion`; `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`).
+    TransportPoolState longPollPoolState() { return _longPool.snapshot; }
+
+    /// Deliver, now and on this thread, every call queued for a pool slot
+    /// whose cancellation reports cancelled (as not sent), instead of at
+    /// the reaper's next poll. A job worker calls it at its shutdown
+    /// deadline, so a command still queued counts as not applied.
+    void sweepCancelled()
     {
-        auto res = _engine.perform(req);
+        // Requests still waiting for their auth headers (queued, or the one
+        // blocked on a token fetch) are ended here as never sent; their
+        // results go through the pool's reaper like every other terminal
+        // result, and the pool sweeps below wait for that delivery.
+        Prepared[] waiting = _prepLock.run({ return _awaitingAuth.dup; });
+        foreach (ref p; waiting)
+        {
+            auto c = p.cancel.get.get;
+            if (c is null) continue;
+            bool cancelled;
+            try cancelled = c.retryCancelled();
+            catch (Exception) cancelled = true;
+            if (!cancelled || !settle(p)) continue;
+            HttpResult r;
+            r.tag = p.tag;
+            r.notSent = true;
+            r.error = "not sent: the call was cancelled while waiting for its auth headers";
+            (p.longPoll ? _longPool : _pool).post(p.sink, p.tag, r);
+        }
+        // A request claimed for dispatch is between the two: wait (briefly,
+        // bounded, like the pools' hand-over wait) until it is in its pool,
+        // so the pool sweeps below reach it and it gets exactly one result.
+        import camunda.safeio : monoNowMs, sleepMs;
+        const until = monoNowMs + 1_000;
+        while (_prepLock.run({ return _dispatching; }) > 0 && monoNowMs < until) sleepMs(1);
+        _pool.sweepCancelled();
+        _longPool.sweepCancelled();
+    }
+
+    /// Send `req` through its pool (see `AdmissionPool.perform`): long
+    /// polls through their own, everything else through the ordinary one.
+    /// The slot is released in the engine's completion sink.
+    private HttpResponse admitted(ref HttpRequest req, RetryCancellation cancel)
+    {
+        auto r = (req.longPoll ? _longPool : _pool).perform(req, cancel);
+        return r.get;
+    }
+
+    private HttpResponse send(ref HttpRequest req, RetryCancellation cancel = null)
+    {
+        auto res = admitted(req, cancel);
         if (res.status >= 200 && res.status < 300)
         {
             authStep(AuthEvent.requestOk);
@@ -834,6 +1110,43 @@ final class Transport
 }
 
 /// A `submitJson` request waiting for its auth headers.
+/// The result delivered for a request whose auth headers could not be
+/// obtained (`e` thrown while getting them).
+// Per thread (module-level variables are thread-local in D): the transport
+// whose preparation thread this is (see `Transport.close`).
+private Object prepOf;
+
+private HttpResult authFailureResult(Exception e, long tag)
+{
+    HttpResult r;
+    r.tag = tag;
+        r.error = e.msg;
+        r.authError = (cast(AuthException) e) !is null;
+        r.authClosing = r.authError && (cast(AuthException) e).closing;
+        if (auto ae = cast(AuthException) e) { r.authOutage = ae.outage; r.authMalformed = ae.malformed; }
+        r.abandoned = (cast(RequestAbandonedException) e) !is null;
+        r.configError = !r.authError && !r.abandoned && !isRetryable(e);
+    return r;
+}
+
+/// Reads the OAuth headers again for a call admitted after waiting for a
+/// pool slot (see `AdmissionAuth`). Thread-safe: `Authentication` is.
+private final class OAuthAdmission : AdmissionAuth
+{
+    private Authentication auth;
+    this(Authentication auth) { this.auth = auth; }
+
+    override bool admittedHeaders(out string[string] h, bool mayFetch)
+    {
+        if (auth.tryHeaders(h)) return true;
+        if (!mayFetch) return false;
+        h = auth.headers();
+        return true;
+    }
+
+    override HttpResult authFailure(Exception e, long tag) { return authFailureResult(e, tag); }
+}
+
 private struct Prepared
 {
     string method, path, jsonBody;
@@ -842,6 +1155,18 @@ private struct Prepared
     bool longPoll;
     long timeoutMs;
     long sendBeforeMs = long.max; // on the transport clock; see `applySendBefore`
+    ThreadSafe!CancelRef cancel;
+}
+
+/// A `RetryCancellation` (an interface) as a class `ThreadSafe` can hold.
+private final class CancelRef
+{
+    private RetryCancellation c;
+    /// Set once the request is dispatched or ended (under the transport's
+    /// `_prepLock`, see `Transport.settle`).
+    private bool ended;
+    this(RetryCancellation c) { this.c = c; }
+    RetryCancellation get() { return c; }
 }
 
 /// `POST /jobs/activation` (with or without a leading slash or query): a
@@ -867,7 +1192,7 @@ bool isJobActivation(string method, string path) pure nothrow @nogc
 /// fails it with a network error and the worker backs off (#177).
 bool needsSingleSend(string method, string path) pure nothrow @nogc
 {
-    return isJobCommand(method, path);
+    return isJobCommand(method, path) || isNonIdempotentCall(method, path);
 }
 
 unittest
@@ -1058,9 +1383,12 @@ interface JobCommandStats
 /// goes out more often than the retry budget allows (#176).
 bool needsFreshConnection(string method, string path, bool fenced)
 {
-    // A reused connection lets libcurl silently resend a POST when the
-    // connection closes without a response: never for createProcessInstance (#168).
-    if (isNonIdempotentCall(method, path)) return true;
+    // A reused connection lets the HTTP library silently resend a POST when
+    // the connection closes without a response: never for
+    // createProcessInstance (#168). With libcurl, `singleSend` stops that
+    // re-send and the call keeps reusing pooled connections (#199,
+    // transport.reuse); WinHTTP has no such hook, so it takes a new one.
+    version (Windows) if (isNonIdempotentCall(method, path)) return true;
     return !fenced && isJobCommand(method, path) && jobCommandKind(path) != JobCommandKind.complete;
 }
 
@@ -1071,8 +1399,11 @@ unittest
     assert(!needsFreshConnection("POST", "/jobs/1/failure", true));
     assert(!needsFreshConnection("POST", "/jobs/1/completion", false));
     assert(!needsFreshConnection("POST", "/jobs/activation", false));
-    assert(needsFreshConnection("POST", "/process-instances", false));
-    assert(needsFreshConnection("POST", "/process-instances", true));
+    // createProcessInstance reuses connections; its hidden re-send is
+    // stopped by `singleSend` instead (#199). WinHTTP has no such hook.
+    version (Windows) assert(needsFreshConnection("POST", "/process-instances", false));
+    else assert(!needsFreshConnection("POST", "/process-instances", false));
+    assert(needsSingleSend("POST", "/process-instances"));
     assert(!needsFreshConnection("POST", "/process-instances/search", false));
     assert(jsonHasLeaseToken(`{"jobLeaseToken":"t"}`));
     assert(!jsonHasLeaseToken(`{"jobLeaseToken":""}`) && !jsonHasLeaseToken("") && !jsonHasLeaseToken("{nope"));
@@ -1093,6 +1424,53 @@ bool hasLeaseToken(const JSONValue body_)
     if (auto p = "jobLeaseToken" in body_.objectNoRef)
         return p.type == JSONType.string && p.str.length > 0;
     return false;
+}
+
+/// `isLongWait` for a raw body: only a JSON body can await completion.
+bool isRawLongWait(string method, string path, string contentType, const(ubyte)[] rawBody)
+{
+    return isJsonContentType(contentType) && isLongWait(method, path, cast(string) rawBody.idup);
+}
+
+unittest
+{
+    // Raw creates that await completion go to the long-poll pool too, so
+    // they cannot fill the ordinary pool their job completions need.
+    const body_ = cast(const(ubyte)[]) `{"processDefinitionId":"p","awaitCompletion":true}`;
+    assert(isRawLongWait("POST", "/process-instances", "application/json", body_));
+    assert(isRawLongWait("POST", "/process-instances", "application/json; charset=utf-8", body_));
+    assert(!isRawLongWait("POST", "/process-instances", "multipart/form-data; boundary=x", body_));
+    assert(!isRawLongWait("POST", "/process-instances", "application/json",
+        cast(const(ubyte)[]) `{"awaitCompletion":false}`));
+    assert(isRawLongWait("POST", "/jobs/activation", "application/json", cast(const(ubyte)[]) `{}`));
+    assert(isRawLongWait("POST", "/process-instances", "application/json",
+        cast(const(ubyte)[]) `{"await\u0043ompletion":true}`));
+}
+
+/// The content type the backends send `req` with: an explicit
+/// `Content-Type` header (any case) wins, then `req.contentType`, then
+/// JSON (both backends default a body without one to `application/json`).
+string effectiveContentType(const ref HttpRequest req)
+{
+    import std.uni : sicmp;
+    foreach (k, v; req.headers)
+        if (sicmp(k, "content-type") == 0) return v;
+    return req.contentType.length ? req.contentType : "application/json";
+}
+
+unittest
+{
+    // Review: classify a raw body with the content type actually sent.
+    HttpRequest r;
+    assert(effectiveContentType(r) == "application/json");
+    r.contentType = "multipart/form-data; boundary=x";
+    assert(effectiveContentType(r) == "multipart/form-data; boundary=x");
+    r.headers["CONTENT-TYPE"] = "application/json";
+    assert(effectiveContentType(r) == "application/json");
+    r.contentType = null;
+    r.headers = null;
+    r.headers["content-type"] = "text/plain";
+    assert(effectiveContentType(r) == "text/plain");
 }
 
 /// Whether `contentType` is JSON (`application/json`, any parameters).
@@ -1439,10 +1817,12 @@ bool isLongWait(string method, string path, string jsonBody)
 {
     if (isJobActivation(method, path)) return true;
     if (method != "POST") return false;
-    import std.algorithm.searching : findSplitBefore, canFind;
+    import std.algorithm.searching : findSplitBefore;
     auto p = path.findSplitBefore("?")[0];
     if (p.length && p[0] == '/') p = p[1 .. $];
-    if (p != "process-instances" || !jsonBody.canFind("awaitCompletion")) return false;
+    // No substring pre-filter: JSON may spell the key with escapes
+    // (`"await\u0043ompletion"`), so only the parsed object decides.
+    if (p != "process-instances") return false;
     try
     {
         auto v = parseJSON(jsonBody);
@@ -1832,6 +2212,9 @@ unittest
     assert(!isLongWait("POST", "/process-instances", `{"processDefinitionId":"p"}`));
     assert(!isLongWait("POST", "/process-instances", `not json awaitCompletion`));
     assert(!isLongWait("GET", "/process-instances", `{"awaitCompletion":true}`));
+    // An escaped key is the same JSON member (review: escaped awaitCompletion).
+    assert(isLongWait("POST", "/process-instances", `{"await\u0043ompletion":true}`));
+    assert(!isLongWait("POST", "/process-instances", `{"await\u0043ompletion":false}`));
     assert(!isLongWait("POST", "/jobs/1/completion", `{}`));
 }
 
@@ -2604,10 +2987,11 @@ unittest
     import camunda.clock : TestClock;
     import std.conv : to;
     import std.format : format;
+    import core.atomic : atomicLoad, atomicStore;
     static final class Flag : RetryCancellation
     {
-        bool set;
-        override bool retryCancelled() { return set; }
+        shared bool set;
+        override bool retryCancelled() { return atomicLoad(set); }
     }
     foreach (cancelAt; [0, 1, 3])
     {
@@ -2635,9 +3019,9 @@ unittest
         lease.cancel = flag;
         t.registerJobLease("1", lease);
         int attempts;
-        afterAuthHook = (string path) { if (++attempts >= cancelAt && cancelAt > 0) flag.set = true; };
+        afterAuthHook = (string path) { if (++attempts >= cancelAt && cancelAt > 0) atomicStore(flag.set, true); };
         scope (exit) afterAuthHook = null;
-        flag.set = cancelAt == 0;
+        atomicStore(flag.set, cancelAt == 0);
         Exception err;
         try t.requestJson("POST", "/jobs/1/completion", JSONValue.emptyObject, null);
         catch (Exception e) err = e;
@@ -2646,8 +3030,18 @@ unittest
         joined = true;
         int sent;
         count.take(sent);
-        const want = cancelAt == 0 ? 1 : cancelAt;
+        // Set during attempt `cancelAt`: every attempt carries the
+        // cancellation into pool admission, so that attempt is not sent.
+        // Set before or during the first (0, 1): nothing is sent at all.
+        const want = cancelAt == 0 ? 0 : cancelAt - 1;
         assert(sent == want, format("cancelAt %s: %s requests, want %s", cancelAt, sent, want));
+        if (cancelAt <= 1)
+        {
+            import camunda.pooladmission : AdmissionCancelledException;
+            assert(cast(AdmissionCancelledException) err !is null, err is null ? "no error" : err.msg);
+            assert(isJobCommandFailureFor(err, "1"));
+            continue;
+        }
         auto api = cast(ApiException) err;
         assert(api !is null && api.status == 503, err is null ? "no error" : err.msg);
         assert(isJobCommandFailureFor(err, "1"));
@@ -3004,12 +3398,17 @@ unittest
     try t.requestJson("POST", "/jobs/activation",
         parseJSON(`{"type":"t","maxJobsToActivate":1,"timeout":1000}`), null);
     catch (Exception x) e = x;
+    // The re-send happens inside the one admitted transfer: it holds exactly
+    // one long-poll pool slot and gives it back once (#199).
+    const lp = t.longPollPoolState();
     t.close();
     int n;
     posts.take(n);
     server.join();
     assert(e is null, "the activation failed on a stale connection: " ~ (e is null ? "" : e.msg));
     assert(n == 1, "activation answered " ~ n.to!string ~ " times, want 1");
+    assert(lp.inFlight == 0, "activation left " ~ lp.inFlight.to!string ~ " long-poll slots held");
+    assert(lp.open <= 1, "activation counted " ~ lp.open.to!string ~ " open long-poll connections");
 }
 
 // activate.auth-backoff is client-scoped: one worker's 401/403 closes the
@@ -3054,4 +3453,460 @@ unittest
     assert(!t.authStep(AuthEvent.probe).probeAllowed);
     t.recordOutcome(null);
     assert(t.authWindowOpen());
+}
+
+version (unittest)
+{
+    /// A keep-alive HTTP/1.1 server on one thread: answers every request
+    /// `{}` after `latencyMs`, keeps each connection open, and when `quit`
+    /// has a value puts its accepted connections and peak concurrent
+    /// requests on `stats` (two values).
+    private void keepAliveServer(int latencyMs, Chan!int port, Chan!int stats, Chan!int quit)
+    {
+        import std.algorithm.searching : countUntil;
+        import std.conv : to;
+        import std.socket : TcpSocket, InternetAddress, SocketSet, Socket;
+        import std.string : indexOf, toLower;
+        import core.time : msecs;
+        static struct Conn { Socket s; char[] buf; long[] due; }
+        auto listener = new TcpSocket();
+        scope (exit) listener.close();
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(512);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        Conn[] conns;
+        int accepted, peak;
+        auto ready = new SocketSet;
+        for (;;)
+        {
+            int q;
+            if (quit.tryTake(q)) break;
+            ready.reset();
+            ready.add(listener);
+            foreach (ref c; conns) if (c.s !is null) ready.add(c.s);
+            // An interrupted select (a GC pause signals every thread) leaves
+            // the sets undefined: a stale listener bit would block in accept.
+            if (Socket.select(ready, null, null, 2.msecs) < 0) continue;
+            if (ready.isSet(listener))
+            {
+                conns ~= Conn(listener.accept());
+                accepted++;
+            }
+            const now = monoNowMs;
+            int open;
+            foreach (ref c; conns)
+            {
+                if (c.s is null) continue;
+                if (ready.isSet(c.s))
+                {
+                    char[8192] chunk;
+                    const n = c.s.receive(chunk[]);
+                    if (n <= 0) { c.s.close(); c.s = null; continue; }
+                    c.buf ~= chunk[0 .. n];
+                }
+                for (;;) // complete requests in the buffer
+                {
+                    const end = c.buf.indexOf("\r\n\r\n");
+                    if (end < 0) break;
+                    long len;
+                    foreach (line; c.buf[0 .. end].toLower.idup.splitLines)
+                        if (line.length > 15 && line[0 .. 15] == "content-length:") len = line[15 .. $].strip.to!long;
+                    if (c.buf.length < end + 4 + len) break;
+                    c.buf = c.buf[end + 4 + len .. $].dup;
+                    c.due ~= now + latencyMs;
+                }
+                while (c.due.length && c.due[0] <= now)
+                {
+                    c.s.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+                    c.due = c.due[1 .. $];
+                }
+                open += cast(int) c.due.length;
+            }
+            if (open > peak) peak = open;
+
+        }
+        foreach (ref c; conns) if (c.s !is null) c.s.close();
+        stats.put(accepted);
+        stats.put(peak);
+    }
+
+    private string[] splitLines(string s)
+    {
+        import std.string : splitLines;
+        return s.splitLines;
+    }
+
+    private string strip(string s)
+    {
+        import std.string : strip;
+        return s.strip;
+    }
+
+    private void createLoop(ThreadSafe!Transport t, int calls, Chan!int done)
+    {
+        int ok;
+        foreach (_; 0 .. calls)
+        {
+            try
+            {
+                t.get.requestJson("POST", "/process-instances", JSONValue.emptyObject, null);
+                ok++;
+            }
+            catch (Exception) {}
+        }
+        done.put(ok);
+    }
+}
+
+// #199 (transport.reuse / transport.capacity): concurrent createProcessInstance
+// calls are admitted through the transport pool and reuse its keep-alive
+// connections: never more connections than the cap, nor more calls in flight
+// on the wire, and every call succeeds (BLOCK waits in the kernel).
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import camunda.safeio : spawn;
+    auto port = Chan!int.make;
+    auto stats = Chan!int.make;
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&keepAliveServer, 20, port, stats, quit);
+    int p;
+    port.take(p);
+    CamundaOptions o;
+    o.config = [
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+        "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "4",
+        "CAMUNDA_SDK_HTTP_POOL_OVERFLOW": "BLOCK",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000",
+        "CAMUNDA_SDK_BACKPRESSURE_PROFILE": "LEGACY",
+    ];
+    auto t = new Transport(o);
+    auto done = Chan!int.make;
+    enum threads = 8, each = 10;
+    JoinHandle[threads] hs;
+    foreach (ref h; hs) h = spawn(&createLoop, t.threadSafe, each, done);
+    int ok;
+    foreach (_; 0 .. threads)
+    {
+        int n;
+        done.take(n);
+        ok += n;
+    }
+    foreach (ref h; hs) h.join();
+    const st = t.poolState;
+    t.close();
+    quit.put(1);
+    server.join();
+    int accepted, peak;
+    stats.take(accepted);
+    stats.take(peak);
+    assert(ok == threads * each, "calls failed: " ~ ok.to!string ~ " accepted " ~ accepted.to!string ~ " peak " ~ peak.to!string ~ " " ~ st.to!string);
+    assert(st.cap == 4 && st.connections == 4 && st.inFlight == 0 && st.open <= 4, st.to!string);
+    assert(peak <= 4, "peak on the wire " ~ peak.to!string ~ " over the cap");
+    // Reuse needs libcurl's pre-send hook (7.80+). Without it a single-send
+    // create goes out on a fresh connection every time (curlio.d), so
+    // there only the wire cap is checked, plus the fresh-connection fallback.
+    import camunda.http : sendDeadlineEnforceable;
+    if (sendDeadlineEnforceable())
+        assert(accepted <= 4, accepted.to!string ~ " connections for a cap of 4: not reused");
+    else
+        assert(accepted == threads * each, accepted.to!string ~ " connections: expected one fresh connection per create");
+}
+
+
+// #199 (transport.reuse): a createProcessInstance sent on a warmed
+// keep-alive connection that drops without an answer goes out once and
+// ends as `OutcomeUnknownException`: libcurl never re-sends it.
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import std.exception : collectException;
+    import camunda.errors : OutcomeUnknownException;
+    auto port = Chan!int.make;
+    auto posts = Chan!int.make;
+    auto server = spawnBackground(&dropAfterSendServer, port, posts);
+    int p;
+    port.take(p);
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:" ~ p.to!string)
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withKey("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", "1"));
+    // Warm up a keep-alive connection, so the create can reuse it.
+    t.requestJson("GET", "/topology", JSONValue.init, null);
+    auto e = collectException!OutcomeUnknownException(
+        t.requestJson("POST", "/process-instances", parseJSON(`{}`), null));
+    t.close();
+    int n;
+    posts.take(n);
+    server.join();
+    assert(e !is null, "a create dropped after sending did not end as outcome unknown");
+    assert(e.attempts == 1, e.attempts.to!string ~ " attempts");
+    assert(n == 1, "the dropped create was sent " ~ n.to!string ~ " times");
+}
+
+// #200: a request waiting for its OAuth headers (here blocked on the token
+// fetch) is ended by `sweepCancelled` as never sent, exactly once, and is
+// not dispatched when authentication returns.
+unittest
+{
+    import camunda.safeio : monoNowMs;
+    import core.atomic : atomicLoad, atomicStore;
+    static final class Flag : RetryCancellation
+    {
+        private shared bool on;
+        override bool retryCancelled() { return atomicLoad(on); }
+    }
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", ""));
+    scope (exit) t.close();
+    auto started = Chan!int.make;
+    auto gate = Chan!int.make;
+    t.auth.tokenPerformOverride = (HttpRequest) @safe {
+        started.put(1);
+        int v;
+        gate.takeFor(v, 10_000);
+        HttpResponse r;
+        r.status = 200;
+        r.body_ = `{"access_token":"tok","expires_in":3600}`;
+        return r;
+    };
+    auto cancel = new Flag;
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/activation", "{}", ChanSink.of(ch), 5, true, 0, long.max, cancel);
+    int v;
+    assert(started.takeFor(v, 10_000), "the token fetch did not start");
+    atomicStore(cancel.on, true);
+    const start = monoNowMs;
+    t.sweepCancelled();
+    HttpResult r;
+    assert(ch.takeFor(r, 10) && r.tag == 5 && r.notSent, "not ended by the sweep: " ~ r.error);
+    assert(monoNowMs - start < 1_000);
+    gate.put(1); // authentication returns
+    assert(!ch.takeFor(r, 300), "ended twice, or dispatched after the sweep: " ~ r.error);
+}
+
+// #200: a request the preparation thread has claimed for dispatch but not
+// yet handed to its pool is in neither the auth tracking nor a pool queue;
+// `sweepCancelled` waits for that hand-off, so the cancelled request still
+// ends as not sent from the sweep, exactly once.
+unittest
+{
+    import camunda.safeio : sleepMs;
+    import core.atomic : atomicLoad, atomicStore;
+    static final class Flag : RetryCancellation
+    {
+        private shared bool on;
+        override bool retryCancelled() { return atomicLoad(on); }
+    }
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", ""));
+    scope (exit) t.close();
+    t.auth.tokenPerformOverride = (HttpRequest) {
+        HttpResponse r;
+        r.status = 200;
+        r.body_ = `{"access_token":"tok","expires_in":3600}`;
+        return r;
+    };
+    auto entered = Chan!int.make;
+    auto gate = Chan!int.make;
+    t.beforeDispatchHook = () {
+        entered.put(1);
+        int g;
+        gate.takeFor(g, 10_000);
+    };
+    auto cancel = new Flag;
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/activation", "{}", ChanSink.of(ch), 6, true, 0, long.max, cancel);
+    int v;
+    assert(entered.takeFor(v, 10_000), "the request was not claimed for dispatch");
+    atomicStore(cancel.on, true);
+    static void sweeper(ThreadSafe!Transport tt, Chan!int done) { tt.get.sweepCancelled(); done.put(1); }
+    auto done = Chan!int.make;
+    auto h = spawnBackground(&sweeper, t.threadSafe, done);
+    scope (exit) h.join(false);
+    sleepMs(100);
+    assert(!done.tryTake(v), "the sweep returned while the request was being handed to its pool");
+    gate.put(1); // the hand-off completes
+    assert(done.takeFor(v, 10_000), "the sweep did not return");
+    HttpResult r;
+    assert(ch.takeFor(r, 10) && r.tag == 6 && r.notSent, "not ended by the sweep: " ~ r.error);
+    assert(!ch.takeFor(r, 300), "ended twice: " ~ r.error);
+}
+
+version (unittest)
+{
+    /// Calls `close` on the delivering thread and records that it returned.
+    private final class CloseCallingSink : HttpSink
+    {
+        import core.atomic : atomicStore;
+        private Transport t;
+        shared bool returned;
+        shared string error;
+        this(Transport t) { this.t = t; }
+        override void deliver(HttpResult result)
+        {
+            atomicStore(error, result.error);
+            t.close();
+            atomicStore(returned, true);
+        }
+    }
+
+    private Transport unreachableOAuthTransport()
+    {
+        return new Transport(CamundaOptions.create
+            .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+            .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+            .withKey("CAMUNDA_CLIENT_ID", "id")
+            .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+            .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+            .withKey("CAMUNDA_OAUTH_CACHE_DIR", "unused-cache-dir"));
+    }
+
+    private void closeOn(ThreadSafe!Transport t, Chan!int done)
+    {
+        t.get.close();
+        done.put(1);
+    }
+}
+
+// A rejection callback that calls `close` while a close is in progress (on
+// the closing thread) returns at once, and the first close completes: no
+// close holds `_closeLock` while it runs a callback.
+unittest
+{
+    import camunda.safeio : monoNowMs;
+    import core.atomic : atomicLoad;
+    auto t = unreachableOAuthTransport();
+    auto io = new BlockingCacheIo(true, true);
+    scope (exit) io.release();
+    t.auth.diskCacheIo = io;
+    // The first request holds the preparation thread in a cache read; the
+    // second stays queued behind it and is rejected by `close`.
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/1/completion", "{}", ChanSink.of(ch), 1);
+    const deadline = monoNowMs + 10_000;
+    while (atomicLoad(io.reads) == 0 && monoNowMs < deadline) { int v; Chan!int.make.takeFor(v, 5); }
+    assert(atomicLoad(io.reads) == 1, "the cache read did not start");
+    auto sink = new CloseCallingSink(t);
+    t.submitJson("POST", "/jobs/2/completion", "{}", ThreadSafe!HttpSink.assumeThreadSafe(sink), 2);
+    auto done = Chan!int.make;
+    auto h = spawnBackground(&closeOn, ThreadSafe!Transport.assumeThreadSafe(t), done);
+    int v;
+    assert(done.takeFor(v, 10_000), "close deadlocked on a rejection callback that calls close");
+    h.join(false);
+    assert(atomicLoad(sink.returned), "the nested close did not return");
+    assert(atomicLoad(sink.error) == engineClosedError, "not rejected: " ~ atomicLoad(sink.error));
+}
+
+// An OAuth failure callback (on the preparation thread, which close joins)
+// that calls `close` while a close is in progress returns at once, and the
+// first close completes.
+unittest
+{
+    import core.atomic : atomicLoad;
+    auto t = unreachableOAuthTransport();
+    auto entered = Chan!int.make;
+    auto gate = Chan!int.make;
+    t.beforeDispatchHook = () {
+        entered.put(1);
+        int g;
+        gate.takeFor(g, 10_000);
+    };
+    auto sink = new CloseCallingSink(t);
+    t.submitJson("POST", "/jobs/1/completion", "{}", ThreadSafe!HttpSink.assumeThreadSafe(sink), 1);
+    int v;
+    assert(entered.takeFor(v, 30_000), "the token request did not fail");
+    auto done = Chan!int.make;
+    auto h = spawnBackground(&closeOn, ThreadSafe!Transport.assumeThreadSafe(t), done);
+    import camunda.safeio : sleepMs;
+    while (!t.isClosed()) sleepMs(1); // the close is in progress
+    gate.put(1); // deliver the OAuth failure; its callback calls close
+    assert(done.takeFor(v, 10_000), "close deadlocked on an OAuth failure callback that calls close");
+    h.join(false);
+    assert(atomicLoad(sink.returned), "the nested close did not return");
+    assert(atomicLoad(sink.error).length && atomicLoad(sink.error) != engineClosedError,
+        "not an OAuth failure: " ~ atomicLoad(sink.error));
+}
+
+// Review (#200): `close` called first from a result callback on a pool
+// reaper (a call rejected while it waited for a slot) must not join the
+// reaper it runs on: it hands the shutdown to another thread and returns,
+// and a `close` elsewhere then returns once everything has stopped.
+unittest
+{
+    import camunda.safeio : Chan;
+    import core.atomic : atomicLoad, atomicStore;
+    static final class CloseOnReject : HttpSink
+    {
+        ThreadSafe!Transport t;
+        Chan!bool returned;
+        this(ThreadSafe!Transport t, Chan!bool c) { this.t = t; returned = c; }
+        override void deliver(HttpResult r)
+        {
+            import camunda.pooladmission : reaperOfAny = onSomeReaper;
+            assert(reaperOfAny, "not delivered on a pool reaper");
+            t.get.close();
+            returned.put(true);
+        }
+    }
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:9")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withKey("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", "1")
+        .withKey("CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS", "30000"));
+    const held = t._pool.admit(); // the queued call waits for this slot
+    auto ch = Chan!bool.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new CloseOnReject(t.threadSafe, ch)); // fields fixed
+    t.submitJson("POST", "/x", "{}", sink, 1, false, 100); // expires on the reaper
+    bool ok;
+    assert(ch.takeFor(ok, 10_000) && ok, "close on the reaper did not return");
+    t.close(); // waits for the handed-off shutdown
+    assert(t.isClosed);
+}
+
+// Review (#200): if the shutdown thread cannot start when a callback on a
+// pool reaper calls `close`, the callback still returns at once (it never
+// joins its own thread inline); the shutdown stays pending and the next
+// `close` from another thread finishes it, after the callback has ended.
+unittest
+{
+    import camunda.safeio : Chan;
+    static final class CloseOnReject : HttpSink
+    {
+        ThreadSafe!Transport t;
+        Chan!bool returned;
+        this(ThreadSafe!Transport t, Chan!bool c) { this.t = t; returned = c; }
+        override void deliver(HttpResult r)
+        {
+            t.get.close();
+            returned.put(true);
+        }
+    }
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:9")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withKey("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", "1")
+        .withKey("CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS", "30000"));
+    t._failCloseSpawn = true;
+    const held = t._pool.admit();
+    auto ch = Chan!bool.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new CloseOnReject(t.threadSafe, ch)); // fields fixed
+    t.submitJson("POST", "/x", "{}", sink, 1, false, 100); // expires on the reaper
+    bool ok;
+    assert(ch.takeFor(ok, 10_000) && ok, "close on the reaper did not return with no shutdown thread");
+    t.close(); // takes over the pending shutdown
+    assert(t.isClosed);
 }
