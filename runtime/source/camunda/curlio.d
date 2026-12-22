@@ -424,6 +424,12 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
         }
     }
 
+    // The transport pool counts one stream per connection: keep every
+    // pooled request on HTTP/1.1 so HTTP/2 never multiplexes two calls on
+    // one socket behind the kernel's back.
+    if (curl_easy_setopt(e, CurlOption.http_version, cast(c_long) 2 /* CURL_HTTP_VERSION_1_1 */) != 0)
+        return fail("cannot force HTTP/1.1 on this libcurl");
+
     // TLS.
     if (req.caPath.length) str(CurlOption.cainfo, req.caPath);
     // A custom CA replaces system trust: also clear libcurl's default CA

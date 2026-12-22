@@ -966,18 +966,38 @@ PoolSlot poolAdmit(shared Locked!TransportPoolState pool, const ref CamundaConfi
     import std.conv : to;
     const start = monoNowMs;
     long waited;
+    bool first = true;
     for (;;)
     {
         PoolAcquire r;
         long now;
+        bool budgetSpent;
         atomicLoad(pool).update((ref TransportPoolState p) {
             // Sampled under the lock: a descheduled waiter never submits a
             // stale elapsed time, and a same-millisecond wakeup is not
-            // rounded up into a rejection.
+            // rounded up into a rejection. The first probe always asks with
+            // zero wait, so a clock tick before the lock cannot reject an
+            // idle pool.
             now = monoNowMs;
-            if (waited >= 0) waited = now - start;
+            waited = first ? 0 : now - start;
+            // A request whose own budget ran out while waiting is not
+            // admitted (it would be sent already timed out); the pool
+            // deadline still wins when it expires first.
+            if (!first && waited >= requestBudgetMs && waited < config.httpPoolMaxWaitMs)
+            {
+                budgetSpent = true;
+                return;
+            }
             r = p.acquire(waited);
         });
+        first = false;
+        if (budgetSpent)
+        {
+            auto n = new NetworkException("request timed out after " ~ (now - start).to!string
+                ~ " ms waiting for a transport pool slot");
+            n.stage = SendStage.notSent;
+            throw n;
+        }
         final switch (r.admission)
         {
         case InitiationAdmission.admitted:
