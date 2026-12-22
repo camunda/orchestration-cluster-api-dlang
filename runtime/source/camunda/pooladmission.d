@@ -1106,6 +1106,17 @@ final class AdmissionPool
     /// only once the reaper has stopped.
     void close()
     {
+        stopAdmission();
+        _closeLock.run({ closeLocked(); });
+    }
+
+    /// The first half of `close`: refuse new calls and end the queued and
+    /// deferred ones, without waiting for the reaper. A reaper inside an
+    /// OAuth refresh runs on the engine; `Transport.close` stops admission
+    /// to both pools, closes the engine (ending that token request), then
+    /// calls `close` to join the reapers. Idempotent and thread-safe.
+    void stopAdmission()
+    {
         import core.atomic : atomicStore;
         // Detach every queued and deferred call under `_qlock`, so nothing
         // admits, sends or delivers them again; end them here, before
@@ -1126,7 +1137,6 @@ final class AdmissionPool
         pool.update((ref TransportPoolState p) {}); // wake the reaper
         endAll(deferred, closedResult());
         foreach (ref w; ended) deliverQuietly(w, closedResult());
-        _closeLock.run({ closeLocked(); });
     }
 
     private void closeLocked()
@@ -1423,14 +1433,15 @@ unittest
 {
     static final class Probe : RetryCancellation
     {
-        bool underLock;
-        bool inRelease;
-        bool on;
+        import core.atomic : atomicLoad, atomicStore;
+        shared bool underLock;
+        shared bool inRelease;
+        shared bool on;
         override bool retryCancelled()
         {
-            if (tlsInStep) underLock = true;
-            if (tlsInRelease) inRelease = true;
-            return on;
+            if (tlsInStep) atomicStore(underLock, true);
+            if (tlsInRelease) atomicStore(inRelease, true);
+            return atomicLoad(on);
         }
     }
     auto engine = new HttpEngine(2);
@@ -1448,11 +1459,12 @@ unittest
     a.timeoutMs = 10_000;
     auto c = new Probe;
     pool.submit(a, sink, 1, c);
-    c.on = true;
+    import core.atomic : atomicLoad, atomicStore;
+    atomicStore(c.on, true);
     pool.sweepCancelled();
     HttpResult r;
     ch.take(r);
-    assert(r.notSent && !c.underLock);
+    assert(r.notSent && !atomicLoad(c.underLock));
     HttpResult freed;
     freed.connectionsOpened = 0;
     freed.connectionGone = 0;
@@ -2088,4 +2100,63 @@ unittest
     HttpResult r;
     assert(ch.takeFor(r, 2_000) && r.tag == 1 && r.error == engineClosedError, "a deferred call was stranded");
     assert(pool.snapshot.inFlight == 0, "a deferred call's slot was never returned");
+}
+
+// Review (#200): `stopAdmission` refuses new calls without joining the
+// reaper, so `Transport.close` can close the engine (ending a token request
+// the reaper waits for) before it joins; `close` then joins it.
+unittest
+{
+    import camunda.safeio : sleepMs;
+    import core.atomic : atomicLoad;
+    static final class Stalled : AdmissionAuth
+    {
+        Chan!int entered, go;
+        this() { entered = Chan!int.make; go = Chan!int.make; }
+        override bool admittedHeaders(out string[string] h, bool mayFetch)
+        {
+            if (!mayFetch) return false; // a token must be fetched
+            entered.put(1);
+            int x;
+            go.takeFor(x, 10_000); // the token request, until the engine closes
+            throw new Exception("the HTTP engine is closed");
+        }
+        override HttpResult authFailure(Exception e, long tag)
+        {
+            HttpResult r;
+            r.tag = tag;
+            r.error = e.msg;
+            return r;
+        }
+    }
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto auth = new Stalled;
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg, auth);
+    scope (exit) pool.close();
+    const held = pool.admit();
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 10_000;
+    pool.submit(a, sink, 4);
+    HttpResult freed;
+    pool.release(held, freed); // admits it; the reaper refreshes its token
+    int x;
+    auth.entered.take(x); // the reaper waits for the token request
+    const start = monoNowMs;
+    pool.stopAdmission();
+    assert(monoNowMs - start < 1_000, "stopAdmission waited for the reaper");
+    bool refused;
+    try pool.admit();
+    catch (Exception) refused = true;
+    assert(refused, "admission not stopped");
+    auth.go.put(1); // closing the engine ends the token request
+    pool.close();
+    HttpResult r;
+    assert(ch.takeFor(r, 5_000) && r.tag == 4 && r.error.length, "no result after close");
 }

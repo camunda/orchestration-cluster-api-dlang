@@ -119,6 +119,12 @@ final class Transport
     /// Requests queued for the preparation thread and not yet dispatched
     /// or ended (under `_prepLock`), so `sweepCancelled` reaches them.
     private Prepared[] _awaitingAuth;
+    /// Requests the preparation thread has claimed for dispatch and not
+    /// yet handed to their pool (or ended), under `_prepLock`: in neither
+    /// `_awaitingAuth` nor a pool's queue, so `sweepCancelled` waits for
+    /// them (#200).
+    private size_t _dispatching;
+    version (unittest) package void delegate() @safe beforeDispatchHook;
     private bool _closed;
     // The preparation thread (running, or the last one); joined by the next
     // start and by `close`.
@@ -727,14 +733,15 @@ final class Transport
             // Stop authentication: no new token wait, disk cache I/O or
             // token request starts, so the join below waits for none.
             _auth.close();
-            // Close the engine first: it ends a token request in flight
-            // (it runs on this engine), so the join below does not wait
-            // for it.
-            // End the calls queued for a pool slot (none is admitted from
-            // now on), then the engine.
+            // Stop admission to both pools (ending the calls queued for a
+            // slot), then close the engine: that ends a token request in
+            // flight (it runs on this engine), so joining a pool reaper
+            // refreshing an admitted call's token never waits for it.
+            _pool.stopAdmission();
+            _longPool.stopAdmission();
+            _engine.close();
             _pool.close();
             _longPool.close();
-            _engine.close();
             // Stay registered until the queue is drained: runtime shutdown
             // must not finish while this closer still touches `_prep`.
             scope (exit) cancelStopAtExit(exitStop);
@@ -746,7 +753,7 @@ final class Transport
 
     /// Claim `p` for its one terminal outcome (dispatch or a result) and
     /// stop tracking it; false when another thread already ended it.
-    private bool settle(ref Prepared p)
+    private bool settle(ref Prepared p, bool forDispatch = false)
     {
         // True exactly once, so a request swept while it waits for its auth
         // headers is never dispatched or delivered again when
@@ -761,6 +768,8 @@ final class Transport
                 }
             if (ref_.ended) return false;
             ref_.ended = true;
+            // Counted until `prepLoop` has handed it on (see `_dispatching`).
+            if (forDispatch) _dispatching++;
             return true;
         });
     }
@@ -841,8 +850,11 @@ final class Transport
             Exception failure;
             try headers = t._auth.headers();
             catch (Exception e) failure = e;
-            // `sweepCancelled` may have ended it while it waited.
-            if (!t.settle(p)) continue;
+            // `sweepCancelled` may have ended it while it waited. Claimed
+            // for dispatch, it stays visible to the sweep until handed on.
+            if (!t.settle(p, true)) continue;
+            scope (exit) t._prepLock.run({ t._dispatching--; });
+            version (unittest) if (t.beforeDispatchHook !is null) t.beforeDispatchHook();
             if (failure !is null)
             {
                 auto r = authFailureResult(failure, p.tag);
@@ -946,6 +958,12 @@ final class Transport
             r.error = "not sent: the call was cancelled while waiting for its auth headers";
             (p.longPoll ? _longPool : _pool).post(p.sink, p.tag, r);
         }
+        // A request claimed for dispatch is between the two: wait (briefly,
+        // bounded, like the pools' hand-over wait) until it is in its pool,
+        // so the pool sweeps below reach it and it gets exactly one result.
+        import camunda.safeio : monoNowMs, sleepMs;
+        const until = monoNowMs + 1_000;
+        while (_prepLock.run({ return _dispatching; }) > 0 && monoNowMs < until) sleepMs(1);
         _pool.sweepCancelled();
         _longPool.sweepCancelled();
     }
@@ -2845,10 +2863,11 @@ unittest
     import camunda.clock : TestClock;
     import std.conv : to;
     import std.format : format;
+    import core.atomic : atomicLoad, atomicStore;
     static final class Flag : RetryCancellation
     {
-        bool set;
-        override bool retryCancelled() { return set; }
+        shared bool set;
+        override bool retryCancelled() { return atomicLoad(set); }
     }
     foreach (cancelAt; [0, 1, 3])
     {
@@ -2876,9 +2895,9 @@ unittest
         lease.cancel = flag;
         t.registerJobLease("1", lease);
         int attempts;
-        afterAuthHook = (string path) { if (++attempts >= cancelAt && cancelAt > 0) flag.set = true; };
+        afterAuthHook = (string path) { if (++attempts >= cancelAt && cancelAt > 0) atomicStore(flag.set, true); };
         scope (exit) afterAuthHook = null;
-        flag.set = cancelAt == 0;
+        atomicStore(flag.set, cancelAt == 0);
         Exception err;
         try t.requestJson("POST", "/jobs/1/completion", JSONValue.emptyObject, null);
         catch (Exception e) err = e;
@@ -3548,4 +3567,57 @@ unittest
     assert(monoNowMs - start < 1_000);
     gate.put(1); // authentication returns
     assert(!ch.takeFor(r, 300), "ended twice, or dispatched after the sweep: " ~ r.error);
+}
+
+// #200: a request the preparation thread has claimed for dispatch but not
+// yet handed to its pool is in neither the auth tracking nor a pool queue;
+// `sweepCancelled` waits for that hand-off, so the cancelled request still
+// ends as not sent from the sweep, exactly once.
+unittest
+{
+    import camunda.safeio : sleepMs;
+    import core.atomic : atomicLoad, atomicStore;
+    static final class Flag : RetryCancellation
+    {
+        private shared bool on;
+        override bool retryCancelled() { return atomicLoad(on); }
+    }
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", ""));
+    scope (exit) t.close();
+    t.auth.tokenPerformOverride = (HttpRequest) {
+        HttpResponse r;
+        r.status = 200;
+        r.body_ = `{"access_token":"tok","expires_in":3600}`;
+        return r;
+    };
+    auto entered = Chan!int.make;
+    auto gate = Chan!int.make;
+    t.beforeDispatchHook = () {
+        entered.put(1);
+        int g;
+        gate.takeFor(g, 10_000);
+    };
+    auto cancel = new Flag;
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/activation", "{}", ChanSink.of(ch), 6, true, 0, long.max, cancel);
+    int v;
+    assert(entered.takeFor(v, 10_000), "the request was not claimed for dispatch");
+    atomicStore(cancel.on, true);
+    static void sweeper(ThreadSafe!Transport tt, Chan!int done) { tt.get.sweepCancelled(); done.put(1); }
+    auto done = Chan!int.make;
+    auto h = spawnBackground(&sweeper, t.threadSafe, done);
+    scope (exit) h.join(false);
+    sleepMs(100);
+    assert(!done.tryTake(v), "the sweep returned while the request was being handed to its pool");
+    gate.put(1); // the hand-off completes
+    assert(done.takeFor(v, 10_000), "the sweep did not return");
+    HttpResult r;
+    assert(ch.takeFor(r, 10) && r.tag == 6 && r.notSent, "not ended by the sweep: " ~ r.error);
+    assert(!ch.takeFor(r, 300), "ended twice: " ~ r.error);
 }

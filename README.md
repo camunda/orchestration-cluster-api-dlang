@@ -384,8 +384,10 @@ transport pool (the contract's `transportPool` machine, as in the Ada SDK).
 Long polls (job activation, process creation with `awaitCompletion`) go
 through a second pool of the same machine with its own cap
 (`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`, default 16), so they can never take the
-slots job completions need; a client opens at most the sum of the two caps
-in sockets for its calls. Over its cap a call waits in the SDK
+slots job completions need. The caps bound calls in flight and the cached
+connections (libcurl's `CURLMOPT_MAXCONNECTS`), not every open socket: an
+unfenced job fail/error command uses a fresh connection, so the open sockets
+can briefly exceed the sum of the two caps. Over its cap a call waits in the SDK
 (`CAMUNDA_SDK_HTTP_POOL_OVERFLOW=BLOCK`, up to
 `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`, its request timeout or its latest send
 time) or raises `BackpressureException` at once (`FAIL_FAST`), never in
@@ -655,7 +657,7 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `false` | `true` or `false`: whether `createProcessInstance` is resent (within the attempt budget) after an unknown outcome (a 5xx other than 503, a timeout or reset after sending). Off: it raises `OutcomeUnknownException` after one attempt. On: only 502, 504 and a timeout or reset after sending are resent; 500, 501 and 505 still raise it. A per-call override wins (see "Unknown outcomes"). |
 | `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `false` | `true` or `false`: whether an initiating call (`createProcessInstance`, `deployResources`, `publishMessage`, `broadcastSignal`) answered 429 or 503 is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: a 429 or 503 stops the call with no backoff and raises `BackpressureException` (or `OutcomeUnknownException` if an earlier `createProcessInstance` attempt had an unknown outcome). A per-call override wins (see "Backpressure on initiating calls"). |
 | `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` | `16` | Most requests a client has in flight at once (they run on its I/O thread), which bounds its connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` are admitted by a second pool (`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`), so they never hold back a job completion. It is the transport pool's admission cap: the pool opens at most this many keep-alive connections and reuses them. |
-| `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` | `16` | Most long polls (job activation, process creation with `awaitCompletion`) a client has in flight at once. They are admitted by their own transport pool, with the same overflow policy and wait, so they never take the slots of `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`. A client opens at most the sum of the two caps in sockets for its calls. |
+| `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` | `16` | Most long polls (job activation, process creation with `awaitCompletion`) a client has in flight at once. They are admitted by their own transport pool, with the same overflow policy and wait, so they never take the slots of `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`. The caps bound calls in flight and the cached connections (libcurl's `CURLMOPT_MAXCONNECTS`), not every open socket: an unfenced job fail/error command uses a fresh connection, so the open sockets can briefly exceed the sum of the two caps. |
 | `CAMUNDA_SDK_HTTP_POOL_OVERFLOW` | `BLOCK` | `BLOCK` or `FAIL_FAST`: what a call does when its pool is full (`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` calls, or `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` long polls, already in flight). `BLOCK` waits in the SDK for a free slot (up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`, its request timeout or its latest send time); an asynchronous call queues without blocking any thread. `FAIL_FAST` raises `BackpressureException` (status 0, nothing sent) at once. |
 | `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS` | `30000` | With `BLOCK`: how long a call waits for a free slot before it raises `BackpressureException`, in milliseconds (0 to 600000). |
 | `CAMUNDA_SDK_EVENTUAL_POLL_DEFAULT_MS` | `10000` | Default overall timeout for `eventual` polling, in milliseconds. |
