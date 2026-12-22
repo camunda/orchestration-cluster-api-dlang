@@ -1,3 +1,10 @@
+# [11.0.0-alpha.62](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.61...v11.0.0-alpha.62) (2026-12-22)
+
+
+### Bug Fixes
+
+* **transport:** admit every REST call through the transport pool kernel ([#200](https://github.com/camunda/orchestration-cluster-api-dlang/issues/200)) ([5f3b6c4](https://github.com/camunda/orchestration-cluster-api-dlang/commit/5f3b6c4c44f73d7f52ff1a361ead29995ad0324b)), closes [#199](https://github.com/camunda/orchestration-cluster-api-dlang/issues/199) [#199](https://github.com/camunda/orchestration-cluster-api-dlang/issues/199) [#199](https://github.com/camunda/orchestration-cluster-api-dlang/issues/199)
+
 # [11.0.0-alpha.61](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.60...v11.0.0-alpha.61) (2026-12-22)
 
 
