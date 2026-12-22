@@ -726,58 +726,87 @@ final class AdmissionPool
         }
     }
 
-    /// Submit the admitted calls, deliver the failed ones.
+    /// Submit the admitted calls; end the failed ones.
     /// `hooks`: whether this thread may call `retryCancelled` hooks (not
-    /// on the engine's I/O thread, see `release`).
-    private void run(Action[] actions, bool hooks = true, bool mayFetch = false)
+    /// on the engine's I/O thread, see `release`). `onReaper`: this is the
+    /// reaper thread.
+    ///
+    /// One rule for every call taken off the queue (#200): it gets exactly
+    /// one terminal result, delivered by the reaper with no lock held, and
+    /// its slot (when admitted) is released exactly once. Off the reaper a
+    /// failure releases the slot at once, then goes to the reaper as an
+    /// unadmitted action carrying its result: a sink is caller code and may
+    /// wait for a lock the submitting (or I/O) thread holds.
+    private void run(Action[] actions, bool hooks = true, bool onReaper = false)
     {
         Action[] deferred;
         scope (exit) if (deferred.length) defer(deferred);
         foreach (ref a; actions)
         {
             // On the engine's I/O thread (`hooks` false, from `release`),
-            // run no caller code: a failure of another queued call (its
-            // deadline passed) is delivered by the reaper, after the
-            // completed call's own result (#200); an admitted call whose
-            // cancellation must be rechecked is sent by the reaper. Both
-            // stay counted as being handed over.
-            if (!hooks && (!a.admitted || a.w.cancel !is null))
+            // run no caller code: an admitted call whose cancellation must
+            // be rechecked is sent by the reaper.
+            if (!onReaper && (!a.admitted || (!hooks && a.w.cancel !is null)))
             {
                 deferred ~= a;
                 continue;
             }
             // The auth headers are read again after admission (a token may
-            // have expired in the queue). Only the reaper (`mayFetch`) may
-            // wait for a token fetch; elsewhere a call whose token must be
-            // fetched goes to the reaper, still counted as being handed over.
+            // have expired in the queue). Only the reaper may wait for a
+            // token fetch; elsewhere a call whose token must be fetched goes
+            // to the reaper, still counted as being handed over.
             string[string] fresh;
             Exception authError;
             if (a.admitted && _auth !is null)
             {
                 bool ready;
-                try ready = _auth.admittedHeaders(fresh, mayFetch);
+                try ready = _auth.admittedHeaders(fresh, false);
                 catch (Exception e)
                 {
                     ready = true;
                     authError = e;
                 }
-                if (!ready)
+                if (!ready && !onReaper)
                 {
                     deferred ~= a;
                     continue;
                 }
+                if (!ready)
+                {
+                    // A call cancelled while it waited for its slot is not
+                    // held up by a token fetch.
+                    long ignored;
+                    auto late = preSendNow(ignored, a.w.startMs, a.w.budgetMs, a.w.req.sendBeforeMonoMs, a.w.cancel);
+                    if (!late.error.length)
+                    {
+                        try _auth.admittedHeaders(fresh, true);
+                        catch (Exception e) authError = e;
+                    }
+                }
             }
-            scope (exit) _qlock.run({ _handing--; });
-            if (authError !is null)
+            // Ends the call: releases its slot (once, when admitted), then
+            // delivers `r` here on the reaper or hands it to the reaper.
+            bool handed = true;
+            scope (exit) if (handed) _qlock.run({ _handing--; });
+            void end(HttpResult r)
             {
-                auto f = _auth.authFailure(authError, a.w.tag);
-                release(a.slot, f);
-                deliverQuietly(a.w, f);
-                continue;
+                if (a.admitted) release(a.slot, r);
+                if (onReaper)
+                {
+                    deliverQuietly(a.w, r);
+                    return;
+                }
+                handed = false; // still counted until the reaper delivers it
+                deferred ~= Action(a.w, false, PoolSlot.init, r);
             }
             if (!a.admitted)
             {
                 deliverQuietly(a.w, a.failure);
+                continue;
+            }
+            if (authError !is null)
+            {
+                end(_auth.authFailure(authError, a.w.tag));
                 continue;
             }
             // Recheck the original deadlines and cancellation now: earlier
@@ -786,8 +815,7 @@ final class AdmissionPool
             auto late = preSendNow(now, a.w.startMs, a.w.budgetMs, a.w.req.sendBeforeMonoMs, hooks ? a.w.cancel : null);
             if (late.error.length)
             {
-                release(a.slot, late);
-                deliverQuietly(a.w, late);
+                end(late);
                 continue;
             }
             // `close` may have begun while the hook ran: never hand a call
@@ -796,9 +824,7 @@ final class AdmissionPool
             // hand-offs, so a call that loses to `close` ends as not sent.
             if (!beginHandOff())
             {
-                auto c = closedResult();
-                release(a.slot, c);
-                deliverQuietly(a.w, c);
+                end(closedResult());
                 continue;
             }
             auto req = a.w.req.toRequest;
@@ -806,22 +832,23 @@ final class AdmissionPool
             if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, now - a.w.startMs);
             version (unittest) if (_onHandOff !is null) _onHandOff(req);
             auto sink = PoolSink.of(threadSafe, a.slot, a.w.sink);
-            scope (exit) endHandOff();
-            try _engine.submit(req, sink, a.w.tag);
-            catch (Exception e)
+            HttpResult refused;
             {
-                HttpResult r;
-                r.error = e.msg;
-                r.configError = true;
-                release(a.slot, r);
-                deliverQuietly(a.w, r);
+                scope (exit) endHandOff();
+                try _engine.submit(req, sink, a.w.tag);
+                catch (Exception e)
+                {
+                    refused.error = e.msg;
+                    refused.configError = true;
+                }
             }
+            if (refused.error.length) end(refused);
         }
     }
 
-    /// Hand admitted calls whose cancellation must be rechecked to the
-    /// reaper (see `run`), starting one if needed. On a closed pool they
-    /// end at once: slot released, delivered as closed (not sent).
+    /// Hand calls to the reaper (see `run`), starting one if needed. On a
+    /// closed pool (no reaper will run) they end on this thread, with no
+    /// lock held: an admitted one's slot released, delivered as closed.
     private void defer(Action[] deferred)
     {
         import core.atomic : atomicStore;
@@ -839,24 +866,47 @@ final class AdmissionPool
         });
         if (closed)
         {
-            foreach (ref a; deferred)
-            {
-                scope (exit) _qlock.run({ _handing--; });
-                auto r = closedResult();
-                release(a.slot, r);
-                deliverQuietly(a.w, r);
-            }
+            endAll(deferred, closedResult());
             return;
         }
         pool.update((ref TransportPoolState p) {}); // wake the reaper
         if (startReaper) spawnReaper();
     }
 
+    /// End calls no reaper will hand on, on this thread with no lock held:
+    /// an admitted one gets `r` and its slot back; an unadmitted one keeps
+    /// the result it already carries (its slot, if any, is already back).
+    private void endAll(Action[] actions, HttpResult r)
+    {
+        foreach (ref a; actions)
+        {
+            scope (exit) _qlock.run({ _handing--; });
+            if (a.admitted)
+            {
+                release(a.slot, r);
+                deliverQuietly(a.w, r);
+            }
+            else deliverQuietly(a.w, a.failure.error.length ? a.failure : r);
+        }
+    }
+
+    /// Hand `r`, the terminal result of a call that never reached this
+    /// pool's queue (e.g. cancelled while it waited for its auth headers),
+    /// to the reaper for delivery to `sink`. `sweepCancelled` waits for it.
+    void post(ThreadSafe!HttpSink sink, long tag, HttpResult r)
+    {
+        Waiter w;
+        w.sink = sink;
+        w.tag = tag;
+        _qlock.run({ _handing++; });
+        defer([Action(w, false, PoolSlot.init, r)]);
+    }
+
     /// The reaper thread could not start: nothing would expire, recheck or
     /// send what is queued, so end it all now. Clears `_reaping` and
     /// detaches the waiters and deferred calls under `_qlock` (so no later
-    /// release can still admit them), then releases the deferred calls'
-    /// slots and delivers one failure per call outside the locks.
+    /// release can still admit them), then ends them outside every lock:
+    /// one result per call, a slot released only for an admitted one.
     private void reaperFailed(string why)
     {
         Waiter[] ended;
@@ -871,12 +921,7 @@ final class AdmissionPool
         HttpResult r;
         r.error = why;
         r.configError = true;
-        foreach (ref a; deferred)
-        {
-            scope (exit) _qlock.run({ _handing--; });
-            release(a.slot, r);
-            deliverQuietly(a.w, r);
-        }
+        endAll(deferred, r);
         foreach (ref w; ended) deliverQuietly(w, r);
     }
 
@@ -904,6 +949,9 @@ final class AdmissionPool
     private Action[] _deferred;
     private AdmissionAuth _auth;
     version (unittest) private void delegate(const ref HttpRequest) @safe _onHandOff;
+    /// Test hooks: never start the reaper (it counts as running), or fail
+    /// its start.
+    version (unittest) private bool _holdReaper, _failSpawn;
 
     private static HttpResult closedResult()
     {
@@ -922,6 +970,10 @@ final class AdmissionPool
 
     private void spawnReaper()
     {
+        // Ended outside `_threadLock` (see `run`): a sink may wait for a
+        // lock held by a thread in `close`, which takes `_threadLock`.
+        string failed;
+        scope (exit) if (failed.length) reaperFailed(failed);
         _threadLock.run({
             // `close` may have run since `submit` decided to start a reaper:
             // never start one, or register an exit hook, on a closed pool.
@@ -931,10 +983,15 @@ final class AdmissionPool
             // The last reaper gave up under `_qlock` and takes no lock after
             // that, so this only waits for it to return.
             _reaper.join(false);
-            try _reaper = spawnBackground(&reapLoop, threadSafe);
+            version (unittest) if (_holdReaper) return; // stays "reaping", no thread
+            try
+            {
+                version (unittest) if (_failSpawn) throw new Exception("injected reaper start failure");
+                _reaper = spawnBackground(&reapLoop, threadSafe);
+            }
             catch (Exception e)
             {
-                reaperFailed(e.msg);
+                failed = e.msg.length ? e.msg : "could not start the pool reaper";
                 return;
             }
             if (_exitStop == 0)
@@ -1049,22 +1106,31 @@ final class AdmissionPool
     /// only once the reaper has stopped.
     void close()
     {
-        _closeLock.run({ closeLocked(); });
-    }
-
-    private void closeLocked()
-    {
         import core.atomic : atomicStore;
+        // Detach every queued and deferred call under `_qlock`, so nothing
+        // admits, sends or delivers them again; end them here, before
+        // `_closeLock`, with no lock held (a sink may wait for a lock a
+        // concurrent closer holds). One result each; only an admitted
+        // call's slot is released.
         Waiter[] ended;
+        Action[] deferred;
         _qlock.run({
             _closed = true;
             atomicStore(_closing, true);
             ended = _waiters;
             _waiters = null;
+            deferred = _deferred;
+            _deferred = null;
             atomicStore(_wake, true);
         });
         pool.update((ref TransportPoolState p) {}); // wake the reaper
+        endAll(deferred, closedResult());
         foreach (ref w; ended) deliverQuietly(w, closedResult());
+        _closeLock.run({ closeLocked(); });
+    }
+
+    private void closeLocked()
+    {
         // A hand-off that won against `close` finishes before `close`
         // returns, so the engine is closed only after it has the call.
         import camunda.safeio : sleepMs;
@@ -1914,4 +1980,112 @@ unittest
     sent.take(v);
     assert(v == "Bearer new", "the synchronous call kept its expired token: " ~ v);
     assert(atomicLoad(auth.fetches) == 2);
+}
+
+// #200: whatever the queue does, every call gets exactly one result, from
+// the reaper with no lock held, and its slot back exactly once.
+version (unittest) private bool tlsSubmitting; // the test thread is in `submit`
+
+version (unittest) private final class OnThread : HttpSink
+{
+    Chan!HttpResult ch;
+    private shared bool inSubmit;
+    this(Chan!HttpResult ch) { this.ch = ch; }
+    override void deliver(HttpResult r)
+    {
+        import core.atomic : atomicStore;
+        if (tlsSubmitting) atomicStore(inSubmit, true);
+        ch.put(r);
+    }
+    bool deliveredInSubmit() { import core.atomic : atomicLoad; return atomicLoad(inSubmit); }
+}
+
+version (unittest) private HttpRequest discard(long sendBeforeIn = 0)
+{
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 10_000;
+    if (sendBeforeIn > 0) a.sendBeforeMonoMs = monoNowMs + sendBeforeIn;
+    return a;
+}
+
+// `submit` never delivers another call's result on the submitting thread
+// (its step may expire that call): the reaper does.
+unittest
+{
+    import camunda.safeio : sleepMs;
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "10000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    const held = pool.admit();
+    pool._holdReaper = true;
+    auto ch = Chan!HttpResult.make;
+    auto other = new OnThread(ch);
+    auto a = discard(10);
+    pool.submit(a, ThreadSafe!HttpSink.assumeThreadSafe(other), 1); // a channel is thread-safe
+    sleepMs(30); // its latest send time passes while no reaper runs
+    auto b = discard();
+    tlsSubmitting = true;
+    pool.submit(b, ThreadSafe!HttpSink.assumeThreadSafe(new OnThread(Chan!HttpResult.make)), 2);
+    tlsSubmitting = false;
+    pool.close(); // no reaper ran: close ends what it would have delivered
+    HttpResult r;
+    assert(ch.takeFor(r, 2_000) && r.tag == 1 && r.notSent, "the expired call got no result");
+    assert(!other.deliveredInSubmit, "another call's result was delivered inside submit");
+    HttpResult none;
+    pool.release(held, none);
+    assert(pool.snapshot.inFlight == 0);
+}
+
+// A failed reaper start ends the deferred calls, releasing only the slots
+// of admitted ones: an expired waiter never held one.
+unittest
+{
+    import camunda.safeio : sleepMs;
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "10000"]);
+    auto pool = new AdmissionPool(engine, 2, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    const held1 = pool.admit();
+    const held2 = pool.admit();
+    pool._holdReaper = true;
+    auto ch = Chan!HttpResult.make;
+    auto a = discard(10);
+    pool.submit(a, ThreadSafe!HttpSink.assumeThreadSafe(new OnThread(ch)), 1); // a channel is thread-safe
+    sleepMs(30);
+    pool._qlock.run({ pool._reaping = false; });
+    pool._holdReaper = false;
+    pool._failSpawn = true;
+    HttpResult none;
+    pool.release(held1, none); // expires the waiter, defers it, the reaper fails to start
+    HttpResult r;
+    assert(ch.takeFor(r, 2_000) && r.tag == 1, "the expired call got no result");
+    import std.conv : to;
+    assert(pool.snapshot.inFlight == 1, "live transfers undercounted: " ~ pool.snapshot.inFlight.to!string);
+    pool.release(held2, none);
+}
+
+// `close` ends deferred calls (an admitted one waiting for the reaper's
+// cancellation recheck) and returns their slots, instead of stranding them.
+unittest
+{
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "10000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    const held = pool.admit();
+    pool._holdReaper = true;
+    auto ch = Chan!HttpResult.make;
+    auto a = discard();
+    pool.submit(a, ThreadSafe!HttpSink.assumeThreadSafe(new OnThread(ch)), 1, new FlagCancel); // a channel is thread-safe
+    HttpResult none;
+    pool.release(held, none); // admits it; its recheck is deferred to the (held) reaper
+    assert(pool._qlock.run({ return pool._deferred.length; }) == 1);
+    pool.close();
+    HttpResult r;
+    assert(ch.takeFor(r, 2_000) && r.tag == 1 && r.error == engineClosedError, "a deferred call was stranded");
+    assert(pool.snapshot.inFlight == 0, "a deferred call's slot was never returned");
 }

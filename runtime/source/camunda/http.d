@@ -703,6 +703,9 @@ final class HttpEngine
 {
     private Lock lock;
     private Lock closeLock;
+    /// Test hook, under `lock` right before the I/O thread starts: true
+    /// fails the start.
+    version (unittest) private bool delegate() @safe _failSpawn;
     /// Set by `close`: no request is accepted, the threads exit.
     private bool closed;
     private Chan!Submission queue;
@@ -923,43 +926,59 @@ final class HttpEngine
         /// claimed the start.
         private void startIoThread(long ownId)
         {
+            // Results are delivered only after `closeLock` is released: a
+            // sink is caller code and may wait for a lock held by a thread
+            // in `close`, which waits for `closeLock` (#200).
+            Submission[] ended;
+            HttpResult[] results;
+            Exception failure;
+            scope (exit)
+                foreach (i, ref q; ended) deliverQuietly(q, results[i]);
             closeLock.run({
                 auto retired = lock.run({ auto h = io; io = JoinHandle.init; return h; });
                 retired.join(false);
-                Submission[] orphans;
-                Exception failure;
                 const spawned = lock.run({
                     if (closed) return false;
                     import camunda.curlio : ioLoop;
-                    try io = spawnBackground(&ioLoop, threadSafe);
+                    try
+                    {
+                        version (unittest)
+                            if (_failSpawn !is null && _failSpawn()) throw new Exception("injected thread start failure");
+                        io = spawnBackground(&ioLoop, threadSafe);
+                    }
                     catch (Exception e)
                     {
                         // No thread owns the queue: take back everything
                         // queued for this start (#199). The caller's own
                         // submission fails by the exception `submit`
-                        // rethrows; every other one gets a not-sent result
-                        // here, so each is ended exactly once and a later
-                        // start never sends one whose slot was released.
+                        // rethrows; every other one gets a not-sent result,
+                        // so each is ended exactly once and a later start
+                        // never sends one whose slot was released.
                         failure = e;
                         running = false;
                         Submission q;
-                        while (queue.tryTake(q)) if (q.id != ownId) orphans ~= q;
+                        while (queue.tryTake(q))
+                            if (q.id != ownId)
+                            {
+                                ended ~= q;
+                                results ~= startFailedResult(q, e.msg);
+                            }
                         return false;
                     }
                     stopThreadsAtExit();
                     return true;
                 });
-                if (failure !is null)
-                {
-                    foreach (ref q; orphans) deliverQuietly(q, startFailedResult(q, failure.msg));
-                    throw failure;
-                }
-                if (spawned) return;
+                if (spawned || failure !is null) return;
                 // `close` ran first (it drains under `closeLock` too) or is
                 // waiting for us: end anything queued meanwhile.
                 Submission q;
-                while (queue.tryTake(q)) deliverQuietly(q, closedResult(q));
+                while (queue.tryTake(q))
+                {
+                    ended ~= q;
+                    results ~= closedResult(q);
+                }
             });
+            if (failure !is null) throw failure;
         }
     }
 
@@ -974,6 +993,12 @@ final class HttpEngine
     /// call also waits for the threads.
     void close()
     {
+        // Ended requests are delivered after `closeLock` is released (see
+        // `startIoThread`).
+        Submission[] ended;
+        HttpResult[] results;
+        scope (exit)
+            foreach (i, ref q; ended) deliverQuietly(q, results[i]);
         closeLock.run({
             // Take the registration and mark closed together, so no thread
             // started after this point can register a new one. Cancel it
@@ -1000,8 +1025,17 @@ final class HttpEngine
                 // A request no thread took (they all exited): end it.
                 Submission s;
                 while (queue.tryTake(s))
-                    if (s.id != stopSignal && lock.run({ return live.remove(s.id); })) deliverQuietly(s, closedResult(s));
-                while (pollQueue.tryTake(s)) if (s.id != stopSignal) deliverQuietly(s, closedResult(s));
+                    if (s.id != stopSignal && lock.run({ return live.remove(s.id); }))
+                    {
+                        ended ~= s;
+                        results ~= closedResult(s);
+                    }
+                while (pollQueue.tryTake(s))
+                    if (s.id != stopSignal)
+                    {
+                        ended ~= s;
+                        results ~= closedResult(s);
+                    }
             }
             else
             {
@@ -1020,7 +1054,11 @@ final class HttpEngine
                 // Nothing is queued without a running I/O thread, but end
                 // anything left rather than drop it silently.
                 Submission s;
-                while (queue.tryTake(s)) deliverQuietly(s, closedResult(s));
+                while (queue.tryTake(s))
+                {
+                    ended ~= s;
+                    results ~= closedResult(s);
+                }
             }
         });
     }
@@ -2071,4 +2109,52 @@ unittest
     assert(r.tag == 3 && r.configError && !r.notSent && r.neverSent);
     auto e = collectException!CamundaException(r.get());
     assert(e !is null && cast(SendDeadlineException) e is null, e is null ? "none" : e.msg);
+}
+
+version (Windows) {} else
+@("a failed I/O thread start ends the other queued requests outside closeLock (#200)")
+unittest
+{
+    import camunda.safeio : spawn;
+    // The orphan's sink waits for a concurrent `close`; it must be able to
+    // finish, so the orphan is delivered with `closeLock` released.
+    static final class WaitsForClose : HttpSink
+    {
+        ThreadSafe!HttpEngine engine;
+        Chan!bool closed;
+        Chan!HttpResult got;
+        this(ThreadSafe!HttpEngine e, Chan!bool c, Chan!HttpResult g) { engine = e; closed = c; got = g; }
+        static void closer(ThreadSafe!HttpEngine e, Chan!bool c) { e.get.close(); c.put(true); }
+        override void deliver(HttpResult r)
+        {
+            spawn(&closer, engine, closed);
+            bool done;
+            const finished = closed.takeFor(done, 2_000) && done;
+            if (finished) got.put(r);
+            else got.put(HttpResult.init); // tag 0: delivered under closeLock
+        }
+    }
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto closed = Chan!bool.make;
+    auto got = Chan!HttpResult.make;
+    // A channel is thread-safe, and the engine locks its own state.
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(
+        new WaitsForClose(engine.threadSafe, closed, got));
+    engine._failSpawn = () @safe {
+        Submission orphan;
+        orphan.sink = sink;
+        orphan.tag = 7;
+        orphan.id = -1;
+        engine.queue.put(orphan);
+        return true;
+    };
+    HttpRequest req;
+    req.method = "GET";
+    req.url = "http://127.0.0.1:9/";
+    import std.exception : collectException;
+    assert(collectException(engine.submit(req, ChanSink.of(Chan!HttpResult.make), 1)) !is null);
+    HttpResult r;
+    assert(got.takeFor(r, 10_000), "orphan not ended");
+    assert(r.tag == 7 && r.configError, "the orphan was delivered under closeLock");
 }

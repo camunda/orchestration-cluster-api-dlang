@@ -116,6 +116,9 @@ final class Transport
     private Lock _prepLock;
     private Chan!Prepared _prep;
     private bool _prepRunning;
+    /// Requests queued for the preparation thread and not yet dispatched
+    /// or ended (under `_prepLock`), so `sweepCancelled` reaches them.
+    private Prepared[] _awaitingAuth;
     private bool _closed;
     // The preparation thread (running, or the last one); joined by the next
     // start and by `close`.
@@ -674,6 +677,7 @@ final class Transport
         }
         const refused = _prepLock.run({
             if (_closed) return true;
+            _awaitingAuth ~= p;
             _prep.put(p);
             if (!_prepRunning)
             {
@@ -736,7 +740,28 @@ final class Transport
             scope (exit) cancelStopAtExit(exitStop);
             h.join(false);
             Prepared p;
-            while (_prep.tryTake(p)) if (p.method.length) refuse(p);
+            while (_prep.tryTake(p)) if (p.method.length && settle(p)) refuse(p);
+        });
+    }
+
+    /// Claim `p` for its one terminal outcome (dispatch or a result) and
+    /// stop tracking it; false when another thread already ended it.
+    private bool settle(ref Prepared p)
+    {
+        // True exactly once, so a request swept while it waits for its auth
+        // headers is never dispatched or delivered again when
+        // authentication returns (#200).
+        auto ref_ = p.cancel.get;
+        return _prepLock.run({
+            foreach (i, ref q; _awaitingAuth)
+                if (q.cancel.get is ref_)
+                {
+                    _awaitingAuth = _awaitingAuth[0 .. i] ~ _awaitingAuth[i + 1 .. $];
+                    break;
+                }
+            if (ref_.ended) return false;
+            ref_.ended = true;
+            return true;
         });
     }
 
@@ -809,10 +834,23 @@ final class Transport
             if (exit)
             {
                 // Closing: `close` ends what is still queued.
-                if (got && p.method.length) refuse(p);
+                if (got && p.method.length && t.settle(p)) refuse(p);
                 return;
             }
-            try t.dispatch(p, t._auth.headers());
+            string[string] headers;
+            Exception failure;
+            try headers = t._auth.headers();
+            catch (Exception e) failure = e;
+            // `sweepCancelled` may have ended it while it waited.
+            if (!t.settle(p)) continue;
+            if (failure !is null)
+            {
+                auto r = authFailureResult(failure, p.tag);
+                try p.sink.get.deliver(r);
+                catch (Exception) {}
+                continue;
+            }
+            try t.dispatch(p, headers);
             catch (Exception e)
             {
                 auto r = authFailureResult(e, p.tag);
@@ -889,6 +927,25 @@ final class Transport
     /// deadline, so a command still queued counts as not applied.
     void sweepCancelled()
     {
+        // Requests still waiting for their auth headers (queued, or the one
+        // blocked on a token fetch) are ended here as never sent; their
+        // results go through the pool's reaper like every other terminal
+        // result, and the pool sweeps below wait for that delivery.
+        Prepared[] waiting = _prepLock.run({ return _awaitingAuth.dup; });
+        foreach (ref p; waiting)
+        {
+            auto c = p.cancel.get.get;
+            if (c is null) continue;
+            bool cancelled;
+            try cancelled = c.retryCancelled();
+            catch (Exception) cancelled = true;
+            if (!cancelled || !settle(p)) continue;
+            HttpResult r;
+            r.tag = p.tag;
+            r.notSent = true;
+            r.error = "not sent: the call was cancelled while waiting for its auth headers";
+            (p.longPoll ? _longPool : _pool).post(p.sink, p.tag, r);
+        }
         _pool.sweepCancelled();
         _longPool.sweepCancelled();
     }
@@ -963,6 +1020,9 @@ private struct Prepared
 private final class CancelRef
 {
     private RetryCancellation c;
+    /// Set once the request is dispatched or ended (under the transport's
+    /// `_prepLock`, see `Transport.settle`).
+    private bool ended;
     this(RetryCancellation c) { this.c = c; }
     RetryCancellation get() { return c; }
 }
@@ -3442,4 +3502,50 @@ unittest
     assert(e !is null, "a create dropped after sending did not end as outcome unknown");
     assert(e.attempts == 1, e.attempts.to!string ~ " attempts");
     assert(n == 1, "the dropped create was sent " ~ n.to!string ~ " times");
+}
+
+// #200: a request waiting for its OAuth headers (here blocked on the token
+// fetch) is ended by `sweepCancelled` as never sent, exactly once, and is
+// not dispatched when authentication returns.
+unittest
+{
+    import camunda.safeio : monoNowMs;
+    import core.atomic : atomicLoad, atomicStore;
+    static final class Flag : RetryCancellation
+    {
+        private shared bool on;
+        override bool retryCancelled() { return atomicLoad(on); }
+    }
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", ""));
+    scope (exit) t.close();
+    auto started = Chan!int.make;
+    auto gate = Chan!int.make;
+    t.auth.tokenPerformOverride = (HttpRequest) @safe {
+        started.put(1);
+        int v;
+        gate.takeFor(v, 10_000);
+        HttpResponse r;
+        r.status = 200;
+        r.body_ = `{"access_token":"tok","expires_in":3600}`;
+        return r;
+    };
+    auto cancel = new Flag;
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/activation", "{}", ChanSink.of(ch), 5, true, 0, long.max, cancel);
+    int v;
+    assert(started.takeFor(v, 10_000), "the token fetch did not start");
+    atomicStore(cancel.on, true);
+    const start = monoNowMs;
+    t.sweepCancelled();
+    HttpResult r;
+    assert(ch.takeFor(r, 10) && r.tag == 5 && r.notSent, "not ended by the sweep: " ~ r.error);
+    assert(monoNowMs - start < 1_000);
+    gate.put(1); // authentication returns
+    assert(!ch.takeFor(r, 300), "ended twice, or dispatched after the sweep: " ~ r.error);
 }
