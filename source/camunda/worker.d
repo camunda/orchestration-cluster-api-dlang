@@ -1008,6 +1008,16 @@ final class JobWorker
             }
             assert(p.settle.isFinal, "a job command left its settle kernel open");
         }
+        // The latest send time of `p`'s next attempt. A retry after a local
+        // pool rejection is bounded by the lease whatever the wire-attempt
+        // count: a late dispatch must not send it after the lease expired.
+        long sendBeforeFor(const ref Pending p)
+        {
+            long b = p.attempts > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
+                p.unknownSeen, commandRetry, p.deadlineMs) : long.max;
+            if (p.poolRejections > 0 && p.deadlineMs != long.max && p.deadlineMs < b) b = p.deadlineMs;
+            return b;
+        }
         void send(long tag, Pending p)
         {
             p.attempts++;
@@ -1019,9 +1029,22 @@ final class JobWorker
             {
                 version (unittest) if (failSubmitFromAttempt > 0 && p.attempts >= failSubmitFromAttempt)
                     throw new CamundaException("the HTTP engine is closed");
+                version (unittest) if (poolRejectSubmits > 0)
+                {
+                    // As a full FAIL_FAST transport pool would: nothing sent.
+                    poolRejectSubmits--;
+                    HttpResult r;
+                    r.tag = tag;
+                    r.poolRejected = true;
+                    r.error = "transport pool full (test)";
+                    Event ev;
+                    ev.kind = Event.Kind.http;
+                    ev.http = r;
+                    events.put(ev);
+                    return;
+                }
                 transport.submitJson("POST", p.command.path, p.command.body_, sink, tag,
-                    false, 0, p.attempts > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
-                        p.unknownSeen, commandRetry, p.deadlineMs) : long.max,
+                    false, 0, sendBeforeFor(p),
                     retryCancel); // every attempt: one queued past the shutdown cutoff is never sent
             }
             catch (Exception e)
@@ -1267,8 +1290,32 @@ final class JobWorker
                     transport.recordOutcome(null);
                     settleCommand(pending, SettleEvent.send, SettleEvent.ackOk);
                 }
-                catch (Exception e)
+                catch (Exception caught)
                 {
+                    Exception e = caught;
+                    // A pool retry that could not go out before the lease
+                    // deadline was never sent: report the rejection.
+                    if (cast(SendDeadlineException) e && pending.poolRejections > 0 && pending.attempts == 1)
+                        e = new PoolRejectedException("transport pool full: the lease deadline passed before the retry could be sent");
+                    if (cast(PoolRejectedException) e)
+                    {
+                        // Rejected locally by a full transport pool: never
+                        // sent, so not a wire attempt. Retry while it would
+                        // go out before the lease deadline
+                        // (transport.pool-rejected-command).
+                        import camunda.contract : PoolCallKind, RetryAction, poolRejectionStep;
+                        const now = clock.nowMs;
+                        const dl = pending.deadlineMs == long.max || pending.deadlineMs < 0 ? 0 : pending.deadlineMs;
+                        const d = poolRejectionStep(PoolCallKind.jobCommand, ++pending.poolRejections,
+                            now < 0 ? 0 : now, dl, retry.baseDelayMs, retry.maxDelayMs);
+                        if (d.action == RetryAction.retry)
+                        {
+                            pending.attempts--;
+                            pending.dueMs = now + d.delayMs;
+                            retrying[ev.http.tag] = pending;
+                            return;
+                        }
+                    }
                     // The job-command retry rule (#84): see
                     // `shouldRetryJobCommand`. This is the only retry loop
                     // for them: the submit path does not retry.
@@ -1622,6 +1669,7 @@ private struct Command
 /// does) from this attempt on. Thread-local: set on the thread that runs
 /// the worker.
 version (unittest) private uint failSubmitFromAttempt;
+version (unittest) private uint poolRejectSubmits; // reject this many submits as a full pool
 
 /// The job command a `JobAction.Kind` sends (`leave` sends none).
 private JobCommandKind commandKind(JobAction.Kind kind)
@@ -1651,6 +1699,7 @@ private struct Pending
     long dueMs; // when retrying: when to send it again
     long deadlineMs = long.max; // the job's deadline (monotonic), long.max if unknown
     bool unknownSeen; // an attempt's outcome was unknown
+    long poolRejections; // local transport pool rejections (nothing sent)
     // The command's settle lifecycle: frees the slot and counts completion.
     CommandSettle settle = CommandSettle.make(SettleTransport.rest);
 }
@@ -3351,6 +3400,25 @@ unittest
     assert(logLinesWith("completeJob outcome unknown after 1 attempt(s)") == 1, format("%s", jobCommandLogLines));
     assert(logLinesWith("the HTTP engine is closed") == 1, format("%s", jobCommandLogLines));
     assert(logLinesWith("WARN") == 1, format("%s", jobCommandLogLines));
+}
+
+// transport.pool-rejected-command: a worker-returned command the full
+// transport pool rejects locally (nothing sent) is retried while the lease
+// allows, and the rejections do not count as wire attempts.
+unittest
+{
+    import std.format : format;
+    poolRejectSubmits = 2;
+    scope (exit) poolRejectSubmits = 0;
+    WorkerStats s;
+    auto summary = scriptedCommandRun([], 1, Act.complete, plainJob, s, [
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS": "1",
+        "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "5",
+        "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS": "5",
+    ]);
+    assert(summary == "1 0 0", summary);
+    assert(s.completed == 1 && s.actionFailures == 0 && s.outcomeUnknown == 0, format("%s", s));
+    assert(poolRejectSubmits == 0);
 }
 
 // #84: retries exhausted give no failJob and exactly one warn log.

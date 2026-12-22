@@ -472,6 +472,7 @@ final class Transport
         uint attempt;
         bool unknownSeen; // an earlier attempt's outcome was unknown
         long poolRejections; // local transport pool rejections (nothing sent)
+        PoolRejectedException lastRejection; // reported if a pool retry cannot go out in time
         Exception last;
         for (;;)
         {
@@ -498,9 +499,14 @@ final class Transport
             // The lease bound again, enforced at the last moment before
             // the bytes go out: authentication and the wait for a
             // connection may take longer than the check above allowed for.
-            const sendBefore = attempt > 1
+            long sendBefore = attempt > 1
                 ? jobCommandSendBeforeMs(kind, fenced, unknownSeen, commandRetry, deadline)
                 : long.max;
+            // A retry after a local pool rejection is bounded by the lease
+            // whatever the wire-attempt count: a slow sleep or slow
+            // authentication must not send it after the lease expired.
+            if (poolRejections > 0 && deadline != long.max && deadline < sendBefore)
+                sendBefore = deadline;
             // Every attempt, the first included, carries the cancellation
             // into pool admission: it may wait for a slot past the worker's
             // shutdown deadline, when no worker reads its result.
@@ -529,6 +535,7 @@ final class Transport
                     noteJobCommandFailure(last, key, unknownSeen);
                     throw last;
                 }
+                lastRejection = e;
                 _clock.sleep(d.delayMs);
                 continue;
             }
@@ -551,6 +558,14 @@ final class Transport
             catch (SendDeadlineException e)
             {
                 // Not sent: the outcome stays what the earlier attempt left.
+                if (last is null)
+                {
+                    // Only pool rejections so far: the lease bound passed
+                    // before the pool retry could go out. Nothing was sent.
+                    Exception first = lastRejection !is null ? lastRejection : e;
+                    noteJobCommandFailure(first, key, false);
+                    throw first;
+                }
                 import camunda.retry : sendHookMissingReason;
                 const hookReason = sendHookMissingReason(e);
                 jobCommandLog(_config.logLevel, LogLevel.warn, hookReason is null
@@ -3950,7 +3965,7 @@ unittest
     import std.conv : to;
     import std.exception : collectException;
     import std.format : format;
-    foreach (scenario; ["admitted", "deadline", "ordinary"])
+    foreach (scenario; ["admitted", "deadline", "ordinary", "late"])
     {
         auto port = Chan!int.make;
         auto count = Chan!int.make;
@@ -3980,6 +3995,12 @@ unittest
         int tries;
         afterAuthHook = (string) {
             if (++tries == 3 && scenario == "admitted") t._pool.holdSlotForTest(false);
+            // Slow authentication carries the pool retry past the lease.
+            if (tries == 2 && scenario == "late")
+            {
+                t._pool.holdSlotForTest(false);
+                clock.advance(1_000);
+            }
         };
         scope (exit) afterAuthHook = null;
         Exception err;
@@ -4006,6 +4027,13 @@ unittest
             assert(isJobCommandFailureFor(err, "1"));
             assert(tries == 4 && sent == 0, format("%s tries, %s sent", tries, sent));
             assert(clock.nowMs == 10_700, clock.nowMs.to!string);
+            break;
+        case "late":
+            // The retry is not sent after the lease deadline; the
+            // rejection is what is reported.
+            assert(cast(PoolRejectedException) err !is null, err is null ? "no error" : err.msg);
+            assert(isJobCommandFailureFor(err, "1"));
+            assert(tries == 2 && sent == 0, format("%s tries, %s sent", tries, sent));
             break;
         case "ordinary":
             assert(cast(PoolRejectedException) err !is null, err is null ? "no error" : err.msg);
