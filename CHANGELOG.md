@@ -1,3 +1,17 @@
+# [11.0.0-alpha.61](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.60...v11.0.0-alpha.61) (2026-12-22)
+
+
+### Bug Fixes
+
+* **http:** re-send a job activation dropped on a stale keep-alive connection ([#216](https://github.com/camunda/orchestration-cluster-api-dlang/issues/216)) ([219fe0c](https://github.com/camunda/orchestration-cluster-api-dlang/commit/219fe0cf87ef96157e3a481a5c16528f7847cefe)), closes [#177](https://github.com/camunda/orchestration-cluster-api-dlang/issues/177) [#195](https://github.com/camunda/orchestration-cluster-api-dlang/issues/195)
+
+# [11.0.0-alpha.60](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.59...v11.0.0-alpha.60) (2026-12-22)
+
+
+### Bug Fixes
+
+* **windows:** reach NO_PROXY hosts through a direct WinHTTP session ([#208](https://github.com/camunda/orchestration-cluster-api-dlang/issues/208)) ([94d9c07](https://github.com/camunda/orchestration-cluster-api-dlang/commit/94d9c077495600b67802cff9a63bd8546d6c4710)), closes [#207](https://github.com/camunda/orchestration-cluster-api-dlang/issues/207)
+
 # [11.0.0-alpha.59](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.58...v11.0.0-alpha.59) (2026-12-22)
 
 

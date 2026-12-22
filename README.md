@@ -275,7 +275,10 @@ fewer; a failed activation backs off: the first transient failure waits 1–2 s 
 `run` after the jobs in hand finish; `worker.stats` counts what happened.
 To shut down, stop the workers, then call `client.close()`: it ends any
 request still in flight, refuses new ones, and returns once every I/O thread
-the client started has exited. A handler still running after a worker's
+the client started has exited. A program that returns from `main` without
+calling `close` is covered too: the runtime's module destructor closes every
+open client and joins its I/O thread (even one idling after its last request)
+before druntime and libc tear the process down. A handler still running after a worker's
 `shutdownTimeoutMs` is not waited for (it runs your code); its client calls
 then fail with a `CamundaException`. At that timeout each job still held is
 reported once in `worker.stats`: a command sent without an answer counts as
