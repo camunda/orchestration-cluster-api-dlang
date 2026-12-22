@@ -856,21 +856,24 @@ bool isJobActivation(string method, string path) pure nothrow @nogc
 }
 
 /// Whether a request must go on the wire at most once (`HttpRequest.singleSend`).
-/// Job commands: a hidden re-send is not counted by their retry budget (#176).
-/// Job activations: libcurl re-sends an activation whose reused connection
-/// closed before any answer, which hides the status-0 error from the job
-/// worker's poll backoff (#177). The stopped re-send ends as a network error
-/// after sending, so the worker backs off. A fresh connection per poll would
-/// cost a TCP/TLS handshake each time, so activations keep reusing connections.
+/// Job commands only: a hidden re-send is not counted by their retry
+/// budget (#176). Job activations are not stopped (#195): libcurl re-sends a
+/// request only when a reused connection closed before any answer, which is
+/// also what an idle keep-alive connection the server closes just as the
+/// worker reuses it looks like. Stopping that re-send turned the race into a
+/// transport error the server never caused, and the poll loop backed off for
+/// a whole error window. The re-send goes on a new connection and libcurl
+/// makes it at most once, so a server that really drops the activation still
+/// fails it with a network error and the worker backs off (#177).
 bool needsSingleSend(string method, string path) pure nothrow @nogc
 {
-    return isJobCommand(method, path) || isJobActivation(method, path);
+    return isJobCommand(method, path);
 }
 
 unittest
 {
-    assert(needsSingleSend("POST", "/jobs/activation"));
-    assert(needsSingleSend("POST", "jobs/activation?x=1"));
+    assert(!needsSingleSend("POST", "/jobs/activation"));
+    assert(!needsSingleSend("POST", "jobs/activation?x=1"));
     assert(needsSingleSend("POST", "/jobs/1/completion"));
     assert(needsSingleSend("POST", "/jobs/1/failure"));
     assert(!needsSingleSend("POST", "/process-instances/search"));
@@ -1052,8 +1055,7 @@ interface JobCommandStats
 /// they keep reusing connections: forcing a new connection per completion
 /// would lift the worker's connection bound (#54). A hidden re-send of any
 /// job command is stopped by `HttpRequest.singleSend` instead, so it never
-/// goes out more often than the retry budget allows (#176); the same stops
-/// a hidden re-send of a job activation (#177, `needsSingleSend`).
+/// goes out more often than the retry budget allows (#176).
 bool needsFreshConnection(string method, string path, bool fenced)
 {
     // A reused connection lets libcurl silently resend a POST when the
@@ -2888,10 +2890,11 @@ unittest
     }
 }
 
-// #177: a job activation whose reused connection drops after the request was
-// sent goes out once and fails with a network error, so the worker's poll
-// loop sees it and backs off. libcurl would otherwise re-send it on a new
-// connection and hide the error.
+// #177: a job activation whose connection drops after the request was sent
+// fails with a network error, so the worker's poll loop sees it and backs
+// off. libcurl re-sends it once on a new connection (see #195 and
+// `needsSingleSend`); when that send is dropped too, the error reaches the
+// caller.
 version (Windows) {} else
 unittest
 {
@@ -2918,7 +2921,95 @@ unittest
     posts.take(n);
     server.join();
     assert(e !is null, "the dropped activation succeeded");
-    assert(n == 1, "activation sent " ~ n.to!string ~ " times, want 1");
+    assert(n == 2, "activation sent " ~ n.to!string ~ " times, want 2 (one re-send on a new connection)");
+}
+
+version (Windows) {} else version (unittest)
+{
+    /// Stale keep-alive server for #195: answers every request with
+    /// `200 {"jobs":[]}`, but closes a connection that already served a
+    /// request as soon as the next request arrives on it, without reading
+    /// it (the race of an idle connection the server closes just as the
+    /// client reuses it). Sends its port on `port`, then, once no
+    /// connection came for a second, the number of `POST`s it answered.
+    private void staleReuseServer(Chan!int port, Chan!int posts)
+    {
+        import core.time : dur;
+        import std.algorithm.searching : startsWith;
+        import std.socket : InternetAddress, Socket, SocketOption, SocketOptionLevel, SocketSet, TcpSocket;
+        import std.string : indexOf;
+        auto listener = new TcpSocket;
+        scope (exit) listener.close();
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(8);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        int n;
+        scope (exit) posts.put(n);
+        for (;;)
+        {
+            auto ready = new SocketSet;
+            ready.add(listener);
+            if (Socket.select(ready, null, null, dur!"msecs"(1_000)) <= 0) return;
+            auto conn = listener.accept();
+            scope (exit) conn.close();
+            conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(2_000));
+            string got;
+            ubyte[4096] chunk;
+            bool served;
+            for (;;)
+            {
+                const head = got.indexOf("\r\n\r\n");
+                if (head >= 0)
+                {
+                    if (served) break; // reused: drop it unread
+                    if (got.startsWith("POST")) n++;
+                    got = null;
+                    served = true;
+                    enum body_ = `{"jobs":[]}`;
+                    conn.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n" ~ body_);
+                    continue;
+                }
+                const r = conn.receive(chunk[]);
+                if (r <= 0) break;
+                got ~= cast(const(char)[]) chunk[0 .. r];
+            }
+        }
+    }
+}
+
+// #195: a job activation sent on a kept-alive connection that the server
+// closed without reading the request (an idle connection closed just as
+// the worker reuses it) goes out again on a new connection and succeeds.
+// Failing it would show the worker a transport error the server never
+// caused, and the poll loop would back off for nothing.
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import camunda.clock : TestClock;
+    import camunda.safeio : spawn;
+    auto port = Chan!int.make;
+    auto posts = Chan!int.make;
+    auto server = spawn(&staleReuseServer, port, posts);
+    int p;
+    port.take(p);
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:" ~ p.to!string)
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withKey("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", "1")
+        .withClock(new TestClock));
+    // Warm up a keep-alive connection, so the activation reuses it.
+    t.requestJson("GET", "/topology", JSONValue.init, null);
+    Exception e;
+    try t.requestJson("POST", "/jobs/activation",
+        parseJSON(`{"type":"t","maxJobsToActivate":1,"timeout":1000}`), null);
+    catch (Exception x) e = x;
+    t.close();
+    int n;
+    posts.take(n);
+    server.join();
+    assert(e is null, "the activation failed on a stale connection: " ~ (e is null ? "" : e.msg));
+    assert(n == 1, "activation answered " ~ n.to!string ~ " times, want 1");
 }
 
 // activate.auth-backoff is client-scoped: one worker's 401/403 closes the
