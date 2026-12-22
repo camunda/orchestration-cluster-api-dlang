@@ -240,6 +240,13 @@ final class WorkerControl : JobCommandStats
     // Test-only: handler threads that have left `handlerLoop`, so a test
     // can wait for a detached handler's bookkeeping without sleeping.
     version (unittest) private shared long handlerExits;
+    // Test-only: timed waits the dispatcher entered with an activation
+    // backoff pending, after it checked `stopping`.
+    version (unittest) private shared long backoffWaits;
+    // Test-only: the scheduled activation retry on the worker's clock
+    // (a `monoNowMs` time for the live clock),
+    // published before `backoffWaits` is counted.
+    version (unittest) private shared long backoffRetryAtMono;
 
     /// Ask the worker to stop: it activates no more jobs, finishes the ones
     /// it holds, and `run` returns (within the shutdown timeout).
@@ -675,13 +682,15 @@ private JobAction actionForHandlerException(Exception e, int jobRetries)
 }
 
 /// The status of a failed activation for the error backoff: the HTTP
-/// status of an API error, else 0 (transport error, malformed response,
-/// or an OAuth token endpoint outage: it grows the streak), or 401 for a
-/// credential rejection by the token endpoint (it holds the streak).
+/// status of an API error, else 0 (it grows the streak): a transport error,
+/// an OAuth token endpoint outage, or a malformed response (an activation
+/// body that does not parse, or an unusable 2xx from the token endpoint).
+/// A credential rejection by the token endpoint maps to 401 (it holds the
+/// streak).
 package int activationFailureStatus(Exception e)
 {
     if (auto api = cast(ApiException) e) return api.status;
-    if (auto a = cast(AuthException) e) return a.outage ? 0 : 401;
+    if (auto a = cast(AuthException) e) return a.outage || a.malformed ? 0 : 401;
     return 0;
 }
 
@@ -691,36 +700,41 @@ unittest
     assert(activationFailureStatus(new ApiException(503, "")) == 503);
     assert(activationFailureStatus(new AuthException("no token")) == 401);
     assert(activationFailureStatus(new NetworkException("reset")) == 0);
+    assert(activationFailureStatus(new SerializationException("bad json")) == 0);
 }
 
-// OAuth failures by class: a token endpoint outage grows the activation
-// backoff streak; a credential rejection holds it.
+// OAuth failures by class: a token endpoint outage or malformed answer grows
+// the activation backoff streak; a credential rejection holds it.
 unittest
 {
     import camunda.contract : isTransientActivationStatus;
     import camunda.http : HttpResult;
     import std.exception : collectException;
-    static struct Case { string name; bool outage; bool transient; }
+    static struct Case { string name; bool outage; bool malformed; bool transient; }
     static immutable Case[] cases = [
-        Case("connection error", true, true),
-        Case("timeout", true, true),
-        Case("HTTP 500", true, true),
-        Case("HTTP 503", true, true),
-        Case("HTTP 400 invalid_grant", false, false),
-        Case("HTTP 401 invalid_client", false, false),
+        Case("connection error", true, false, true),
+        Case("timeout", true, false, true),
+        Case("HTTP 500", true, false, true),
+        Case("HTTP 503", true, false, true),
+        Case("2xx not JSON", false, true, true),
+        Case("2xx no token", false, true, true),
+        Case("HTTP 400 invalid_grant", false, false, false),
+        Case("HTTP 401 invalid_client", false, false, false),
     ];
     foreach (c; cases)
     {
         auto a = new AuthException(c.name);
         a.outage = c.outage;
+        a.malformed = c.malformed;
         assert(isTransientActivationStatus(activationFailureStatus(a)) == c.transient, c.name);
         // The class survives delivery through an `HttpResult`.
         HttpResult r;
         r.authError = true;
         r.authOutage = c.outage;
+        r.authMalformed = c.malformed;
         r.error = a.msg;
         auto e = cast(AuthException) collectException(r.get());
-        assert(e !is null && e.outage == c.outage, c.name);
+        assert(e !is null && e.outage == c.outage && e.malformed == c.malformed, c.name);
         assert(isTransientActivationStatus(activationFailureStatus(e)) == c.transient, c.name);
     }
 }
@@ -1415,6 +1429,14 @@ final class JobWorker
             // idle or backing off), so the worker stops on time.
             if (!stopping) deadline = min(deadline, now + stopPollMs);
             if (wanted && !activating) deadline = min(deadline, max(now + 1, max(nextActivationMs, authHoldUntilMs)));
+            version (unittest) if (wanted && !activating && nextActivationMs > now)
+            {
+                import core.atomic : atomicStore;
+                // Clock time: for the live clock (the only one tests read
+                // this with) `nowMs` is `monoNowMs`, so no rebasing needed.
+                atomicStore(ctl.backoffRetryAtMono, nextActivationMs);
+                ctl.count!"backoffWaits";
+            }
             const got = deadline == long.max ? events.take(ev) : takeUntil(events, ev, clock, deadline);
             if (got) handle(ev);
         }
@@ -4013,6 +4035,14 @@ version (unittest)
     /// a later activation asked for that many jobs). It serves until `quit`.
     private void scriptedJobServer(immutable(string)[] script, int settle, int finalAsk, Chan!int port, Chan!string done, Chan!int quit)
     {
+        scriptedJobServerCounted(script, settle, finalAsk, port, done, quit, Chan!int.init, false);
+    }
+
+    /// `scriptedJobServer` that, when `reportAsks` is set, reports the total number
+    /// of activation requests it received once it is told to quit.
+    private void scriptedJobServerCounted(immutable(string)[] script, int settle, int finalAsk, Chan!int port,
+        Chan!string done, Chan!int quit, Chan!int asks, bool reportAsks)
+    {
         import camunda.safeio : monoNowMs;
         import std.array : join;
         import std.conv : to;
@@ -4032,7 +4062,8 @@ version (unittest)
         bool[] dead;
         string[] log;
         size_t next;
-        int handedOut, completed;
+        int handedOut, completed, activationAsks;
+        scope (exit) if (reportAsks) asks.put(activationAsks);
         bool reported, askedFinal = finalAsk == 0;
         const t0 = monoNowMs;
         auto set = new SocketSet();
@@ -4075,6 +4106,7 @@ version (unittest)
                     if (head.startsWith("POST /v2/jobs/activation "))
                     {
                         const want = parseJSON(body_)["maxJobsToActivate"].integer;
+                        activationAsks++;
                         if (next >= script.length && want == finalAsk) askedFinal = true;
                         const step = next < script.length ? script[next++] : "0";
                         if (step == "429" || step == "503" || step == "401")
@@ -4558,4 +4590,100 @@ unittest
     // The cancelled command's failure is not counted again once the
     // handler exits: the job is already unaccounted.
     assert(s.unaccounted == 1 && s.actionFailures == 0 && s.outcomeUnknown == 0, format("%s", s));
+}
+
+// Shutdown during the activation error backoff: a 503 opens a [1000, 2000]
+// ms window (default base, jitter at the top). `stop` is sent only once the
+// dispatcher waits in that backoff with the retry pending, and `run`
+// returns promptly after it without sending another activation.
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+    import camunda.safeio : monoNowMs;
+    auto port = Chan!int.make;
+    immutable(string)[] script = ["503"];
+    auto done = Chan!string.make;
+    auto quit = Chan!int.make;
+    auto asks = Chan!int.make;
+    auto server = spawn(&scriptedJobServerCounted, script, 0, 0, port, done, quit, asks, true);
+    bool joined;
+    scope (exit) if (!joined) { quit.put(1); server.join(); }
+    int p;
+    port.take(p);
+    auto client = CamundaClient.fromEnv([
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+    ]);
+    auto worker = client.createJobWorker(
+        JobWorkerConfig.create("t").maxJobs(2).threads(2).shutdownTimeout(2_000));
+    worker.config.pollIntervalMs = 1;
+    worker.fixedActivationJitter = 0.999_999;
+    auto stoppedAt = Chan!long.make;
+    auto retryAt = Chan!long.make;
+    auto stopper = spawn(&stopOnActivationFailure, worker.control, stoppedAt, retryAt);
+    worker.run(&pausingHandler, 0L);
+    const returned = monoNowMs;
+    stopper.join();
+    long stopAt;
+    assert(stoppedAt.takeFor(stopAt, 1_000) && stopAt > 0, "the worker never recorded the 503");
+    long retryAtMs;
+    assert(retryAt.takeFor(retryAtMs, 1_000), "the stopper did not report the retry deadline");
+    // Enough backoff must remain at the stop that waiting it out would fail
+    // the 500 ms shutdown check below.
+    assert(retryAtMs - stopAt > 500, format("only %d ms of backoff left at the stop", retryAtMs - stopAt));
+    quit.put(1);
+    server.join();
+    joined = true;
+    int seen;
+    assert(asks.takeFor(seen, 1_000), "server did not report its activation count");
+    const s = worker.stats;
+    assert(returned >= stopAt, format("run returned %d ms before the stop", stopAt - returned));
+    assert(returned - stopAt < 500, format("stop waited out the error backoff (%d ms): %s", returned - stopAt, s));
+    assert(seen == 1, format("server saw %d activations: %s", seen, s));
+    assert(s.activationFailures == 1 && s.activated == 0 && s.unaccounted == 0, format("%s", s));
+}
+
+// Repeated transient activation errors keep backing off with a growing
+// delay (no busy loop, never a zero delay), and the worker still stops on
+// time while failing.
+unittest
+{
+    import std.format : format;
+    WorkerStats s;
+    auto log = scriptedRun(["503", "429", "503", "503", "0"], 0, 0, 2, 0, s);
+    auto a = activations(log);
+    assert(a.length >= 5, format("%s", log));
+    foreach (i; 1 .. 5)
+    {
+        // Only the lower bound: request gaps include HTTP and scheduling
+        // time, so exact doubling is left to the deterministic PollState tests.
+        const gap = a[i][1] - a[i - 1][1];
+        assert(gap >= 50 << (i - 1), format("gap %d too short (%d ms): %s", i, gap, log));
+    }
+    assert(s.activationFailures == 4, format("%s", s));
+}
+
+version (unittest)
+{
+    /// Stop the worker once it has counted an activation failure and its
+    /// dispatcher has entered a timed wait with the retry pending (after it
+    /// checked `stopping`); report the stop time, or 0 on timeout.
+    private void stopOnActivationFailure(ThreadSafe!WorkerControl ctl, Chan!long stoppedAt,
+        Chan!long retryAt)
+    {
+        import camunda.safeio : monoNowMs, sleepMs;
+        import core.atomic : atomicLoad;
+        const deadline = monoNowMs + 20_000;
+        long at;
+        while (monoNowMs < deadline)
+        {
+            if (ctl.get.stats.activationFailures >= 1 && atomicLoad(ctl.get.backoffWaits) >= 1)
+            { at = monoNowMs; break; }
+            sleepMs(1);
+        }
+        ctl.get.stop();
+        stoppedAt.put(at);
+        retryAt.put(atomicLoad(ctl.get.backoffRetryAtMono));
+    }
 }

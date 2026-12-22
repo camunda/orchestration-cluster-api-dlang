@@ -283,6 +283,81 @@ unittest // PollState honours a poll interval above pollMsLast
     assert(!p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 600_000).ready);
 }
 
+unittest // PollState: transient errors double up to the cap and stay there
+{
+    auto p = PollState.make(0);
+    int[8] his;
+    foreach (ref h; his) h = p.step(PollEvent.activateError).maxMs;
+    assert(his == [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]);
+    const o = p.step(PollEvent.activateError);
+    assert(o.minMs == 30_000 && o.maxMs == 60_000 && o.pacing == PollPacing.error && !o.ready);
+}
+
+unittest // PollState: a success at the cap resets to the base (activate.backoff-reset)
+{
+    foreach (nJobs; [0L, 3L])
+    {
+        auto p = PollState.make(0);
+        foreach (_; 0 .. 20) p.step(PollEvent.activateError);
+        assert(p.backoffMs == 60_000);
+        p.step(PollEvent.activateOk, nJobs);
+        assert(p.streak == 0 && p.backoffMs == 0);
+        const o = p.step(PollEvent.activateError);
+        assert(o.minMs == 1_000 && o.maxMs == 2_000, "the success did not reset the backoff");
+    }
+}
+
+unittest // PollState: an auth error neither grows nor resets the transient streak
+{
+    auto p = PollState.make(250);
+    p.step(PollEvent.activateError);
+    const a = p.step(PollEvent.activateError, 0, ActivateErrorClass.auth);
+    assert(a.pacing == PollPacing.authHold && a.minMs == 250 && a.maxMs == 250);
+    assert(p.streak == 1 && p.backoffMs == 2_000);
+    const o = p.step(PollEvent.activateError);
+    assert(o.minMs == 2_000 && o.maxMs == 4_000, "the auth error reset or grew the streak");
+}
+
+unittest // PollState: the streak saturates at errorStreakLast
+{
+    auto p = PollState.make(0);
+    foreach (_; 0 .. errorStreakLast + 50) p.step(PollEvent.activateError);
+    assert(p.streak == errorStreakLast && p.backoffMs == 60_000);
+}
+
+unittest // PollState: a full batch re-polls at once whatever the interval; empty waits it
+{
+    auto p = PollState.make(5_000);
+    const empty = p.step(PollEvent.activateOk, 0);
+    assert(!empty.ready && empty.minMs == 5_000 && empty.pacing == PollPacing.empty);
+    assert(!p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 4_999).ready);
+    assert(p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 5_000).ready);
+    // After the empty poll set a 5 s wait, a full batch clears it.
+    p.step(PollEvent.activateOk, 0);
+    const full = p.step(PollEvent.activateOk, 4);
+    assert(full.ready && full.minMs == 0 && full.pacing == PollPacing.immediate,
+        "a full batch did not clear the empty-poll wait");
+    assert(p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 0).ready);
+}
+
+unittest // PollState: a tick during an error backoff is ready only from the window's low end
+{
+    auto p = PollState.make(0);
+    p.step(PollEvent.activateError);
+    assert(!p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 999).ready);
+    assert(p.step(PollEvent.tick, 0, ActivateErrorClass.transient, 1_000).ready);
+}
+
+unittest // PollState.make clamps a base above the cap and non-positive inputs
+{
+    auto p = PollState.make(-10, 90_000, 5_000);
+    assert(p.errorBaseMs == 5_000 && p.errorCapMs == 5_000 && p.pollIntervalMs == 0);
+    assert(p.step(PollEvent.activateError).maxMs == 5_000);
+    auto q = PollState.make(0, 0, 0);
+    const o = q.step(PollEvent.activateError);
+    assert(o.maxMs >= 1 && o.minMs >= 1, "an error delay must never be 0");
+}
+
 unittest // activate.error-backoff windows (poll.json)
 {
     assert(activationErrorBackoff(1, 250) == DelayWindow(1000, 2000));

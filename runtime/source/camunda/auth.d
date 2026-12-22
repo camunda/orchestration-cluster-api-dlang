@@ -442,7 +442,7 @@ final class Authentication
         catch (Exception e)
         {
             auto a = new AuthException("failed to parse token response: " ~ e.msg, __FILE__, __LINE__, e);
-            a.outage = true;
+            a.malformed = true;
             throw a;
         }
 
@@ -454,7 +454,7 @@ final class Authentication
         if (!token.length)
         {
             auto a = new AuthException("OAuth token response did not contain an access_token.");
-            a.outage = true;
+            a.malformed = true;
             throw a;
         }
         auto expiresIn = jsonGetLong(payload, "expires_in");
@@ -599,8 +599,9 @@ unittest
 }
 
 // Token endpoint failures by class: an outage (connection error, timeout,
-// 5xx, 408/429, unusable 2xx) is marked `outage` so callers retry it with
-// growing backoff; a credential rejection (400/401/403) is not.
+// 5xx, 408/429) is marked `outage`; an unusable 2xx (not JSON, no string
+// token) is marked `malformed`, not `outage`; a credential rejection
+// (400/401/403) is neither.
 unittest
 {
     import camunda.clock : TestClock;
@@ -609,7 +610,7 @@ unittest
     import std.path : buildPath;
     import std.process : thisProcessID;
     import std.conv : to;
-    static struct Case { string name; int status; string body_; bool network; bool timeout; bool outage; }
+    static struct Case { string name; int status; string body_; bool network; bool timeout; bool outage; bool malformed; }
     static immutable Case[] cases = [
         Case("connection error", 0, "", true, false, true),
         Case("timeout", 0, "", false, true, true),
@@ -618,11 +619,11 @@ unittest
         Case("HTTP 503", 503, "", false, false, true),
         Case("HTTP 408", 408, "", false, false, true),
         Case("HTTP 429", 429, "", false, false, true),
-        Case("2xx not JSON", 200, "<html>", false, false, true),
-        Case("2xx no token", 200, `{}`, false, false, true),
-        Case("2xx numeric token", 200, `{"access_token":12345}`, false, false, true),
-        Case("2xx object token", 200, `{"access_token":{"a":1}}`, false, false, true),
-        Case("2xx empty token", 200, `{"access_token":""}`, false, false, true),
+        Case("2xx not JSON", 200, "<html>", false, false, false, true),
+        Case("2xx no token", 200, `{}`, false, false, false, true),
+        Case("2xx numeric token", 200, `{"access_token":12345}`, false, false, false, true),
+        Case("2xx object token", 200, `{"access_token":{"a":1}}`, false, false, false, true),
+        Case("2xx empty token", 200, `{"access_token":""}`, false, false, false, true),
         Case("HTTP 400 invalid_grant", 400, `{"error":"invalid_grant"}`, false, false, false),
         Case("HTTP 401 invalid_client", 401, `{"error":"invalid_client"}`, false, false, false),
         Case("HTTP 403", 403, "", false, false, false),
@@ -648,6 +649,7 @@ unittest
         auto e = cast(AuthException) collectException(auth.headers());
         assert(e !is null, c.name);
         assert(e.outage == c.outage, c.name);
+        assert(e.malformed == c.malformed, c.name);
         assert(!e.closing, c.name);
     }
 }
