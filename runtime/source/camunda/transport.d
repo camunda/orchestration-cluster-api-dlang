@@ -717,28 +717,35 @@ final class Transport
     /// token request in flight is ended too. Idempotent and thread-safe.
     void close()
     {
+        // No callback runs under `_closeLock`: a sink may call `close` (or
+        // wait for a thread that does). Queued calls are ended with no lock
+        // held, as `HttpEngine.close` does.
+        _prepLock.run({
+            _closed = true;
+            // Wake the preparation thread now (a `Prepared` with no
+            // method is the stop signal).
+            if (_prepRunning) _prep.put(Prepared.init);
+        });
+        // Stop authentication: no new token wait, disk cache I/O or
+        // token request starts, so the join below waits for none.
+        _auth.close();
+        // Stop admission to both pools (ending the calls queued for a slot,
+        // with no lock held).
+        _pool.stopAdmission();
+        _longPool.stopAdmission();
+        Prepared[] left;
         _closeLock.run({
             JoinHandle h;
             size_t exitStop;
             _prepLock.run({
                 exitStop = _exitStop;
                 _exitStop = 0;
-                _closed = true;
                 h = _prepThread;
                 _prepThread = JoinHandle.init;
-                // Wake the preparation thread now (a `Prepared` with no
-                // method is the stop signal).
-                if (_prepRunning) _prep.put(Prepared.init);
             });
-            // Stop authentication: no new token wait, disk cache I/O or
-            // token request starts, so the join below waits for none.
-            _auth.close();
-            // Stop admission to both pools (ending the calls queued for a
-            // slot), then close the engine: that ends a token request in
-            // flight (it runs on this engine), so joining a pool reaper
-            // refreshing an admitted call's token never waits for it.
-            _pool.stopAdmission();
-            _longPool.stopAdmission();
+            // Close the engine: that ends a token request in flight (it runs
+            // on this engine), so joining a pool reaper refreshing an
+            // admitted call's token never waits for it.
             _engine.close();
             _pool.close();
             _longPool.close();
@@ -747,8 +754,10 @@ final class Transport
             scope (exit) cancelStopAtExit(exitStop);
             h.join(false);
             Prepared p;
-            while (_prep.tryTake(p)) if (p.method.length && settle(p)) refuse(p);
+            while (_prep.tryTake(p)) if (p.method.length && settle(p)) left ~= p;
         });
+        // Deliver after the engine has shut down and the lock is released.
+        foreach (ref p; left) refuse(p);
     }
 
     /// Claim `p` for its one terminal outcome (dispatch or a result) and
@@ -842,8 +851,10 @@ final class Transport
             });
             if (exit)
             {
-                // Closing: `close` ends what is still queued.
-                if (got && p.method.length && t.settle(p)) refuse(p);
+                // Closing: hand it back, so `close` ends it after its join,
+                // with no lock held (a closer joining this thread holds
+                // `_closeLock`; a sink here may wait for another closer).
+                if (got && p.method.length) t._prep.put(p);
                 return;
             }
             string[string] headers;
@@ -3620,4 +3631,64 @@ unittest
     HttpResult r;
     assert(ch.takeFor(r, 10) && r.tag == 6 && r.notSent, "not ended by the sweep: " ~ r.error);
     assert(!ch.takeFor(r, 300), "ended twice: " ~ r.error);
+}
+
+version (unittest)
+{
+    /// Closes the transport on another thread and waits (bounded) for it.
+    private final class CloseWaitingSink : HttpSink
+    {
+        import core.atomic : atomicStore;
+        private Transport t;
+        shared bool finished, called;
+        this(Transport t) { this.t = t; }
+        private static void closer(ThreadSafe!Transport t, Chan!int done)
+        {
+            t.get.close();
+            done.put(1);
+        }
+        override void deliver(HttpResult result)
+        {
+            atomicStore(called, true);
+            auto done = Chan!int.make;
+            auto h = spawnBackground(&closer, ThreadSafe!Transport.assumeThreadSafe(t), done);
+            int v;
+            if (done.takeFor(v, 5_000))
+            {
+                atomicStore(finished, true);
+                h.join(false);
+            }
+        }
+    }
+}
+
+// A queued request's sink that waits for a concurrent `close` gets it:
+// `close` delivers the queued results with no lock held.
+unittest
+{
+    import camunda.safeio : monoNowMs;
+    import core.atomic : atomicLoad;
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+        .withKey("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+        .withKey("CAMUNDA_CLIENT_ID", "id")
+        .withKey("CAMUNDA_CLIENT_SECRET", "secret")
+        .withKey("CAMUNDA_OAUTH_URL", "http://127.0.0.1:1/token")
+        .withKey("CAMUNDA_OAUTH_CACHE_DIR", "unused-cache-dir"));
+    auto io = new BlockingCacheIo(true, true);
+    scope (exit) io.release();
+    t.auth.diskCacheIo = io;
+    t.auth.diskCacheTimeoutMs = 60_000;
+    // The first request holds the preparation thread in a cache read; the
+    // second stays queued behind it.
+    auto ch = Chan!HttpResult.make;
+    t.submitJson("POST", "/jobs/1/completion", "{}", ChanSink.of(ch), 1);
+    const deadline = monoNowMs + 10_000;
+    while (atomicLoad(io.reads) == 0 && monoNowMs < deadline) { int v; Chan!int.make.takeFor(v, 5); }
+    assert(atomicLoad(io.reads) == 1, "the cache read did not start");
+    auto sink = new CloseWaitingSink(t);
+    t.submitJson("POST", "/jobs/2/completion", "{}", ThreadSafe!HttpSink.assumeThreadSafe(sink), 2);
+    t.close();
+    assert(atomicLoad(sink.called), "the queued request was not ended");
+    assert(atomicLoad(sink.finished), "a concurrent close did not finish while the sink waited");
 }
