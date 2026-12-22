@@ -685,6 +685,13 @@ final class AdmissionPool
         }
         _waiters = keep[taken .. $];
         foreach (ref w; _waiters) w.probed = true;
+        // Waiters were removed (admitted or ended): wake the reaper so it
+        // recomputes its deadline from the queue left, or exits (#200).
+        if (actions.length > before)
+        {
+            import core.atomic : atomicStore;
+            atomicStore(_wake, true);
+        }
     }
 
     /// Submit the admitted calls, deliver the failed ones.
@@ -696,11 +703,14 @@ final class AdmissionPool
         scope (exit) if (deferred.length) defer(deferred);
         foreach (ref a; actions)
         {
-            if (!hooks && a.admitted && a.w.cancel !is null)
+            // On the engine's I/O thread (`hooks` false, from `release`),
+            // run no caller code: a failure of another queued call (its
+            // deadline passed) is delivered by the reaper, after the
+            // completed call's own result (#200); an admitted call whose
+            // cancellation must be rechecked is sent by the reaper. Both
+            // stay counted as being handed over.
+            if (!hooks && (!a.admitted || a.w.cancel !is null))
             {
-                // Its cancellation must be rechecked before it is sent, but
-                // not on this thread: the reaper sends it (still counted as
-                // being handed over).
                 deferred ~= a;
                 continue;
             }
@@ -1334,6 +1344,96 @@ unittest
     HttpResult r;
     ch.take(r);
     assert(!c.inRelease);
+}
+
+// Review (#200): `release` runs on the engine's I/O thread before the
+// finished call's caller wakes, so it never delivers another queued call's
+// failure there (that sink is caller code and may wait for a lock the
+// finished call's caller holds): the reaper delivers it.
+unittest
+{
+    static final class Where : HttpSink
+    {
+        import core.atomic : atomicStore;
+        private Chan!HttpResult ch;
+        shared bool inRelease;
+        this(Chan!HttpResult ch) { this.ch = ch; }
+        override void deliver(HttpResult r)
+        {
+            if (tlsInRelease) atomicStore(inRelease, true);
+            ch.put(r);
+        }
+    }
+    import core.atomic : atomicLoad;
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    const held = pool.admit();
+    auto ch = Chan!HttpResult.make;
+    auto where = new Where(ch);
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(where); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "GET";
+    a.url = "http://127.0.0.1:9/a";
+    // Queued and already past its request timeout, not yet reaped.
+    pool._qlock.run({ pool._waiters ~= Waiter(toWire(a), sink, 1, monoNowMs - 100, 10, null); });
+    HttpResult freed;
+    pool.release(held, freed);
+    HttpResult r;
+    ch.take(r);
+    assert(r.stage == SendStage.notSent && r.error.length, r.error);
+    assert(!atomicLoad(where.inRelease), "an expired call's sink ran on the completion thread");
+}
+
+// Review (#200): `step` wakes the reaper whenever it takes waiters off the
+// queue, so a release that drains the queue lets the reaper recompute its
+// deadline (or exit) instead of sleeping to the old one.
+unittest
+{
+    import core.atomic : atomicLoad, atomicStore;
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "GET";
+    a.url = "http://127.0.0.1:9/a";
+    // Nothing taken off the queue: no wake.
+    {
+        TransportPoolState p = pool.snapshot;
+        p.acquire(0);
+        Action[] actions;
+        pool._waiters = [Waiter(toWire(a), sink, 1, monoNowMs, long.max, null)];
+        atomicStore(pool._wake, false);
+        pool.step(p, monoNowMs, null, actions);
+        assert(actions.length == 0 && !atomicLoad(pool._wake));
+    }
+    // Admitted: woken.
+    {
+        TransportPoolState p = pool.snapshot;
+        Action[] actions;
+        atomicStore(pool._wake, false);
+        pool.step(p, monoNowMs, null, actions);
+        assert(actions.length == 1 && actions[0].admitted && atomicLoad(pool._wake));
+    }
+    // Expired: woken.
+    {
+        TransportPoolState p = pool.snapshot;
+        p.acquire(0);
+        Action[] actions;
+        pool._waiters = [Waiter(toWire(a), sink, 1, monoNowMs - 100, 10, null)];
+        atomicStore(pool._wake, false);
+        pool.step(p, monoNowMs, null, actions);
+        assert(actions.length == 1 && !actions[0].admitted && atomicLoad(pool._wake));
+    }
+    pool._handing = 0; // the actions above were never run
+    pool._waiters = null;
 }
 
 // Review: BLOCK with a zero maximum wait admits a queued call when a slot

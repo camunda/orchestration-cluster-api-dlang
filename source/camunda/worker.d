@@ -1404,6 +1404,15 @@ final class JobWorker
                     Event q;
                     while (events.tryTake(q))
                     {
+                        // An activation still queued for a long-poll slot
+                        // never reached the server: it leased no jobs, so
+                        // it is not an abandoned activation.
+                        if (q.kind == Event.Kind.http && q.http.neverSent
+                            && q.http.tag == activationTag && activating)
+                        {
+                            activating = false;
+                            continue;
+                        }
                         if (q.kind == Event.Kind.http && q.http.neverSent)
                             if (auto p = q.http.tag in inFlight)
                             {
@@ -4026,6 +4035,44 @@ unittest
     const s = worker.stats;
     assert(monoNowMs - started < 2_500, format("run waited for the activation: %s", s));
     assert(s.activated == 0 && s.abandonedActivations == 1 && s.unaccounted == 0, format("%s", s));
+}
+
+// Review (#200): an activation still queued for a long-poll slot at the
+// shutdown timeout never reached the server. It is delivered as never sent,
+// clears `activating`, and is not counted as an abandoned activation. The
+// only long-poll slot is held by another activation the engine answers late.
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+    import camunda.http : ChanSink, HttpResult, HttpSink;
+    import camunda.safeio : sleepMs;
+    auto port = Chan!int.make;
+    auto done = Chan!string.make;
+    auto quit = Chan!int.make;
+    auto server = spawn(&fakeJobServerWith, 0, 3_000L, port, done, quit);
+    scope (exit) { quit.put(1); server.join(); }
+    int p;
+    port.take(p);
+    auto client = CamundaClient.fromEnv([
+        "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+        "CAMUNDA_AUTH_STRATEGY": "NONE",
+        "CAMUNDA_SDK_HTTP_MAX_LONG_POLLS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000",
+    ]);
+    scope (exit) client.close();
+    auto holder = Chan!HttpResult.make;
+    client.transport.submitJson("POST", "/jobs/activation",
+        `{"type":"other","maxJobsToActivate":1,"timeout":30000}`,
+        ThreadSafe!HttpSink.assumeThreadSafe(new ChanSink(holder)), 1, true, 40_000);
+    sleepMs(100); // the holder takes the only long-poll slot
+    auto worker = client.createJobWorker(
+        JobWorkerConfig.create("t").maxJobs(1).threads(1).shutdownTimeout(100));
+    auto stopper = spawn(&stopAfter, worker.control, 200L);
+    worker.run(&slowActivationHandler);
+    stopper.join();
+    const s = worker.stats;
+    assert(s.activated == 0 && s.abandonedActivations == 0 && s.unaccounted == 0, format("%s", s));
 }
 
 // `stop` is seen while the worker idles between activations: a long poll

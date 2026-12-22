@@ -1062,12 +1062,24 @@ final class HttpEngine
     /// lock held) each time the engine drops its connection cache: every
     /// idle pooled connection is closed then (e.g. the idle I/O thread
     /// exits). Admission pools use it to forget those sockets.
-    void onCacheDropped(void delegate() @safe nothrow f)
+    ///
+    /// Internal bookkeeping only (`package`, #200): `f` runs on the retiring
+    /// I/O thread after `detach` has marked the engine stopped, so it must
+    /// never call `submit` (that would restart the engine and join the very
+    /// thread it runs on) or any caller code.
+    package void onCacheDropped(void delegate() @safe nothrow f)
     {
         lock.run({ cacheDropped ~= f; });
     }
 
     private void delegate() @safe nothrow[] cacheDropped;
+
+    // #200: the cache-drop notification is not a public callback; caller
+    // code reaching it could resubmit from the retiring I/O thread.
+    unittest
+    {
+        static assert(__traits(getVisibility, HttpEngine.onCacheDropped) == "package");
+    }
 
     private void notifyCacheDropped()
     {
