@@ -158,6 +158,12 @@ unittest // transport.pool-overflow settings
 {
     auto d = CamundaConfig.fromMap(null);
     assert(d.httpPoolOverflow == HttpPoolOverflow.block && d.httpPoolMaxWaitMs == 30_000);
+    assert(d.httpMaxLongPolls == 16);
+    assert(CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_LONG_POLLS": "3"]).httpMaxLongPolls == 3);
+    {
+        import std.exception : assertThrown;
+        assertThrown!ConfigException(CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_LONG_POLLS": "0"]));
+    }
     auto f = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_POOL_OVERFLOW": "fail_fast",
         "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "50"]);
     assert(f.httpPoolOverflow == HttpPoolOverflow.failFast && f.httpPoolMaxWaitMs == 50);
@@ -213,6 +219,13 @@ struct CamundaConfig
     /// With `block`: how long a call waits for a pool slot before it raises
     /// `BackpressureException` (`CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`).
     long httpPoolMaxWaitMs = 30_000;
+    /// Most long polls (job activation, process creation with
+    /// `awaitCompletion`) a client has in flight at once
+    /// (`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`). They are admitted by their own
+    /// transport pool, with the same overflow policy and wait, so they can
+    /// never take the slots of `httpMaxConnections`: a client opens at most
+    /// `httpMaxConnections + httpMaxLongPolls` sockets for its calls.
+    int httpMaxLongPolls = 16;
 
     /// Resolve from the process environment.
     static CamundaConfig fromEnv()
@@ -301,6 +314,7 @@ struct CamundaConfig
         c.httpMaxConnections = cast(int) parseLong(get("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS"), 16);
         c.httpPoolOverflow = parsePoolOverflow(get("CAMUNDA_SDK_HTTP_POOL_OVERFLOW"));
         c.httpPoolMaxWaitMs = parseLong(get("CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS"), 30_000);
+        c.httpMaxLongPolls = cast(int) parseLong(get("CAMUNDA_SDK_HTTP_MAX_LONG_POLLS"), 16);
 
         c.tls.cert = get("CAMUNDA_MTLS_CERT");
         c.tls.key = get("CAMUNDA_MTLS_KEY");
@@ -335,6 +349,8 @@ struct CamundaConfig
             throw new ConfigException("CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS must not be negative");
         if (httpMaxConnections < 1)
             throw new ConfigException("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS must be at least 1");
+        if (httpMaxLongPolls < 1)
+            throw new ConfigException("CAMUNDA_SDK_HTTP_MAX_LONG_POLLS must be at least 1");
         if (httpPoolMaxWaitMs < 0 || httpPoolMaxWaitMs > 600_000)
             throw new ConfigException("CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS must be between 0 and 600000");
         if (authStrategy == AuthStrategy.oauth)

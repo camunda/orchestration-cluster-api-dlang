@@ -84,11 +84,15 @@ immutable Var[] CONFIG_REFERENCE = [
         ~ "`BackpressureException` (or `OutcomeUnknownException` if an earlier `createProcessInstance` attempt had an unknown outcome). A per-call override wins (see \"Backpressure on initiating calls\")."),
     Var("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", "16",
         "Most requests a client has in flight at once (they run on its I/O thread), which bounds its "
-        ~ "connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` come on top, so they never hold back a job completion. "
+        ~ "connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` are admitted by a second pool (`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`), so they never hold back a job completion. "
         ~ "It is the transport pool's admission cap: the pool opens at most this many keep-alive connections and reuses them."),
+    Var("CAMUNDA_SDK_HTTP_MAX_LONG_POLLS", "16",
+        "Most long polls (job activation, process creation with `awaitCompletion`) a client has in flight at once. "
+        ~ "They are admitted by their own transport pool, with the same overflow policy and wait, so they never take the slots of "
+        ~ "`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`. A client opens at most the sum of the two caps in sockets for its calls."),
     Var("CAMUNDA_SDK_HTTP_POOL_OVERFLOW", "BLOCK",
-        "`BLOCK` or `FAIL_FAST`: what a call does when `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` calls are already in flight. "
-        ~ "`BLOCK` waits in the SDK for a free slot (up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`); `FAIL_FAST` raises "
+        "`BLOCK` or `FAIL_FAST`: what a call does when its pool is full (`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` calls, or `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` long polls, already in flight). "
+        ~ "`BLOCK` waits in the SDK for a free slot (up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`, its request timeout or its latest send time); an asynchronous call queues without blocking any thread. `FAIL_FAST` raises "
         ~ "`BackpressureException` (status 0, nothing sent) at once."),
     Var("CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS", "30000",
         "With `BLOCK`: how long a call waits for a free slot before it raises `BackpressureException`, in milliseconds (0 to 600000)."),

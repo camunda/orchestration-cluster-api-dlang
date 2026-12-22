@@ -264,7 +264,7 @@ core, at most `maxJobs`). That is enough for CPU-bound handlers; a handler
 that blocks on I/O of its own (an HTTP call, a database) needs more, up to
 one per job slot. More threads do not mean more engine connections: those
 stay within the client's limit (`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`, default
-16, plus one activation long poll per running worker). The pool is elastic: it
+16, plus its long polls, at most `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`, default 16). The pool is elastic: it
 starts with `coreThreads` threads (default `min(2, threads)`), adds one whenever a job
 arrives and no thread is free, and retires the extra threads once the pool
 has not been fully busy for `idleTimeoutMs` (default 30 s). An idle worker
@@ -377,13 +377,25 @@ backpressure state are locked, and every request runs on the client's own
 I/O thread, which drives libcurl's multi interface over a small pool of
 keep-alive connections (at most `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`
 requests in flight, default 16). Every request is admitted through the
-transport pool (the contract's `transportPool` machine, as in the Ada SDK):
-over the cap a call waits in the SDK (`CAMUNDA_SDK_HTTP_POOL_OVERFLOW=BLOCK`,
-up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`) or raises `BackpressureException`
-at once (`FAIL_FAST`), never in libcurl's own queue. A new connection opens
-only when every open one is busy; the rest are reused. Each `HttpResponse`
+transport pool (the contract's `transportPool` machine, as in the Ada SDK).
+Long polls (job activation, process creation with `awaitCompletion`) go
+through a second pool of the same machine with its own cap
+(`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`, default 16), so they can never take the
+slots job completions need; a client opens at most the sum of the two caps
+in sockets for its calls. Over its cap a call waits in the SDK
+(`CAMUNDA_SDK_HTTP_POOL_OVERFLOW=BLOCK`, up to
+`CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`, its request timeout or its latest send
+time) or raises `BackpressureException` at once (`FAIL_FAST`), never in
+libcurl's own queue. A synchronous call waits on its own thread; an
+asynchronous one (`submitJson`, the worker) queues without blocking any
+thread and is admitted when a slot frees. A new connection opens only when
+every open one is busy; the rest are reused. The pool counts the
+connections the HTTP backend actually opened and closed. Each `HttpResponse`
 reports `queuedMs` (admission until its bytes are on the wire) and
-`serverMs` (from then until the response). The connections and
+`serverMs` (from then until the response), from libcurl's transfer timings.
+Connection reuse for process creation and the timing split cover libcurl
+only: on Windows (WinHTTP) a create always opens a new connection, and
+`queuedMs` / `serverMs` stay 0. The connections and
 file descriptors a client uses therefore do not grow with the number of
 threads that send requests, and a slow engine link does not hold up
 threads that are not waiting for a response. Hand the client to threads you
@@ -636,8 +648,9 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | `2000` | Backoff cap, in milliseconds. |
 | `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `false` | `true` or `false`: whether `createProcessInstance` is resent (within the attempt budget) after an unknown outcome (a 5xx other than 503, a timeout or reset after sending). Off: it raises `OutcomeUnknownException` after one attempt. On: only 502, 504 and a timeout or reset after sending are resent; 500, 501 and 505 still raise it. A per-call override wins (see "Unknown outcomes"). |
 | `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `false` | `true` or `false`: whether an initiating call (`createProcessInstance`, `deployResources`, `publishMessage`, `broadcastSignal`) answered 429 or 503 is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: a 429 or 503 stops the call with no backoff and raises `BackpressureException` (or `OutcomeUnknownException` if an earlier `createProcessInstance` attempt had an unknown outcome). A per-call override wins (see "Backpressure on initiating calls"). |
-| `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` | `16` | Most requests a client has in flight at once (they run on its I/O thread), which bounds its connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` come on top, so they never hold back a job completion. It is the transport pool's admission cap: the pool opens at most this many keep-alive connections and reuses them. |
-| `CAMUNDA_SDK_HTTP_POOL_OVERFLOW` | `BLOCK` | `BLOCK` or `FAIL_FAST`: what a call does when `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` calls are already in flight. `BLOCK` waits in the SDK for a free slot (up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`); `FAIL_FAST` raises `BackpressureException` (status 0, nothing sent) at once. |
+| `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` | `16` | Most requests a client has in flight at once (they run on its I/O thread), which bounds its connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` are admitted by a second pool (`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`), so they never hold back a job completion. It is the transport pool's admission cap: the pool opens at most this many keep-alive connections and reuses them. |
+| `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` | `16` | Most long polls (job activation, process creation with `awaitCompletion`) a client has in flight at once. They are admitted by their own transport pool, with the same overflow policy and wait, so they never take the slots of `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`. A client opens at most the sum of the two caps in sockets for its calls. |
+| `CAMUNDA_SDK_HTTP_POOL_OVERFLOW` | `BLOCK` | `BLOCK` or `FAIL_FAST`: what a call does when its pool is full (`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` calls, or `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` long polls, already in flight). `BLOCK` waits in the SDK for a free slot (up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`, its request timeout or its latest send time); an asynchronous call queues without blocking any thread. `FAIL_FAST` raises `BackpressureException` (status 0, nothing sent) at once. |
 | `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS` | `30000` | With `BLOCK`: how long a call waits for a free slot before it raises `BackpressureException`, in milliseconds (0 to 600000). |
 | `CAMUNDA_SDK_EVENTUAL_POLL_DEFAULT_MS` | `10000` | Default overall timeout for `eventual` polling, in milliseconds. |
 | `CAMUNDA_SDK_LOG_LEVEL` | `info` | `off`, `error`, `warn`, `info`, `debug`, or `trace`. |

@@ -510,6 +510,15 @@ struct HttpResult
     /// The transport pool refused the call before sending it: `get` throws a
     /// status-0 `BackpressureException`, as the blocking path does.
     bool poolRejected;
+    /// New connections the backend opened for this call, whatever its
+    /// outcome; -1 when the backend cannot tell (WinHTTP). The transport
+    /// pool reconciles its count of open connections from this and
+    /// `connectionGone`, and rolls back a reservation the call never used.
+    long connectionsOpened = -1;
+    /// Whether the connection the call last used was closed when it ended
+    /// (`Connection: close`, a dropped or refused socket): 1 closed, 0 still
+    /// open, -1 unknown (WinHTTP, or a libcurl without CURLINFO_ACTIVESOCKET).
+    int connectionGone = -1;
 
     /// The response; throws `AuthException` for an authentication
     /// failure, `CamundaException` for a configuration problem, or
@@ -1036,9 +1045,11 @@ final class HttpEngine
                     import camunda.winhttp : winHttpPerform;
                     auto req = s.req.toRequest;
                     req.timeoutMs = left;
-                    const sentAt = monoNowMs;
                     r.response = winHttpPerform(req);
-                    r.response.sentAtMs = sentAt;
+                    // WinHTTP does not say when the request went out
+                    // (connection setup and certificate checks happen
+                    // inside the call), so `sentAtMs` stays 0 and the pool
+                    // leaves the queued / server split unset (#199).
                     r.response.respondedAtMs = monoNowMs;
                 }
                 catch (SendDeadlineException ex) r = sendDeadlineResult(s);
@@ -1051,6 +1062,14 @@ final class HttpEngine
                 {
                     r.error = ex.msg;
                     r.configError = true;
+                }
+                // Without keep-alive (`freshConnection`) the call opens
+                // its own connection and WinHTTP closes it afterwards;
+                // otherwise WinHTTP's pool does not say (-1: unknown).
+                if (s.req.freshConnection && !r.notSent && !r.configError && r.stage != SendStage.notSent)
+                {
+                    r.connectionsOpened = 1;
+                    r.connectionGone = 1;
                 }
                 e.counted(0);
                 try s.sink.get.deliver(r);

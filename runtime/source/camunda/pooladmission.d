@@ -1,0 +1,744 @@
+/// Admission of REST calls through the transport pool kernel
+/// (`camunda.contract.TransportPoolState`, transport.pool-overflow):
+/// synchronous calls wait on their own thread, asynchronous ones queue
+/// without blocking any thread, and every slot is released by the engine's
+/// completion sink with what the backend reported about its connections.
+module camunda.pooladmission;
+
+@safe:
+
+import camunda.config : CamundaConfig, HttpPoolOverflow;
+import camunda.contract : InitiationAdmission, InitiationOverflow, PoolAcquire, TransportPoolState, splitTiming;
+import camunda.errors : BackpressureException, CamundaException, NetworkException, SendDeadlineException, SendStage;
+import camunda.http : HttpEngine, HttpRequest, HttpResult, HttpSink, WireRequest, engineClosedError, toWire;
+import camunda.safeio : Chan, JoinHandle, Lock, Locked, ThreadSafe, cancelStopAtExit, monoNowMs,
+    spawnBackground, stopAtExit;
+
+/// An admitted call: whether the kernel had it open a connection, and when.
+struct PoolSlot
+{
+    bool newConnection;
+    long admittedAtMs;
+    /// How long admission waited; deducted from the request timeout.
+    long waitedMs;
+}
+
+/// The transport pool for `cap` calls: HTTP/1.1 (one stream per
+/// connection), with `config`'s overflow policy and wait.
+TransportPoolState newTransportPool(long cap, const ref CamundaConfig config)
+{
+    const overflow = config.httpPoolOverflow == HttpPoolOverflow.block
+        ? InitiationOverflow.block : InitiationOverflow.failFast;
+    return TransportPoolState.make(cap, 1, overflow, config.httpPoolMaxWaitMs);
+}
+
+/// The request timeout left after waiting `waitedMs` for admission (at least 1 ms).
+long deductWait(long timeoutMs, long waitedMs) pure nothrow @nogc
+{
+    const left = timeoutMs - (waitedMs > 0 ? waitedMs : 0);
+    return left > 1 ? left : 1;
+}
+
+unittest
+{
+    assert(deductWait(200, 0) == 200);
+    assert(deductWait(200, 150) == 50);
+    assert(deductWait(200, 600) == 1);
+}
+
+/// Count one connection the backend opened that the kernel did not reserve
+/// (it replaced a closed one). The kernel has no transition for it outside
+/// `acquire`, so this does the same bookkeeping as `acquire`'s open.
+private void noteOpened(ref TransportPoolState p) pure nothrow @nogc
+{
+    p.open++;
+    if (p.lost > 0)
+    {
+        p.lost--;
+        if (p.reconnects < int.max) p.reconnects++;
+    }
+}
+
+/// Release a call in `p` (`Pool_Release`) from what the backend reported in
+/// `r` (`HttpResult.connectionsOpened` / `connectionGone`), applying the
+/// actual opens and closes together:
+///
+/// - a reservation (`reserved`: `acquire` counted a new connection) the call
+///   never used is rolled back, and is not a disconnect: a refused or
+///   timed-out dial, a call that never reached the wire;
+/// - a connection the call opened beyond its reservation replaced a pooled
+///   one that had closed (the server or the idle timeout): recorded closed
+///   and reopened, which counts a reconnect;
+/// - a connection gone when the call ended (`Connection: close`, a dropped
+///   socket) is recorded closed with the call on it.
+///
+/// Where the backend cannot tell (-1), the kernel's reservation stands and
+/// a failure after sending counts as a closed connection.
+void releaseSlot(ref TransportPoolState p, bool reserved, const ref HttpResult r) pure nothrow @nogc
+{
+    const failed = r.error.length > 0;
+    const neverSent = r.notSent || r.poolRejected || r.configError || r.authError
+        || (failed && r.stage == SendStage.notSent);
+    long opened = r.connectionsOpened;
+    int gone = r.connectionGone;
+    if (opened < 0) opened = reserved && !neverSent ? 1 : 0;
+    if (gone < 0) gone = failed && !neverSent ? 1 : 0;
+    // A dial that never carried the request is not an open connection,
+    // and its failure is not a disconnect.
+    if (neverSent && gone == 1 && opened > 0)
+    {
+        opened--;
+        gone = 0;
+    }
+    const res = reserved ? 1 : 0;
+    if (opened < res)
+    {
+        if (p.open > 0) p.open--;
+    }
+    else
+        foreach (_; res .. opened)
+        {
+            p.connectionClosed(0);
+            noteOpened(p);
+        }
+    if (gone == 1)
+    {
+        p.connectionClosed(1);
+        p.release(true);
+    }
+    else p.release(false);
+}
+
+unittest // releaseSlot: actual opens and closes, reservations rolled back
+{
+    HttpResult ok;
+    ok.connectionsOpened = 1;
+    ok.connectionGone = 0;
+    // Reserved and used: one idle connection afterwards.
+    auto p = TransportPoolState.make(1, 1, InitiationOverflow.failFast, 0);
+    assert(p.acquire(0).newConnection);
+    releaseSlot(p, true, ok);
+    assert(p.open == 1 && p.inFlight == 0 && p.idleStreams == 1 && p.reconnects == 0);
+
+    // A refused first dial: rolled back, no connection, no reconnect later.
+    HttpResult refused;
+    refused.error = "Couldn't connect to server";
+    refused.stage = SendStage.notSent;
+    refused.connectionsOpened = 1;
+    refused.connectionGone = 1;
+    auto q = TransportPoolState.make(1, 1, InitiationOverflow.failFast, 0);
+    assert(q.acquire(0).newConnection);
+    releaseSlot(q, true, refused);
+    assert(q.open == 0 && q.lost == 0 && q.inFlight == 0);
+    assert(q.acquire(0).newConnection);
+    releaseSlot(q, true, ok);
+    assert(q.reconnects == 0, "a refused dial counted as a disconnect");
+
+    // A synchronous configuration error: nothing opened, nothing closed.
+    HttpResult cfg;
+    cfg.error = "bad TLS option";
+    cfg.configError = true;
+    auto c = TransportPoolState.make(1, 1, InitiationOverflow.failFast, 0);
+    assert(c.acquire(0).newConnection);
+    releaseSlot(c, true, ok);
+    assert(!c.acquire(0).newConnection);
+    releaseSlot(c, false, cfg);
+    assert(c.open == 1 && c.lost == 0, "a configuration error closed a healthy socket");
+
+    // Cap 1: libcurl replaced a stale idle connection. The close and the
+    // replacement apply together, on this call.
+    HttpResult replaced = ok;
+    auto s = TransportPoolState.make(1, 1, InitiationOverflow.failFast, 0);
+    assert(s.acquire(0).newConnection);
+    releaseSlot(s, true, ok);
+    assert(!s.acquire(0).newConnection);
+    releaseSlot(s, false, replaced);
+    assert(s.open == 1 && s.lost == 0 && s.reconnects == 1);
+
+    // `Connection: close` on a 200: the socket is gone afterwards.
+    HttpResult closed = ok;
+    closed.connectionGone = 1;
+    auto k = TransportPoolState.make(1, 1, InitiationOverflow.failFast, 0);
+    assert(k.acquire(0).newConnection);
+    releaseSlot(k, true, closed);
+    assert(k.open == 0 && k.lost == 1 && k.inFlight == 0 && k.orphaned == 0);
+    assert(k.acquire(0).newConnection && k.reconnects == 1);
+
+    // Unknown (WinHTTP): the reservation stands; a sent failure closes it.
+    HttpResult unknown;
+    auto w = TransportPoolState.make(1, 1, InitiationOverflow.failFast, 0);
+    assert(w.acquire(0).newConnection);
+    releaseSlot(w, true, unknown);
+    assert(w.open == 1);
+    HttpResult dropped;
+    dropped.error = "connection reset";
+    dropped.stage = SendStage.sent;
+    assert(!w.acquire(0).newConnection);
+    releaseSlot(w, false, dropped);
+    assert(w.open == 0 && w.lost == 1 && w.inFlight == 0);
+}
+
+/// An asynchronous call waiting for a slot.
+private struct Waiter
+{
+    WireRequest req;
+    ThreadSafe!HttpSink sink;
+    long tag;
+    long startMs;
+    /// Its own request timeout (`long.max`: none).
+    long budgetMs;
+}
+
+/// What to do, outside the locks, with a waiter the queue moved on.
+private struct Action
+{
+    Waiter w;
+    /// Admitted: submit with this slot; otherwise deliver `failure`.
+    bool admitted;
+    PoolSlot slot;
+    HttpResult failure;
+}
+
+/// One transport pool with its admission queue. A transport has two
+/// (`Transport`): ordinary calls, and long polls (job activation,
+/// `awaitCompletion`) with their own cap, so long polls can never take the
+/// slots job completions need.
+final class AdmissionPool
+{
+    private shared Locked!TransportPoolState _pool;
+    private HttpEngine _engine;
+    /// The setting that sets the cap, for messages.
+    private string _capName;
+    private long _cap;
+    private bool _block;
+    private long _maxWaitMs;
+    // The asynchronous queue, under `_qlock` (taken before the pool's lock,
+    // never after it).
+    private Lock _qlock;
+    private Waiter[] _waiters;
+    private bool _closed;
+    private bool _reaping;
+    /// Set when the queue changes, so the reaper recomputes its deadline.
+    private shared bool _wake;
+    // The reaper thread (running, or the last one), under `_threadLock`.
+    private Lock _threadLock;
+    private JoinHandle _reaper;
+    private size_t _exitStop;
+
+    /// A pool of `cap` calls on `engine`, with `config`'s overflow policy.
+    this(HttpEngine engine, long cap, string capName, const ref CamundaConfig config)
+    {
+        import core.atomic : atomicStore;
+        atomicStore(_pool, new shared Locked!TransportPoolState(newTransportPool(cap, config)));
+        _engine = engine;
+        _capName = capName;
+        _cap = cap;
+        _block = config.httpPoolOverflow == HttpPoolOverflow.block;
+        _maxWaitMs = config.httpPoolMaxWaitMs;
+        _qlock = new Lock;
+        _threadLock = new Lock;
+    }
+
+    /// This pool as a value other threads may hold.
+    ThreadSafe!AdmissionPool threadSafe()
+    {
+        // The kernel state is `Locked`, the queue is under `_qlock`, the
+        // reaper fields under `_threadLock`, `_wake` is atomic, the rest is
+        // fixed at construction, and `HttpEngine` locks its own.
+        return ThreadSafe!AdmissionPool.assumeThreadSafe(this);
+    }
+
+    private shared(Locked!TransportPoolState) pool()
+    {
+        import core.atomic : atomicLoad;
+        return atomicLoad(_pool);
+    }
+
+    /// A snapshot of the kernel state.
+    TransportPoolState snapshot() { return pool.get(); }
+
+    /// Calls waiting in the asynchronous queue.
+    size_t queued() { return _qlock.run(() => _waiters.length); }
+
+    private BackpressureException rejected(long waitedMs) const
+    {
+        import std.conv : to;
+        return new BackpressureException("transport pool full: " ~ _cap.to!string
+            ~ " calls in flight (" ~ _capName ~ ")"
+            ~ (_block ? ", waited " ~ waitedMs.to!string ~ " ms" : ""));
+    }
+
+    private static string budgetMessage(long waitedMs)
+    {
+        import std.conv : to;
+        return "request timed out after " ~ waitedMs.to!string ~ " ms waiting for a transport pool slot";
+    }
+
+    private enum sendBeforeMessage =
+        "not sent: the latest send time passed while waiting for a transport pool slot";
+
+    /// Admit a call on this thread (`Pool_Acquire`): at once under the cap;
+    /// over it, FAIL_FAST raises and BLOCK waits on this thread until a slot
+    /// frees, raising `BackpressureException` (status 0, nothing sent) once
+    /// it has waited the pool's maximum. It never waits past the request's
+    /// own timeout (`requestBudgetMs`, a not-sent `NetworkException`) or its
+    /// latest send time (`sendBeforeMonoMs`, `SendDeadlineException`).
+    PoolSlot admit(long requestBudgetMs = long.max, long sendBeforeMonoMs = long.max)
+    {
+        const start = monoNowMs;
+        bool first = true;
+        for (;;)
+        {
+            PoolAcquire r;
+            long now;
+            int stop; // 1 budget, 2 send time
+            pool.update((ref TransportPoolState p) {
+                // Sampled under the lock: a descheduled waiter never submits
+                // a stale elapsed time. The first probe always asks with zero
+                // wait, so a clock tick before the lock cannot reject an idle
+                // pool.
+                now = monoNowMs;
+                const waited = first ? 0 : now - start;
+                if (now >= sendBeforeMonoMs) { stop = 2; return; }
+                // The pool deadline wins when it expires first.
+                if (!first && waited >= requestBudgetMs && !(_block && waited >= _maxWaitMs))
+                {
+                    stop = 1;
+                    return;
+                }
+                r = p.acquire(waited);
+            });
+            first = false;
+            if (stop == 2) throw new SendDeadlineException(sendBeforeMessage);
+            if (stop == 1)
+            {
+                auto n = new NetworkException(budgetMessage(now - start));
+                n.stage = SendStage.notSent;
+                throw n;
+            }
+            final switch (r.admission)
+            {
+            case InitiationAdmission.admitted:
+                return PoolSlot(r.newConnection, now, now - start);
+            case InitiationAdmission.wait:
+                const elapsed = now - start;
+                long left = _maxWaitMs - elapsed;
+                if (requestBudgetMs - elapsed < left) left = requestBudgetMs - elapsed;
+                if (sendBeforeMonoMs != long.max && sendBeforeMonoMs - now < left) left = sendBeforeMonoMs - now;
+                pool.await((ref const TransportPoolState p) => p.inFlight < p.cap,
+                    (ref TransportPoolState p) {}, left > 1 ? left : 1);
+                break;
+            case InitiationAdmission.rejected:
+                throw rejected(now - start);
+            }
+        }
+    }
+
+    /// Admit `req` and submit it to the engine without blocking: at once
+    /// under the cap; over it, FAIL_FAST delivers a `poolRejected` result
+    /// and BLOCK queues the call. A queued call is admitted when a slot is
+    /// released, and fails when its deadline passes first (the pool's
+    /// maximum wait, its request timeout, or its latest send time, which
+    /// delivers `notSent`). Every result reaches `sink`, carrying `tag`.
+    void submit(ref HttpRequest req, ThreadSafe!HttpSink sink, long tag)
+    {
+        import core.atomic : atomicStore;
+        req.pooled = true;
+        auto w = Waiter(toWire(req), sink, tag, monoNowMs, req.timeoutMs > 0 ? req.timeoutMs : long.max);
+        Action[] actions;
+        bool startReaper, closed;
+        _qlock.run({
+            if (_closed)
+            {
+                closed = true;
+                return;
+            }
+            _waiters ~= w;
+            atomicStore(_wake, true);
+            // Wakes the reaper too (every update notifies the pool's waiters).
+            pool.update((ref TransportPoolState p) { step(p, monoNowMs, actions); });
+            if (_waiters.length && !_reaping)
+            {
+                _reaping = true;
+                startReaper = true;
+            }
+        });
+        if (closed)
+        {
+            deliverQuietly(w, closedResult());
+            return;
+        }
+        run(actions);
+        if (startReaper) spawnReaper();
+    }
+
+    /// Release `slot` with the call's result (in the engine's completion
+    /// sink, before the result is passed on), then admit queued calls.
+    void release(PoolSlot slot, const ref HttpResult r)
+    {
+        Action[] actions;
+        _qlock.run({
+            pool.update((ref TransportPoolState p) {
+                releaseSlot(p, slot.newConnection, r);
+                if (!_closed) step(p, monoNowMs, actions);
+            });
+        });
+        run(actions);
+    }
+
+    /// Expire overdue waiters, then admit from the head while slots are
+    /// free. Runs under `_qlock` and the pool's lock.
+    private void step(ref TransportPoolState p, long now, ref Action[] actions)
+    {
+        if (!_waiters.length) return;
+        Waiter[] keep;
+        foreach (ref w; _waiters)
+        {
+            const waited = now - w.startMs;
+            HttpResult f;
+            if (now >= w.req.sendBeforeMonoMs)
+            {
+                f.notSent = true;
+                f.error = sendBeforeMessage;
+            }
+            else if (waited >= w.budgetMs && !(_block && waited >= _maxWaitMs))
+            {
+                f.error = budgetMessage(waited);
+                f.stage = SendStage.notSent;
+            }
+            else if (_block && waited >= _maxWaitMs)
+            {
+                // The kernel rejects a call that has waited its maximum.
+                f.poolRejected = true;
+                f.stage = SendStage.notSent;
+                f.error = rejected(waited).msg;
+            }
+            else
+            {
+                keep ~= w;
+                continue;
+            }
+            actions ~= Action(w, false, PoolSlot.init, f);
+        }
+        // Admit in arrival order while the kernel has room.
+        size_t taken;
+        foreach (ref w; keep)
+        {
+            const waited = now - w.startMs;
+            const a = p.acquire(waited);
+            if (a.admission == InitiationAdmission.wait) break;
+            taken++;
+            if (a.admission == InitiationAdmission.admitted)
+            {
+                actions ~= Action(w, true, PoolSlot(a.newConnection, now, waited));
+                continue;
+            }
+            HttpResult f;
+            f.poolRejected = true;
+            f.stage = SendStage.notSent;
+            f.error = rejected(waited).msg;
+            actions ~= Action(w, false, PoolSlot.init, f);
+        }
+        _waiters = keep[taken .. $];
+    }
+
+    /// Submit the admitted calls, deliver the failed ones.
+    private void run(Action[] actions)
+    {
+        foreach (ref a; actions)
+        {
+            if (!a.admitted)
+            {
+                deliverQuietly(a.w, a.failure);
+                continue;
+            }
+            auto req = a.w.req.toRequest;
+            if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, a.slot.waitedMs);
+            auto sink = PoolSink.of(threadSafe, a.slot, a.w.sink);
+            try _engine.submit(req, sink, a.w.tag);
+            catch (Exception e)
+            {
+                HttpResult r;
+                r.error = e.msg;
+                r.configError = true;
+                release(a.slot, r);
+                deliverQuietly(a.w, r);
+            }
+        }
+    }
+
+    private static HttpResult closedResult()
+    {
+        HttpResult r;
+        r.error = engineClosedError;
+        r.configError = true;
+        return r;
+    }
+
+    private static void deliverQuietly(const ref Waiter w, HttpResult r)
+    {
+        r.tag = w.tag;
+        try w.sink.get.deliver(r);
+        catch (Exception) {}
+    }
+
+    private void spawnReaper()
+    {
+        _threadLock.run({
+            // The last reaper gave up under `_qlock` and takes no lock after
+            // that, so this only waits for it to return.
+            _reaper.join(false);
+            _reaper = spawnBackground(&reapLoop, threadSafe);
+            if (_exitStop == 0)
+            {
+                // Stop it at runtime exit unless the pool is closed first.
+                auto self = this;
+                _exitStop = stopAtExit(() nothrow @safe {
+                    try self.close();
+                    catch (Exception) {}
+                });
+            }
+        });
+    }
+
+    /// Expires queued calls at their deadlines (a release admits them
+    /// before that). Exits when the queue is empty.
+    private static void reapLoop(ThreadSafe!AdmissionPool self)
+    {
+        import core.atomic : atomicLoad, atomicStore;
+        auto q = self.get;
+        for (;;)
+        {
+            Action[] actions;
+            bool exit;
+            long wait;
+            atomicStore(q._wake, false);
+            q._qlock.run({
+                const now = monoNowMs;
+                if (!q._closed) q.pool.update((ref TransportPoolState p) { q.step(p, now, actions); });
+                if (q._closed || !q._waiters.length)
+                {
+                    q._reaping = false;
+                    exit = true;
+                    return;
+                }
+                wait = q.nextDeadline - now;
+            });
+            q.run(actions);
+            if (exit) return;
+            if (wait > 0)
+            {
+                const until = monoNowMs + wait;
+                // Woken early by a change to the queue (a new waiter, close).
+                q.pool.await((ref const TransportPoolState p) => atomicLoad(q._wake) || monoNowMs >= until,
+                    (ref TransportPoolState p) {}, wait);
+            }
+        }
+    }
+
+    /// The earliest instant a queued call expires (under `_qlock`).
+    private long nextDeadline()
+    {
+        long next = long.max;
+        foreach (ref w; _waiters)
+        {
+            long d = w.req.sendBeforeMonoMs;
+            if (w.budgetMs != long.max && w.startMs + w.budgetMs < d) d = w.startMs + w.budgetMs;
+            if (_block && w.startMs + _maxWaitMs < d) d = w.startMs + _maxWaitMs;
+            if (d < next) next = d;
+        }
+        return next == long.max ? monoNowMs + 1_000 : next;
+    }
+
+    /// Refuse new calls, end the queued ones (the engine is closed), and
+    /// join the reaper. Idempotent.
+    void close()
+    {
+        import core.atomic : atomicStore;
+        Waiter[] ended;
+        _qlock.run({
+            _closed = true;
+            ended = _waiters;
+            _waiters = null;
+            atomicStore(_wake, true);
+        });
+        pool.update((ref TransportPoolState p) {}); // wake the reaper
+        foreach (ref w; ended) deliverQuietly(w, closedResult());
+        JoinHandle h;
+        size_t exitStop;
+        _threadLock.run({
+            h = _reaper;
+            _reaper = JoinHandle.init;
+            exitStop = _exitStop;
+            _exitStop = 0;
+        });
+        scope (exit) cancelStopAtExit(exitStop);
+        h.join(false);
+    }
+
+    /// Admit, submit and wait on this thread for a synchronous call; the
+    /// slot is released in the engine's completion sink, before the caller
+    /// wakes. Returns the result, with the queued / server split.
+    HttpResult perform(ref HttpRequest req)
+    {
+        const slot = admit(req.timeoutMs > 0 ? req.timeoutMs : long.max, req.sendBeforeMonoMs);
+        req.pooled = true;
+        if (req.timeoutMs > 0) req.timeoutMs = deductWait(req.timeoutMs, slot.waitedMs);
+        auto ch = Chan!HttpResult.make;
+        import camunda.http : ChanSink;
+        try _engine.submit(req, PoolSink.of(threadSafe, slot, ChanSink.of(ch)), 0);
+        catch (Exception e)
+        {
+            HttpResult r;
+            r.error = e.msg;
+            r.configError = true;
+            release(slot, r);
+            throw e;
+        }
+        HttpResult r;
+        ch.take(r);
+        return r;
+    }
+}
+
+/// Releases a call's slot when its result arrives (on the engine's thread),
+/// fills in its queued / server split, then passes the result on.
+private final class PoolSink : HttpSink
+{
+    private ThreadSafe!AdmissionPool pool;
+    private PoolSlot slot;
+    private ThreadSafe!HttpSink inner;
+
+    static ThreadSafe!HttpSink of(ThreadSafe!AdmissionPool pool, PoolSlot slot, ThreadSafe!HttpSink inner)
+    {
+        auto s = new PoolSink;
+        s.pool = pool;
+        s.slot = slot;
+        s.inner = inner;
+        // Immutable after construction; the pool and `inner` are
+        // thread-safe by their own claims.
+        return ThreadSafe!HttpSink.assumeThreadSafe(s);
+    }
+
+    override void deliver(HttpResult r)
+    {
+        if (!r.error.length && r.response.sentAtMs != 0)
+        {
+            // Only when the backend knows when the request went out
+            // (libcurl); otherwise the split stays unset (WinHTTP).
+            const t = splitTiming(slot.admittedAtMs, r.response.sentAtMs,
+                r.response.respondedAtMs ? r.response.respondedAtMs : monoNowMs);
+            r.response.queuedMs = t.queuedMs;
+            r.response.serverMs = t.serverMs;
+        }
+        pool.get.release(slot, r);
+        inner.get.deliver(r);
+    }
+}
+
+// FAIL_FAST raises at once over the cap; BLOCK waits on the calling thread
+// and raises once it has waited its maximum; the latest send time and the
+// request timeout bound the wait too.
+unittest
+{
+    import std.exception : collectException;
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_OVERFLOW": "FAIL_FAST"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    const a = pool.admit();
+    assert(a.newConnection);
+    auto e = collectException!BackpressureException(pool.admit());
+    assert(e !is null && e.status == 0 && e.attempts == 0);
+    HttpResult ok;
+    ok.connectionsOpened = 1;
+    ok.connectionGone = 0;
+    pool.release(a, ok);
+    assert(!pool.admit().newConnection, "a released connection is reused");
+
+    auto bcfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30"]);
+    auto b = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", bcfg);
+    b.admit();
+    const start = monoNowMs;
+    assert(collectException!BackpressureException(b.admit()) !is null);
+    assert(monoNowMs - start >= 30, "BLOCK gave up before maxWaitMs");
+    // The latest send time ends the wait first, as not sent.
+    auto lcfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto l = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", lcfg);
+    l.admit();
+    const t0 = monoNowMs;
+    assert(collectException!SendDeadlineException(l.admit(long.max, t0 + 20)) !is null);
+    assert(monoNowMs - t0 < 5_000, "waited past the latest send time");
+    auto n = collectException!NetworkException(l.admit(20));
+    assert(n !is null && n.stage == SendStage.notSent);
+}
+
+version (unittest) private final class Collect : HttpSink
+{
+    private Chan!HttpResult ch;
+    this(Chan!HttpResult ch) { this.ch = ch; }
+    override void deliver(HttpResult r) { ch.put(r); }
+}
+
+// Asynchronous admission never blocks the caller: over the cap a call
+// queues, a release admits it (on the releasing thread), and a queued call
+// whose latest send time passes is delivered as not sent, whose wait runs
+// out as backpressure.
+unittest
+{
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "200"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    const held = pool.admit();
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+
+    // Bounded by its latest send time: delivered as not sent, quickly.
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 10_000;
+    a.sendBeforeMonoMs = monoNowMs + 20;
+    const t0 = monoNowMs;
+    pool.submit(a, sink, 1);
+    assert(monoNowMs - t0 < 100, "submit blocked");
+    assert(pool.queued == 1);
+    HttpResult r;
+    ch.take(r);
+    assert(r.tag == 1 && r.notSent && !r.poolRejected, r.error);
+    assert(collectSendDeadline(r));
+
+    // Unbounded: waits the pool's maximum, then backpressure (status 0).
+    HttpRequest b = a;
+    b.sendBeforeMonoMs = long.max;
+    pool.submit(b, sink, 2);
+    ch.take(r);
+    assert(r.tag == 2 && r.poolRejected && monoNowMs - t0 >= 200, r.error);
+
+    // A release admits the next queued call (it then fails to connect to
+    // the discard port, which releases its own slot).
+    HttpRequest c = b;
+    c.timeoutMs = 2_000;
+    pool.submit(c, sink, 3);
+    assert(pool.queued == 1);
+    HttpResult freed;
+    freed.connectionsOpened = 0;
+    freed.connectionGone = 0;
+    pool.release(held, freed);
+    assert(pool.queued == 0, "a release did not admit the queued call");
+    ch.take(r);
+    assert(r.tag == 3 && !r.poolRejected && !r.notSent);
+    assert(pool.snapshot.inFlight == 0);
+}
+
+version (unittest) private bool collectSendDeadline(const HttpResult r)
+{
+    import std.exception : collectException;
+    return collectException!SendDeadlineException(r.get) !is null;
+}

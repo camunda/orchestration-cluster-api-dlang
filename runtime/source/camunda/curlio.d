@@ -526,7 +526,9 @@ private string rcText(int rc) @trusted
 /// Take finished `t` off `multi` and read its result; its handle goes back
 /// to `spare`. `connects` is how many new connections it opened.
 /// `@trusted`: `t.easy` is a live handle of this thread that `start` added
-/// to `multi`; the header list is freed only after the handle is removed.
+/// to `multi`; the header list is freed only after the handle is removed;
+/// each `curl_easy_getinfo` writes one value of the type its info names
+/// (CURLINFO_ACTIVESOCKET: one `curl_socket_t`) to the address given.
 private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     out long connects) @trusted
 {
@@ -542,14 +544,37 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     c_long requestSize = 0;
     curl_easy_getinfo(t.easy, CurlInfo.pretransfer_time, &pretransfer);
     curl_easy_getinfo(t.easy, CurlInfo.request_size, &requestSize);
+    // Transfer start until the last byte arrived (#199: `serverMs`). Read
+    // here, not on delivery: `step` may return several transfers at once,
+    // and copying an earlier one's body must not count toward this one.
+    double total = 0;
+    curl_easy_getinfo(t.easy, CurlInfo.total_time, &total);
+    // Whether the connection this transfer used is still in the cache:
+    // libcurl drops it on `Connection: close` or a failed socket.
+    // libcurl before 7.45 has no CURLINFO_ACTIVESOCKET: -1, unknown.
+    int gone = -1;
+    {
+        version (Windows) alias Sock = size_t; // SOCKET
+        else alias Sock = int;
+        enum activeSocket = cast(CurlInfo) (0x500000 + 44); // CURLINFO_SOCKET + 44
+        Sock sock = cast(Sock) -1;
+        if (curl_easy_getinfo(t.easy, activeSocket, &sock) == 0) gone = sock == cast(Sock) -1 ? 1 : 0;
+    }
     connects = opened;
     curl_multi_remove_handle(multi, t.easy);
     curl_slist_free_all(cast(curl_slist*) t.headers);
     t.headers = null;
     recycle(spare, t.easy);
     t.easy = null;
+    r.connectionsOpened = opened;
+    r.connectionGone = gone;
     if (code != 0 && t.sendDeadlineHit)
-        return sendDeadlineResult(t.sub);
+    {
+        auto d = sendDeadlineResult(t.sub);
+        d.connectionsOpened = opened;
+        d.connectionGone = gone;
+        return d;
+    }
     if (code != 0 && t.resendStopped)
     {
         // The request went out once; the connection closed before any answer.
@@ -568,9 +593,13 @@ private HttpResult finish(CURLM* multi, Transfer t, int code, ref CURL*[] spare,
     }
     r.response.status = cast(int) status;
     r.response.connects = opened;
-    r.response.respondedAtMs = monoNowMs;
-    // pretransfer: start until the request is about to go out (after DNS,
-    // connect and TLS, or at once on a reused connection).
+    // Both from libcurl's own timings of this transfer, on the same start:
+    // pretransfer is when the request is about to go out (after DNS,
+    // connect and TLS, or at once on a reused connection), total when the
+    // response was complete.
+    const now = monoNowMs;
+    const respondedAt = t.startedMs + cast(long) (total * 1000);
+    r.response.respondedAtMs = total > 0 && respondedAt < now ? respondedAt : now;
     const sentAt = t.startedMs + cast(long) (pretransfer * 1000);
     r.response.sentAtMs = sentAt < r.response.respondedAtMs ? sentAt : r.response.respondedAtMs;
     r.response.contentType = t.contentType;
