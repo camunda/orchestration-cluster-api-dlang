@@ -395,7 +395,10 @@ reports `queuedMs` (admission until its bytes are on the wire) and
 `serverMs` (from then until the response), from libcurl's transfer timings.
 Connection reuse for process creation and the timing split cover libcurl
 only: on Windows (WinHTTP) a create always opens a new connection, and
-`queuedMs` / `serverMs` stay 0. The connections and
+`queuedMs` / `serverMs` stay 0. Reusing a connection for a create also
+needs libcurl 7.80 or later (its pre-send hook rules out a hidden
+re-send). With libcurl 7.68 to 7.79 every create opens a new HTTP/1.1
+connection; the pool's cap still bounds them, but they are not reused. The connections and
 file descriptors a client uses therefore do not grow with the number of
 threads that send requests, and a slow engine link does not hold up
 threads that are not waiting for a response. Hand the client to threads you

@@ -954,6 +954,23 @@ final class HttpEngine
         catch (Exception) {}
     }
 
+    /// Register `f`, called (on the engine's I/O thread, with no engine
+    /// lock held) each time the engine drops its connection cache: every
+    /// idle pooled connection is closed then (e.g. the idle I/O thread
+    /// exits). Admission pools use it to forget those sockets.
+    void onCacheDropped(void delegate() @safe nothrow f)
+    {
+        lock.run({ cacheDropped ~= f; });
+    }
+
+    private void delegate() @safe nothrow[] cacheDropped;
+
+    private void notifyCacheDropped()
+    {
+        auto fs = lock.run(() => cacheDropped.dup);
+        foreach (f; fs) f();
+    }
+
     package void counted(long newConnections)
     {
         import core.atomic : atomicOp;
@@ -972,12 +989,15 @@ final class HttpEngine
         /// stopped) unless a request arrived meanwhile.
         package bool detach()
         {
-            return lock.run({
+            const gone = lock.run({
                 if (queue.tryTake(pendingAfterDetach)) return false;
                 running = false;
                 multi = null;
                 return true;
             });
+            // The multi handle and its connection cache go with the thread.
+            if (gone) notifyCacheDropped();
+            return gone;
         }
 
         /// Whether `close` was called (the I/O thread then ends everything
@@ -998,6 +1018,7 @@ final class HttpEngine
                 running = false;
                 multi = null;
             });
+            notifyCacheDropped();
         }
     }
 

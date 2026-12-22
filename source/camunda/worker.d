@@ -1014,6 +1014,7 @@ final class JobWorker
             inFlight[tag] = p;
             // A retry carries its latest send time: the transport enforces it
             // after authentication and again when a connection is free.
+            // Every attempt carries the run's cancellation into admission.
             try
             {
                 version (unittest) if (failSubmitFromAttempt > 0 && p.attempts >= failSubmitFromAttempt)
@@ -1021,7 +1022,7 @@ final class JobWorker
                 transport.submitJson("POST", p.command.path, p.command.body_, sink, tag,
                     false, 0, p.attempts > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
                         p.unknownSeen, commandRetry, p.deadlineMs) : long.max,
-                    p.attempts > 1 ? retryCancel : null);
+                    retryCancel); // every attempt: one queued past the shutdown cutoff is never sent
             }
             catch (Exception e)
             {

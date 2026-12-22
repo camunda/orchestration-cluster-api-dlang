@@ -321,7 +321,7 @@ final class Transport
                 req.rawBody = payload.dup;
                 // A raw JSON create that awaits completion waits like one
                 // built from a `JSONValue`: keep it off the ordinary pool.
-                req.longPoll = req.longPoll || isRawLongWait(method, path, contentType, req.rawBody);
+                req.longPoll = req.longPoll || isRawLongWait(method, path, effectiveContentType(req), req.rawBody);
                 req.freshConnection = needsFreshConnection(method, path, fenced);
                 req.singleSend = needsSingleSend(method, path);
                 applySendBefore(req, sendBeforeMs);
@@ -471,11 +471,18 @@ final class Transport
             const sendBefore = attempt > 1
                 ? jobCommandSendBeforeMs(kind, fenced, unknownSeen, commandRetry, deadline)
                 : long.max;
-            // A retry carries the cancellation into pool admission: it may
-            // wait for a slot past the worker's shutdown deadline.
-            try return once(sendBefore, attempt > 1 ? lease.cancel : null);
+            // Every attempt, the first included, carries the cancellation
+            // into pool admission: it may wait for a slot past the worker's
+            // shutdown deadline, when no worker reads its result.
+            try return once(sendBefore, lease.cancel);
             catch (AdmissionCancelledException e)
             {
+                // The first attempt: nothing was sent at all.
+                if (last is null)
+                {
+                    noteJobCommandFailure(e, key, false);
+                    throw e;
+                }
                 // Not sent: cancelled while waiting for a slot. The outcome
                 // is what the attempts so far left.
                 if (unknownSeen)
@@ -1192,6 +1199,32 @@ unittest
     assert(isRawLongWait("POST", "/jobs/activation", "application/json", cast(const(ubyte)[]) `{}`));
     assert(isRawLongWait("POST", "/process-instances", "application/json",
         cast(const(ubyte)[]) `{"await\u0043ompletion":true}`));
+}
+
+/// The content type the backends send `req` with: an explicit
+/// `Content-Type` header (any case) wins, then `req.contentType`, then
+/// JSON (both backends default a body without one to `application/json`).
+string effectiveContentType(const ref HttpRequest req)
+{
+    import std.uni : sicmp;
+    foreach (k, v; req.headers)
+        if (sicmp(k, "content-type") == 0) return v;
+    return req.contentType.length ? req.contentType : "application/json";
+}
+
+unittest
+{
+    // Review: classify a raw body with the content type actually sent.
+    HttpRequest r;
+    assert(effectiveContentType(r) == "application/json");
+    r.contentType = "multipart/form-data; boundary=x";
+    assert(effectiveContentType(r) == "multipart/form-data; boundary=x");
+    r.headers["CONTENT-TYPE"] = "application/json";
+    assert(effectiveContentType(r) == "application/json");
+    r.contentType = null;
+    r.headers = null;
+    r.headers["content-type"] = "text/plain";
+    assert(effectiveContentType(r) == "text/plain");
 }
 
 /// Whether `contentType` is JSON (`application/json`, any parameters).
@@ -2750,10 +2783,18 @@ unittest
         joined = true;
         int sent;
         count.take(sent);
-        // Set during attempt `cancelAt`: a retry (attempt > 1) carries the
+        // Set during attempt `cancelAt`: every attempt carries the
         // cancellation into pool admission, so that attempt is not sent.
-        const want = cancelAt == 0 ? 1 : cancelAt > 1 ? cancelAt - 1 : cancelAt;
+        // Set before or during the first (0, 1): nothing is sent at all.
+        const want = cancelAt == 0 ? 0 : cancelAt - 1;
         assert(sent == want, format("cancelAt %s: %s requests, want %s", cancelAt, sent, want));
+        if (cancelAt <= 1)
+        {
+            import camunda.pooladmission : AdmissionCancelledException;
+            assert(cast(AdmissionCancelledException) err !is null, err is null ? "no error" : err.msg);
+            assert(isJobCommandFailureFor(err, "1"));
+            continue;
+        }
         auto api = cast(ApiException) err;
         assert(api !is null && api.status == 503, err is null ? "no error" : err.msg);
         assert(isJobCommandFailureFor(err, "1"));

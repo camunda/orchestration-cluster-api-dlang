@@ -79,6 +79,27 @@ private void noteOpened(ref TransportPoolState p) pure nothrow @nogc
     }
 }
 
+/// Every idle open connection in `p` closed (the backend dropped its
+/// connection cache); connections carrying a call stay open.
+void dropIdleConnections(ref TransportPoolState p) pure nothrow @nogc
+{
+    while (p.open > 0 && p.idleStreams > 0) p.connectionClosed(0);
+}
+
+unittest
+{
+    auto p = TransportPoolState.make(3, 1, InitiationOverflow.failFast, 0);
+    p.acquire(0);
+    p.acquire(0);
+    p.release();
+    assert(p.open == 2 && p.inFlight == 1);
+    dropIdleConnections(p);
+    assert(p.open == 1 && p.inFlight == 1 && p.lost == 1);
+    p.release();
+    dropIdleConnections(p);
+    assert(p.open == 0);
+}
+
 /// Release a call in `p` (`Pool_Release`) from what the backend reported in
 /// `r` (`HttpResult.connectionsOpened` / `connectionGone`), applying the
 /// actual opens and closes together:
@@ -264,6 +285,13 @@ final class AdmissionPool
         _maxWaitMs = config.httpPoolMaxWaitMs;
         _qlock = new Lock;
         _threadLock = new Lock;
+        // The engine closes every idle cached socket when it drops its
+        // cache: count them closed, so the next admission never reuses one.
+        auto self = this;
+        engine.onCacheDropped(() nothrow @safe {
+            try self.pool.update((ref TransportPoolState p) { dropIdleConnections(p); });
+            catch (Exception) {}
+        });
     }
 
     /// This pool as a value other threads may hold.
@@ -417,6 +445,8 @@ final class AdmissionPool
         auto w = Waiter(toWire(req), sink, tag, monoNowMs, req.timeoutMs > 0 ? req.timeoutMs : long.max, cancel);
         Action[] actions;
         bool startReaper, closed;
+        // Cancellation hooks are caller code: never run them under the locks.
+        auto cancelled = cancelledWaiters(isCancelled(cancel) ? cancel : null);
         _qlock.run({
             if (_closed)
             {
@@ -426,7 +456,7 @@ final class AdmissionPool
             _waiters ~= w;
             atomicStore(_wake, true);
             // Wakes the reaper too (every update notifies the pool's waiters).
-            pool.update((ref TransportPoolState p) { step(p, monoNowMs, actions); });
+            pool.update((ref TransportPoolState p) { step(p, monoNowMs, cancelled, actions); });
             if (_waiters.length && !_reaping)
             {
                 _reaping = true;
@@ -447,10 +477,11 @@ final class AdmissionPool
     void release(PoolSlot slot, const ref HttpResult r)
     {
         Action[] actions;
+        auto cancelled = cancelledWaiters();
         _qlock.run({
             pool.update((ref TransportPoolState p) {
                 releaseSlot(p, slot.newConnection, r);
-                if (!_closed) step(p, monoNowMs, actions);
+                if (!_closed) step(p, monoNowMs, cancelled, actions);
             });
         });
         run(actions);
@@ -483,10 +514,43 @@ final class AdmissionPool
         return which;
     }
 
-    /// Expire overdue waiters, then admit from the head while slots are
-    /// free. Runs under `_qlock` and the pool's lock.
-    private void step(ref TransportPoolState p, long now, ref Action[] actions)
+    /// The queued calls' cancellations that report cancelled, evaluated
+    /// outside every pool lock: a hook is caller code and may take an
+    /// application lock held by a thread that is submitting to this pool.
+    /// `extra` (when set) is added as already evaluated.
+    private RetryCancellation[] cancelledWaiters(RetryCancellation extra = null)
     {
+        RetryCancellation[] hooks;
+        _qlock.run({
+            foreach (ref w; _waiters)
+                if (w.cancel !is null) hooks ~= w.cancel;
+        });
+        RetryCancellation[] out_;
+        if (extra !is null) out_ ~= extra;
+        foreach (c; hooks)
+            if (isCancelled(c)) out_ ~= c;
+        return out_;
+    }
+
+    /// Expire overdue waiters and those whose cancellation was found set
+    /// (`cancelled`, evaluated before the locks), then admit from the head
+    /// while slots are free. Runs under `_qlock` and the pool's lock and
+    /// calls no caller code.
+    private void step(ref TransportPoolState p, long now, const(RetryCancellation)[] cancelled,
+        ref Action[] actions)
+    {
+        static bool among(const(RetryCancellation)[] set, const RetryCancellation c)
+        {
+            if (c is null) return false;
+            foreach (x; set)
+                if (x is c) return true;
+            return false;
+        }
+        version (unittest)
+        {
+            tlsInStep = true;
+            scope (exit) tlsInStep = false;
+        }
         if (!_waiters.length) return;
         Waiter[] keep;
         foreach (ref w; _waiters)
@@ -494,7 +558,7 @@ final class AdmissionPool
             const waited = now - w.startMs;
             HttpResult f;
             const e = expiry(now, w.startMs, w.budgetMs, w.req.sendBeforeMonoMs, true);
-            if (isCancelled(w.cancel))
+            if (among(cancelled, w.cancel))
             {
                 f.notSent = true;
                 f.error = cancelledMessage;
@@ -527,7 +591,10 @@ final class AdmissionPool
         size_t taken;
         foreach (ref w; keep)
         {
-            const waited = now - w.startMs;
+            // BLOCK with a zero maximum wait: ask the kernel with zero wait,
+            // so a clock tick since the call arrived cannot reject an idle
+            // pool (it admits, or rejects when full).
+            const waited = _block && _maxWaitMs == 0 ? 0 : now - w.startMs;
             const a = p.acquire(waited);
             if (a.admission == InitiationAdmission.wait) break;
             taken++;
@@ -631,9 +698,10 @@ final class AdmissionPool
             bool idle;
             long until;
             atomicStore(q._wake, false);
+            auto cancelled = q.cancelledWaiters();
             q._qlock.run({
                 const now = monoNowMs;
-                if (!q._closed) q.pool.update((ref TransportPoolState p) { q.step(p, now, actions); });
+                if (!q._closed) q.pool.update((ref TransportPoolState p) { q.step(p, now, cancelled, actions); });
                 idle = q._closed || !q._waiters.length;
                 if (!idle) until = q.nextDeadline;
             });
@@ -942,6 +1010,68 @@ unittest
     assert(pool.expiry(25, 0, 20, 20, true) == Expiry.send);
     assert(pool.expiry(25, 0, 20, long.max, true) == Expiry.pool);
     assert(pool.expiry(5, 0, 10, long.max, true) == Expiry.none);
+}
+
+version (unittest) private bool tlsInStep; // set while `step` runs (thread-local)
+
+// Review: cancellation hooks never run under the pool locks (they are
+// caller code and may take a lock another submitting thread holds).
+unittest
+{
+    static final class Probe : RetryCancellation
+    {
+        bool underLock;
+        bool on;
+        override bool retryCancelled()
+        {
+            if (tlsInStep) underLock = true;
+            return on;
+        }
+    }
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    const held = pool.admit();
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "POST";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 10_000;
+    auto c = new Probe;
+    pool.submit(a, sink, 1, c);
+    c.on = true;
+    HttpResult freed;
+    freed.connectionsOpened = 0;
+    freed.connectionGone = 0;
+    pool.release(held, freed);
+    HttpResult r;
+    ch.take(r);
+    assert(r.notSent && !c.underLock);
+}
+
+// Review: BLOCK with a zero maximum wait admits a queued call when a slot
+// frees, whatever time passed since it arrived.
+unittest
+{
+    auto engine = new HttpEngine(1);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "0"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    TransportPoolState p = pool.snapshot;
+    Action[] actions;
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "GET";
+    a.url = "http://127.0.0.1:9/a";
+    pool._waiters ~= Waiter(toWire(a), sink, 1, monoNowMs - 5, long.max, null);
+    pool.step(p, monoNowMs, null, actions);
+    assert(actions.length == 1 && actions[0].admitted, "an idle pool rejected a zero-wait call");
 }
 
 version (unittest) private final class FlagCancel : RetryCancellation
