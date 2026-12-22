@@ -9,7 +9,10 @@ eleven machines: `slots`, `backpressure`, `lease`, `rpc_gate`, `retry`
 (`Decide_Handler`), `settle` (`Settle_Step`, the REST + Falcon job-command
 settle lifecycle), `poll` (activation pacing), `auth` (client-scoped auth
 backoff) and `initiation` (initiation limiter, `Initiation_Step` and
-call-class routing). Do not edit the files by hand:
+call-class routing). `transport_pool.json` (`transportPool`, the
+transport pool of orchestration-cluster-api-ada#108) is copied unchanged from
+https://github.com/camunda/orchestration-cluster-api-ada/tree/e543980cb5439c0ae85ecf46575aaf1f169cd52c/spec/traces/transport_pool.json.
+Do not edit the files by hand:
 they are generated from the SPARK-proved `Camunda_Contract` package. To
 update, copy them from a newer commit of that repository and update the link.
 

@@ -1,6 +1,6 @@
 /// Golden-trace replay of `camunda.contract` against the traces generated
 /// from the SPARK-proved `Camunda_Contract` package (vendored under
-/// `tests/contract-traces/`, see its README): all eleven machines. Test-only.
+/// `tests/contract-traces/`, see its README): all twelve machines. Test-only.
 module camunda.contract_traces;
 
 @safe:
@@ -785,6 +785,74 @@ unittest // initiation.json: initiation limiter, initiationStep and call-class r
             assert(g.inFlight == num(ag, "inFlight"), where);
             assert(severityName(g.severity) == ag["severity"].str, where);
             assert(g.consecutive == num(ag, "consecutive"), where);
+            steps++;
+        }
+    }
+    assert(steps > 0);
+}
+
+unittest // transport_pool.json: Transport_Pool_State parity (transport.pool-overflow)
+{
+    size_t steps;
+    foreach (c; casesOf(import("transport_pool.json"), "transportPool"))
+    {
+        const name = c["name"].str;
+        auto init = c["initial"];
+        const ov = overflowOf(init["overflow"].str);
+        TransportPoolState p;
+        switch (init["sizing"].str)
+        {
+        case "fromCap":
+            p = TransportPoolState.make(num(init, "cap"), num(init, "streamsPerConnection"), ov, num(init, "maxWaitMs"));
+            break;
+        case "boundedToPool":
+            p = TransportPoolState.makeBounded(num(init, "connections"), num(init, "streamsPerConnection"),
+                num(init, "cap"), ov, num(init, "maxWaitMs"));
+            break;
+        default:
+            assert(false, name ~ ": unknown sizing " ~ init["sizing"].str);
+        }
+        foreach (i, evStep; c["steps"].arrayNoRef)
+        {
+            const where = name ~ "#" ~ i.to!string;
+            auto ev = evStep["event"];
+            auto output = evStep["output"];
+            switch (ev["type"].str)
+            {
+            case "acquire":
+                const r = p.acquire(num(ev, "waitedMs"));
+                assert(admissionName(r.admission) == output["admission"].str, where);
+                assert(r.newConnection == flag(output, "newConnection"), where);
+                break;
+            case "release":
+                p.release(flag(ev, "onClosedConnection"));
+                expectEmpty(output, where);
+                break;
+            case "connectionClosed":
+                p.connectionClosed(num(ev, "callsOnConnection"));
+                expectEmpty(output, where);
+                break;
+            case "timing":
+                const t = splitTiming(num(ev, "admittedAtMs"), num(ev, "sentAtMs"), num(ev, "respondedAtMs"));
+                assert(t.queuedMs == num(output, "queuedMs"), where);
+                assert(t.serverMs == num(output, "serverMs"), where);
+                break;
+            default:
+                assert(false, where ~ ": unknown event " ~ ev["type"].str);
+            }
+            auto st = evStep["state"];
+            assert(p.connections == num(st, "connections"), where);
+            assert(p.streams == num(st, "streamsPerConnection"), where);
+            assert(p.wire == num(st, "wireCapacity"), where);
+            assert(p.cap == num(st, "cap"), where);
+            assert(p.overflow == overflowOf(st["overflow"].str), where);
+            assert(p.maxWaitMs == num(st, "maxWaitMs"), where);
+            assert(p.inFlight == num(st, "inFlight"), where);
+            assert(p.open == num(st, "openConnections"), where);
+            assert(p.lost == num(st, "lostConnections"), where);
+            assert(p.orphaned == num(st, "orphanedCalls"), where);
+            assert(p.idleStreams == num(st, "idleStreams"), where);
+            assert(p.reconnects == num(st, "reconnects"), where);
             steps++;
         }
     }
