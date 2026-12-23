@@ -188,8 +188,13 @@ final class Transport
             2 * newTransportPool(_config.httpMaxLongPolls, _config).connections);
         // The extra engine slot is for unpooled requests (OAuth): the
         // ordinary pool's own cache keeps only its connections (#223).
+        // Each long-poll pool's cache keeps one pool's connections, not the
+        // doubled budget both long-poll pools share (#225).
         version (Windows) {} else
+        {
             _engine.limitPooledSockets(newTransportPool(_config.httpMaxConnections, _config).connections);
+            _engine.limitLongPollSockets(newTransportPool(_config.httpMaxLongPolls, _config).connections);
+        }
         // An OAuth token may expire while a call waits for a pool slot:
         // the pools read the auth headers again after admission.
         auto admittedAuth = _config.authStrategy == AuthStrategy.oauth
@@ -4117,6 +4122,46 @@ unittest
     stats.take(accepted);
     stats.take(peak);
     assert(accepted == 4, accepted.to!string ~ " connections: fresh-connection requests reused one");
+}
+
+// #225: the long-poll budget covers two pools, but each pool's cache keeps
+// only one pool's connections: with a per-pool cap of one and a budget of
+// two, sequential fresh-connection long polls leave at most one socket.
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    auto port = Chan!int.make;
+    auto stats = Chan!int.make;
+    auto quit = Chan!int.make;
+    auto server = spawnBackground(&keepAliveServer, 0, port, stats, quit);
+    int p;
+    port.take(p);
+    auto engine = new HttpEngine(1, 2);
+    engine.limitLongPollSockets(1);
+    scope (exit) engine.close();
+    HttpRequest req;
+    req.method = "POST";
+    req.url = "http://127.0.0.1:" ~ p.to!string ~ "/v2/jobs/1/failure";
+    req.body_ = "{}";
+    req.timeoutMs = 5_000;
+    req.pooled = true;
+    req.longPoll = true;
+    req.freshConnection = true;
+    foreach (i; 0 .. 4)
+    {
+        const r = engine.perform(req);
+        assert(r.status == 200);
+        const n = engine.pooledSocketsOpen(true);
+        assert(n <= 1, "long poll " ~ i.to!string ~ " left " ~ n.to!string ~ " cached sockets for a per-pool cap of 1");
+    }
+    engine.close();
+    quit.put(1);
+    server.join();
+    int accepted, peak;
+    stats.take(accepted);
+    stats.take(peak);
+    assert(accepted == 4, accepted.to!string ~ " connections: fresh-connection long polls reused one");
 }
 
 // #223: a refused dial acquires no socket: it reports no closed connection,

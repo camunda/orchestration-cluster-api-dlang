@@ -1154,6 +1154,7 @@ final class HttpEngine
         private shared int ordinarySockets, longPollSockets;
         /// Most sockets the ordinary pool cache keeps (0: `maxConns`).
         private shared int ordinarySocketCap;
+        private shared int longPollSocketCap;
         private shared long socketSeq;
 
         /// Sockets open in the ordinary (or long-poll) pool's connection
@@ -1173,11 +1174,24 @@ final class HttpEngine
             atomicStore(ordinarySocketCap, cap > 0 ? cap : 0);
         }
 
-        /// Most sockets the ordinary (or long-poll) pool cache keeps.
+        /// Keep at most `cap` sockets in each long-poll pool's cache (one
+        /// pool's admission cap; `longPollConnections` is the budget of all
+        /// long-poll pools together). Takes effect for the next I/O thread.
+        package void limitLongPollSockets(int cap)
+        {
+            import core.atomic : atomicStore;
+            atomicStore(longPollSocketCap, cap > 0 ? cap : 0);
+        }
+
+        /// Most sockets one ordinary (or long-poll) pool cache keeps.
         package int pooledSocketCap(bool longPoll) const
         {
             import core.atomic : atomicLoad;
-            if (longPoll) return longPollConns;
+            if (longPoll)
+            {
+                const l = atomicLoad(longPollSocketCap);
+                return l > 0 && l < longPollConns ? l : longPollConns;
+            }
             const c = atomicLoad(ordinarySocketCap);
             return c > 0 && c < maxConns ? c : maxConns;
         }
