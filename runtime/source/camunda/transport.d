@@ -157,8 +157,11 @@ final class Transport
     // instances of the kernel (camunda.contract.TransportPoolState) before
     // it reaches the engine: ordinary calls (`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`)
     // and long polls (`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`), so long polls can
-    // never take the slots job completions need.
-    private AdmissionPool _pool, _longPool;
+    // never take the slots job completions need. Creations that await
+    // completion have a long-poll pool of their own (`_awaitPool`, the same
+    // cap): job activation capacity they can never take, so a create
+    // waiting for a job never blocks the activation of that job (#225).
+    private AdmissionPool _pool, _longPool, _awaitPool;
 
     /// This transport as a value other threads may hold (`spawn` arguments).
     ThreadSafe!Transport threadSafe()
@@ -182,7 +185,7 @@ final class Transport
         // engine's queue. Long polls do not count against the engine's
         // limit; their own pool bounds them.
         _engine = new HttpEngine(newTransportPool(_config.httpMaxConnections, _config).connections + 1,
-            newTransportPool(_config.httpMaxLongPolls, _config).connections);
+            2 * newTransportPool(_config.httpMaxLongPolls, _config).connections);
         // The extra engine slot is for unpooled requests (OAuth): the
         // ordinary pool's own cache keeps only its connections (#223).
         version (Windows) {} else
@@ -194,6 +197,8 @@ final class Transport
         _pool = new AdmissionPool(_engine, _config.httpMaxConnections, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", _config,
             admittedAuth);
         _longPool = new AdmissionPool(_engine, _config.httpMaxLongPolls, "CAMUNDA_SDK_HTTP_MAX_LONG_POLLS", _config,
+            admittedAuth);
+        _awaitPool = new AdmissionPool(_engine, _config.httpMaxLongPolls, "CAMUNDA_SDK_HTTP_MAX_LONG_POLLS", _config,
             admittedAuth);
         // OAuth token requests run on this transport's engine, so `close`
         // ends and joins them too (never on the shared default engine).
@@ -836,21 +841,22 @@ final class Transport
             if (takeOver)
             {
                 auto w = _closeWork;
-                finishClose(w.h, w.exitStop, w.pool, w.longPool);
+                finishClose(w.h, w.exitStop, w.pool, w.longPool, w.awaitPool);
             }
             return;
         }
         // Nothing here calls caller code.
         auto dp = _pool.detach();
         auto dl = _longPool.detach();
+        auto da = _awaitPool.detach();
         if (onCloseThread)
         {
-            _closeWork = CloseWork(h, exitStop, dp, dl);
+            _closeWork = CloseWork(h, exitStop, dp, dl, da);
             if (!finishInBackground())
                 _closedSignal.update((ref int s) { s = CloseState.pending; });
             return;
         }
-        finishClose(h, exitStop, dp, dl);
+        finishClose(h, exitStop, dp, dl, da);
     }
 
     /// What the elected `close` hands to its background thread, or leaves
@@ -859,7 +865,7 @@ final class Transport
     {
         JoinHandle h;
         size_t exitStop;
-        AdmissionPool.Detached pool, longPool;
+        AdmissionPool.Detached pool, longPool, awaitPool;
     }
     private CloseWork _closeWork;
     version (unittest) private bool _failCloseSpawn;
@@ -882,14 +888,14 @@ final class Transport
     {
         auto t = self.get;
         auto w = t._closeWork;
-        t.finishClose(w.h, w.exitStop, w.pool, w.longPool);
+        t.finishClose(w.h, w.exitStop, w.pool, w.longPool, w.awaitPool);
     }
 
     /// Stop and join everything, deliver the detached results, drop the
     /// exit registration, then set the close signal (in that order, also
     /// on failure). The exit hook therefore waits through delivery.
     private void finishClose(JoinHandle h, size_t exitStop, AdmissionPool.Detached dp,
-        AdmissionPool.Detached dl)
+        AdmissionPool.Detached dl, AdmissionPool.Detached da)
     {
         import camunda.pooladmission : CloseState, closingHere, removeOne;
         closingHere ~= cast(Object) this;
@@ -903,6 +909,7 @@ final class Transport
         {
             dp.deliver();
             dl.deliver();
+            da.deliver();
             foreach (ref q; left) refuse(q);
         }
         // Stop authentication: no new token wait, disk cache I/O or token
@@ -914,6 +921,7 @@ final class Transport
         _engine.close();
         _pool.close();
         _longPool.close();
+        _awaitPool.close();
         h.join(false);
         Prepared p;
         while (_prep.tryTake(p)) if (p.method.length && settle(p)) left ~= p;
@@ -926,6 +934,7 @@ final class Transport
         import camunda.pooladmission : closingHere;
         foreach (o; closingHere) if (o is cast(Object) this) return true;
         return prepOf is cast(Object) this || _pool.onCloseThread || _longPool.onCloseThread
+            || _awaitPool.onCloseThread
             || _engine.onEngineThread;
     }
 
@@ -994,7 +1003,7 @@ final class Transport
         }
         // Never blocks: over the cap the call queues in its pool, which
         // admits it when a slot frees or fails it at its deadline (#199).
-        (req.longPoll ? _longPool : _pool).submit(req, p.sink, p.tag,
+        poolFor(req).submit(req, p.sink, p.tag,
             p.cancel.get is null ? null : p.cancel.get.get);
     }
 
@@ -1113,6 +1122,18 @@ final class Transport
     /// `awaitCompletion`; `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`).
     TransportPoolState longPollPoolState() { return _longPool.snapshot; }
 
+    /// A snapshot of the pool of creations that await completion (its own
+    /// `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` slots, apart from job activation).
+    TransportPoolState awaitCompletionPoolState() { return _awaitPool.snapshot; }
+
+    /// The pool that admits `req`: job activations and awaited creations
+    /// each have a long-poll pool, everything else the ordinary one.
+    private AdmissionPool poolFor(const ref HttpRequest req)
+    {
+        if (!req.longPoll) return _pool;
+        return isActivationUrl(req.url) ? _longPool : _awaitPool;
+    }
+
     /// Deliver, now and on this thread, every call queued for a pool slot
     /// whose cancellation reports cancelled (as not sent), instead of at
     /// the reaper's next poll. A job worker calls it at its shutdown
@@ -1136,7 +1157,7 @@ final class Transport
             r.tag = p.tag;
             r.notSent = true;
             r.error = "not sent: the call was cancelled while waiting for its auth headers";
-            (p.longPoll ? _longPool : _pool).post(p.sink, p.tag, r);
+            (!p.longPoll ? _pool : isJobActivation(p.method, p.path) ? _longPool : _awaitPool).post(p.sink, p.tag, r);
         }
         // A request claimed for dispatch is between the two: wait (briefly,
         // bounded, like the pools' hand-over wait) until it is in its pool,
@@ -1146,6 +1167,7 @@ final class Transport
         while (_prepLock.run({ return _dispatching; }) > 0 && monoNowMs < until) sleepMs(1);
         _pool.sweepCancelled();
         _longPool.sweepCancelled();
+        _awaitPool.sweepCancelled();
     }
 
     /// Send `req` through its pool (see `AdmissionPool.perform`): long
@@ -1153,7 +1175,7 @@ final class Transport
     /// The slot is released in the engine's completion sink.
     private HttpResponse admitted(ref HttpRequest req, RetryCancellation cancel)
     {
-        auto r = (req.longPoll ? _longPool : _pool).perform(req, cancel);
+        auto r = poolFor(req).perform(req, cancel);
         return r.get;
     }
 
@@ -1238,6 +1260,20 @@ bool isJobActivation(string method, string path) pure nothrow @nogc
     auto p = path.findSplitBefore("?")[0];
     if (p.length && p[0] == '/') p = p[1 .. $];
     return p == "jobs/activation";
+}
+
+/// Whether `url` (a full request URL) is `/jobs/activation`, with or without a query.
+bool isActivationUrl(string url) pure nothrow @nogc
+{
+    import std.algorithm.searching : endsWith, findSplitBefore;
+    return url.findSplitBefore("?")[0].endsWith("/jobs/activation");
+}
+
+unittest
+{
+    assert(isActivationUrl("http://localhost:8080/v2/jobs/activation"));
+    assert(isActivationUrl("http://localhost:8080/v2/jobs/activation?x=1"));
+    assert(!isActivationUrl("http://localhost:8080/v2/process-instances"));
 }
 
 /// Whether a request must go on the wire at most once (`HttpRequest.singleSend`).
@@ -4268,4 +4304,132 @@ unittest
             break;
         }
     }
+}
+
+// #225: creations that await completion never take job activation
+// capacity. With one long-poll slot, a create waiting for its process to
+// complete leaves the activation of the job that process waits for (and
+// that job's completion) free to go out.
+version (Windows) {} else
+version (unittest)
+{
+    /// Holds every awaited create until a job completion arrives; answers
+    /// activations and completions at once.
+    private void awaitingCreateServer(Chan!int port, Chan!int done)
+    {
+        import core.time : dur;
+        import std.algorithm.searching : canFind, startsWith;
+        import std.conv : to;
+        import std.socket : InternetAddress, Socket, SocketSet, TcpSocket;
+        import std.string : indexOf, toLower;
+        auto listener = new TcpSocket;
+        scope (exit) listener.close();
+        listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        listener.listen(8);
+        port.put((cast(InternetAddress) listener.localAddress).port);
+        static struct Conn { Socket s; string buf; }
+        Conn[] conns;
+        Socket[] held; // creates waiting for the completion
+        bool completed;
+        scope (exit) foreach (ref c; conns) c.s.close();
+        const until = monoNowMs + 20_000;
+        while (monoNowMs < until)
+        {
+            auto ready = new SocketSet;
+            ready.add(listener);
+            foreach (ref c; conns) ready.add(c.s);
+            if (Socket.select(ready, null, null, dur!"msecs"(100)) <= 0) continue;
+            if (ready.isSet(listener)) conns ~= Conn(listener.accept());
+            foreach (ref c; conns)
+            {
+                if (!ready.isSet(c.s)) continue;
+                ubyte[4096] chunk;
+                const r = c.s.receive(chunk[]);
+                if (r <= 0) continue;
+                c.buf ~= cast(const(char)[]) chunk[0 .. r];
+                for (;;)
+                {
+                    const head = c.buf.indexOf("\r\n\r\n");
+                    if (head < 0) break;
+                    long len;
+                    const lower = c.buf[0 .. head].toLower;
+                    const at = lower.indexOf("content-length:");
+                    if (at >= 0)
+                    {
+                        auto rest = lower[at + 15 .. $];
+                        const end = rest.indexOf("\r\n");
+                        import std.string : strip;
+                        len = (end < 0 ? rest : rest[0 .. end]).strip.to!long;
+                    }
+                    if (c.buf.length < head + 4 + len) break;
+                    const req = c.buf[0 .. head];
+                    c.buf = c.buf[head + 4 + len .. $];
+                    if (req.startsWith("POST") && req.canFind("/process-instances"))
+                    {
+                        if (completed) c.s.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+                        else held ~= c.s;
+                    }
+                    else if (req.canFind("/jobs/activation"))
+                        c.s.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"jobs\":[]}");
+                    else
+                    {
+                        completed = true;
+                        c.s.send("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+                        foreach (h; held)
+                            h.send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+                        held = null;
+                    }
+                }
+            }
+            int x;
+            if (done.tryTake(x)) return;
+        }
+    }
+
+    private void awaitedCreator(ThreadSafe!Transport t, Chan!string out_)
+    {
+        try
+        {
+            t.get.requestJson("POST", "/process-instances",
+                parseJSON(`{"processDefinitionId":"p","awaitCompletion":true}`), null);
+            out_.put("completed");
+        }
+        catch (Exception e) out_.put(e.msg);
+    }
+}
+
+version (Windows) {} else
+unittest
+{
+    import std.conv : to;
+    import camunda.clock : TestClock;
+    import camunda.safeio : sleepMs, spawn;
+    auto port = Chan!int.make;
+    auto done = Chan!int.make;
+    auto server = spawn(&awaitingCreateServer, port, done);
+    scope (exit) server.join();
+    scope (exit) done.put(1);
+    int p;
+    port.take(p);
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:" ~ p.to!string)
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withKey("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", "1")
+        .withKey("CAMUNDA_SDK_HTTP_MAX_LONG_POLLS", "1")
+        .withKey("CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS", "2000")
+        .withClock(new TestClock));
+    scope (exit) t.close();
+    auto res = Chan!string.make;
+    auto creator = spawn(&awaitedCreator, t.threadSafe, res);
+    scope (exit) creator.join();
+    const until = monoNowMs + 5_000;
+    while (t.awaitCompletionPoolState.inFlight == 0 && monoNowMs < until) sleepMs(1);
+    assert(t.awaitCompletionPoolState.inFlight == 1, "the awaited create is not in flight");
+    // The create holds its slot; the worker still activates and completes.
+    t.requestJson("POST", "/jobs/activation",
+        parseJSON(`{"type":"t","maxJobsToActivate":1,"timeout":1000}`), null);
+    t.requestJson("POST", "/jobs/1/completion", parseJSON(`{}`), null);
+    string msg;
+    res.take(msg);
+    assert(msg == "completed", msg);
 }

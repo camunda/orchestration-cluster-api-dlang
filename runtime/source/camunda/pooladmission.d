@@ -333,6 +333,17 @@ private struct Waiter
     /// synchronous path: an idle pool admits it however long it took to
     /// reach the queue.
     bool probed;
+    /// Non-zero: a synchronous caller's place in the queue (`admit`), with
+    /// no request or sink. The step grants it a slot in arrival order with
+    /// the asynchronous calls; its own thread handles its deadlines.
+    long syncId;
+}
+
+/// What the queue decided for a synchronous caller's place (`admit`).
+private struct SyncGrant
+{
+    bool admitted;
+    PoolSlot slot;
 }
 
 /// What to do, outside the locks, with a waiter the queue moved on.
@@ -392,6 +403,13 @@ final class AdmissionPool
     // never after it).
     private Lock _qlock;
     private Waiter[] _waiters;
+    /// Decisions for synchronous callers queued in `_waiters`, by `syncId`
+    /// (under `_qlock`).
+    private SyncGrant[long] _grants;
+    private long _nextSyncId;
+    /// Bumped (under `_qlock` and the pool's lock) on every grant, so a
+    /// synchronous caller waiting on the pool's lock wakes for it.
+    private shared long _grantSeq;
     private bool _closed;
     /// `_closed`, readable without `_qlock` (the synchronous waiters'
     /// predicate runs under the pool's lock only).
@@ -471,7 +489,21 @@ final class AdmissionPool
     }
 
     /// Calls waiting in the asynchronous queue.
-    size_t queued() { return _qlock.run(() => _waiters.length); }
+    size_t queued() { return _qlock.run(() => asyncWaiting); }
+
+    /// Asynchronous calls in the queue (under `_qlock`).
+    private size_t asyncWaiting() const
+    {
+        size_t n;
+        foreach (ref w; _waiters) if (!w.syncId) n++;
+        return n;
+    }
+
+    /// Synchronous callers in the queue (tests).
+    version (unittest) package size_t syncQueued()
+    {
+        return _qlock.run(() => _waiters.length - asyncWaiting);
+    }
 
     private PoolRejectedException rejected(long waitedMs) const
     {
@@ -548,62 +580,138 @@ final class AdmissionPool
     /// latest send time (`sendBeforeMonoMs`, `SendDeadlineException`).
     /// A set `cancel` that reports cancelled ends the wait with
     /// `AdmissionCancelledException` (rechecked every `cancelPollMs`).
+    ///
+    /// A caller that must wait takes its place in the same queue as the
+    /// asynchronous calls (`submit`) and is admitted in arrival order with
+    /// them: a later call never passes an earlier synchronous waiter.
     PoolSlot admit(long requestBudgetMs = long.max, long sendBeforeMonoMs = long.max,
         RetryCancellation cancel = null)
     {
         import core.atomic : atomicLoad;
         const start = monoNowMs;
-        bool first = true;
+        if (isCancelled(cancel)) throw new AdmissionCancelledException(cancelledMessage);
+        PoolAcquire r;
+        long now, id;
+        Expiry stop;
+        bool closed;
+        Action[] actions;
+        _qlock.run({
+            // Shutdown is checked under the same lock as `acquire`, so a
+            // waiter never outlives `close` until its pool timeout.
+            if (_closed) { closed = true; return; }
+            pool.update((ref TransportPoolState p) {
+                // The first probe always asks with zero wait, so a clock
+                // tick before the lock cannot reject an idle pool.
+                now = monoNowMs;
+                stop = expiry(now, start, requestBudgetMs, sendBeforeMonoMs, false);
+                if (stop != Expiry.none && stop != Expiry.pool) return;
+                stop = Expiry.none;
+                // Nobody queued (or FAIL_FAST, which never queues): ask the
+                // kernel directly. Otherwise queue behind the earlier calls.
+                if (!_block || !hasWaiters)
+                {
+                    r = p.acquire(0);
+                    if (r.admission != InitiationAdmission.wait) return;
+                }
+                id = ++_nextSyncId;
+                Waiter w;
+                w.syncId = id;
+                w.startMs = start;
+                w.budgetMs = long.max;
+                w.probed = true;
+                _waiters ~= w;
+                step(p, now, null, actions);
+            });
+        });
+        run(actions);
+        if (closed) throw new CamundaException(engineClosedError);
+        if (stop == Expiry.send) throw new SendDeadlineException(sendBeforeMessage);
+        if (!id)
+        {
+            if (r.admission == InitiationAdmission.admitted) return PoolSlot(r.newConnection, now, now - start);
+            throw rejected(0);
+        }
         for (;;)
         {
-            if (isCancelled(cancel)) throw new AdmissionCancelledException(cancelledMessage);
-            PoolAcquire r;
-            long now;
-            Expiry stop;
-            bool closed;
+            SyncGrant g;
+            bool granted;
+            long seen;
             _qlock.run({
-                // Shutdown is checked under the same lock as `acquire`, so a
-                // waiter never outlives `close` until its pool timeout.
-                if (_closed) { closed = true; return; }
-                pool.update((ref TransportPoolState p) {
-                    // Sampled under the lock: a descheduled waiter never
-                    // submits a stale elapsed time. The first probe always
-                    // asks with zero wait, so a clock tick before the lock
-                    // cannot reject an idle pool.
-                    now = monoNowMs;
-                    const waited = first ? 0 : now - start;
-                    stop = expiry(now, start, requestBudgetMs, sendBeforeMonoMs, !first);
-                    if (stop != Expiry.none && stop != Expiry.pool) return;
-                    stop = Expiry.none;
-                    r = p.acquire(waited);
-                });
+                seen = atomicLoad(_grantSeq);
+                granted = takeGrant(id, g);
+                if (!granted && _closed) closed = true;
             });
-            first = false;
+            if (granted) return grantedSlot(g, start);
             if (closed) throw new CamundaException(engineClosedError);
-            if (stop == Expiry.send) throw new SendDeadlineException(sendBeforeMessage);
-            if (stop == Expiry.budget)
+            const cancelledNow = isCancelled(cancel);
+            now = monoNowMs;
+            stop = expiry(now, start, requestBudgetMs, sendBeforeMonoMs, true);
+            if (cancelledNow || stop != Expiry.none)
             {
-                auto n = new NetworkException(budgetMessage(now - start));
-                n.stage = SendStage.notSent;
-                throw n;
-            }
-            final switch (r.admission)
-            {
-            case InitiationAdmission.admitted:
-                return PoolSlot(r.newConnection, now, now - start);
-            case InitiationAdmission.wait:
-                const elapsed = now - start;
-                long left = _maxWaitMs - elapsed;
-                if (requestBudgetMs - elapsed < left) left = requestBudgetMs - elapsed;
-                if (sendBeforeMonoMs != long.max && sendBeforeMonoMs - now < left) left = sendBeforeMonoMs - now;
-                if (cancel !is null && cancelPollMs < left) left = cancelPollMs;
-                pool.await((ref const TransportPoolState p) => p.inFlight < p.cap || atomicLoad(_closing),
-                    (ref TransportPoolState p) {}, left > 1 ? left : 1);
-                break;
-            case InitiationAdmission.rejected:
+                // Leave the queue, unless the slot was granted meanwhile
+                // (`perform` rechecks the deadlines before sending).
+                Action[] acts;
+                _qlock.run({
+                    granted = takeGrant(id, g);
+                    if (granted) return;
+                    removeSync(id);
+                    if (!_closed) pool.update((ref TransportPoolState p) { step(p, now, null, acts); });
+                });
+                run(acts);
+                if (granted) return grantedSlot(g, start);
+                if (cancelledNow) throw new AdmissionCancelledException(cancelledMessage);
+                if (stop == Expiry.send) throw new SendDeadlineException(sendBeforeMessage);
+                if (stop == Expiry.budget)
+                {
+                    auto n = new NetworkException(budgetMessage(now - start));
+                    n.stage = SendStage.notSent;
+                    throw n;
+                }
                 throw rejected(now - start);
             }
+            const elapsed = now - start;
+            long left = _maxWaitMs > 0 ? _maxWaitMs - elapsed : long.max;
+            if (requestBudgetMs != long.max && requestBudgetMs - elapsed < left) left = requestBudgetMs - elapsed;
+            if (sendBeforeMonoMs != long.max && sendBeforeMonoMs - now < left) left = sendBeforeMonoMs - now;
+            if (cancel !is null && cancelPollMs < left) left = cancelPollMs;
+            if (left > 1_000) left = 1_000;
+            pool.await((ref const TransportPoolState p) => atomicLoad(_grantSeq) != seen || atomicLoad(_closing),
+                (ref TransportPoolState p) {}, left > 1 ? left : 1);
         }
+    }
+
+    /// Whether any call or synchronous caller is queued (under `_qlock`).
+    private bool hasWaiters() const { return _waiters.length > 0; }
+
+    /// Take the decision for synchronous caller `id` (under `_qlock`).
+    private bool takeGrant(long id, out SyncGrant g)
+    {
+        if (auto pg = id in _grants)
+        {
+            g = *pg;
+            _grants.remove(id);
+            return true;
+        }
+        return false;
+    }
+
+    /// Remove synchronous caller `id` from the queue (under `_qlock`).
+    private void removeSync(long id)
+    {
+        foreach (i, ref w; _waiters)
+            if (w.syncId == id)
+            {
+                _waiters = _waiters[0 .. i] ~ _waiters[i + 1 .. $];
+                return;
+            }
+    }
+
+    private PoolSlot grantedSlot(SyncGrant g, long start)
+    {
+        if (!g.admitted) throw rejected(monoNowMs - start);
+        auto s = g.slot;
+        s.waitedMs = s.admittedAtMs - start;
+        return s;
     }
 
     /// Admit `req` and submit it to the engine without blocking: at once
@@ -639,7 +747,7 @@ final class AdmissionPool
             atomicStore(_wake, true);
             // Wakes the reaper too (every update notifies the pool's waiters).
             pool.update((ref TransportPoolState p) { step(p, monoNowMs, cancelled, actions); });
-            if (_waiters.length && !_reaping)
+            if (asyncWaiting && !_reaping)
             {
                 _reaping = true;
                 startReaper = true;
@@ -765,6 +873,12 @@ final class AdmissionPool
         Waiter[] keep;
         foreach (ref w; _waiters)
         {
+            // A synchronous caller handles its own deadlines (`admit`).
+            if (w.syncId)
+            {
+                keep ~= w;
+                continue;
+            }
             const waited = now - w.startMs;
             HttpResult f;
             auto e = expiry(now, w.startMs, w.budgetMs, w.req.sendBeforeMonoMs, true);
@@ -801,10 +915,24 @@ final class AdmissionPool
             }
             actions ~= Action(w, false, PoolSlot.init, f);
         }
-        // Admit in arrival order while the kernel has room.
+        // Admit in arrival order while the kernel has room, synchronous
+        // callers and asynchronous calls alike (one FIFO order).
         size_t taken;
+        bool granted;
         foreach (ref w; keep)
         {
+            if (w.syncId)
+            {
+                // Asked with zero wait: its own thread applies the pool's
+                // maximum wait.
+                const s = p.acquire(0);
+                if (s.admission == InitiationAdmission.wait) break;
+                taken++;
+                _grants[w.syncId] = SyncGrant(s.admission == InitiationAdmission.admitted,
+                    PoolSlot(s.newConnection, now, 0));
+                granted = true;
+                continue;
+            }
             // BLOCK with a zero maximum wait: ask the kernel with zero wait,
             // so a clock tick since the call arrived cannot reject an idle
             // pool (it admits, or rejects when full). A first probe also
@@ -826,6 +954,11 @@ final class AdmissionPool
         }
         _waiters = keep[taken .. $];
         foreach (ref w; _waiters) w.probed = true;
+        if (granted)
+        {
+            import core.atomic : atomicOp;
+            atomicOp!"+="(_grantSeq, 1);
+        }
         // Waiters were removed (admitted or ended): wake the reaper so it
         // recomputes its deadline from the queue left, or exits (#200).
         if (actions.length > before)
@@ -1022,8 +1155,11 @@ final class AdmissionPool
         Action[] deferred;
         _qlock.run({
             _reaping = false;
-            ended = _waiters;
-            _waiters = null;
+            // Synchronous callers stay queued: releases still admit them.
+            foreach (ref w; _waiters) if (!w.syncId) ended ~= w;
+            Waiter[] sync;
+            foreach (ref w; _waiters) if (w.syncId) sync ~= w;
+            _waiters = sync;
             deferred = _deferred;
             _deferred = null;
         });
@@ -1134,7 +1270,7 @@ final class AdmissionPool
                 actions = q._deferred;
                 q._deferred = null;
                 if (!q._closed) q.pool.update((ref TransportPoolState p) { q.step(p, now, cancelled, actions); });
-                idle = q._closed || !q._waiters.length;
+                idle = q._closed || !q.asyncWaiting;
                 if (!idle) until = q.nextDeadline;
             });
             // Delivered while still marked reaping: a callback that submits
@@ -1146,7 +1282,7 @@ final class AdmissionPool
                 bool exit;
                 q._qlock.run({
                     // Recheck: a delivery may have queued another call.
-                    if (!q._deferred.length && (q._closed || !q._waiters.length))
+                    if (!q._deferred.length && (q._closed || !q.asyncWaiting))
                     {
                         q._reaping = false;
                         exit = true;
@@ -1172,6 +1308,7 @@ final class AdmissionPool
         long next = long.max;
         foreach (ref w; _waiters)
         {
+            if (w.syncId) continue; // its own thread handles its deadlines
             long d = w.req.sendBeforeMonoMs;
             if (w.budgetMs != long.max && w.startMs + w.budgetMs < d) d = w.startMs + w.budgetMs;
             if (_block && _maxWaitMs > 0 && w.startMs + _maxWaitMs < d) d = w.startMs + _maxWaitMs;
@@ -1337,7 +1474,8 @@ final class AdmissionPool
         _qlock.run({
             _closed = true;
             atomicStore(_closing, true);
-            d.waiters = _waiters;
+            // Synchronous callers wake on `_closing` and end themselves.
+            foreach (ref w; _waiters) if (!w.syncId) d.waiters ~= w;
             _waiters = null;
             d.deferred = _deferred;
             _deferred = null;
@@ -2501,4 +2639,83 @@ unittest
     assert(pool._closedSignal.get == CloseState.done);
     HttpResult none;
     pool.release(held, none);
+}
+
+// #225: synchronous and asynchronous waiters share one FIFO order. A
+// synchronous caller that queued first is admitted by the next release,
+// before an asynchronous call submitted after it (that call stays queued).
+unittest
+{
+    import camunda.safeio : sleepMs;
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    pool._holdReaper = true; // the queued asynchronous call is never reaped here
+    const held = pool.admit();
+    static void admitter(ThreadSafe!AdmissionPool p, Chan!string out_, Chan!int go)
+    {
+        try
+        {
+            const s = p.get.admit(10_000);
+            out_.put("admitted");
+            int x;
+            go.take(x);
+            HttpResult ok;
+            p.get.release(s, ok);
+        }
+        catch (Exception e) out_.put(e.msg);
+    }
+    auto res = Chan!string.make;
+    auto go = Chan!int.make;
+    auto h = spawnBackground(&admitter, pool.threadSafe, res, go);
+    const until = monoNowMs + 5_000;
+    while (pool.syncQueued == 0 && monoNowMs < until) sleepMs(1);
+    assert(pool.syncQueued == 1, "the synchronous caller did not queue");
+    // A later asynchronous call queues behind it.
+    auto ch = Chan!HttpResult.make;
+    auto sink = ThreadSafe!HttpSink.assumeThreadSafe(new Collect(ch)); // a channel is thread-safe
+    HttpRequest a;
+    a.method = "GET";
+    a.url = "http://127.0.0.1:9/a";
+    a.timeoutMs = 60_000;
+    pool.submit(a, sink, 7);
+    assert(pool.queued == 1);
+    HttpResult freed;
+    pool.release(held, freed);
+    string msg;
+    res.take(msg);
+    assert(msg == "admitted", msg);
+    // The release went to the earlier synchronous caller: the later
+    // asynchronous call is still queued.
+    assert(pool.queued == 1, "a later asynchronous call passed an earlier synchronous waiter");
+    go.put(1);
+    h.join(false);
+    // The synchronous caller's release then admits the asynchronous call
+    // (sent to a closed port: it gets a result either way).
+    assert(pool.queued == 0 && pool.syncQueued == 0);
+    pool._holdReaper = false;
+}
+
+// #225: a synchronous caller that gives up while queued leaves the queue,
+// so it never holds up the calls behind it.
+unittest
+{
+    import std.exception : collectException;
+    auto engine = new HttpEngine(2);
+    scope (exit) engine.close();
+    auto cfg = CamundaConfig.fromMap(["CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS": "30000"]);
+    auto pool = new AdmissionPool(engine, 1, "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", cfg);
+    scope (exit) pool.close();
+    const held = pool.admit();
+    auto e = collectException!NetworkException(pool.admit(30));
+    assert(e !is null && e.stage == SendStage.notSent);
+    assert(pool.syncQueued == 0);
+    HttpResult freed;
+    pool.release(held, freed);
+    const again = pool.admit(1_000);
+    pool.release(again, freed);
 }
