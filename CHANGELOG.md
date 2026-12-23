@@ -1,3 +1,10 @@
+# [11.0.0-alpha.65](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.64...v11.0.0-alpha.65) (2026-12-23)
+
+
+### Bug Fixes
+
+* **runtime:** one FIFO pool admission order and reserved activation capacity ([#230](https://github.com/camunda/orchestration-cluster-api-dlang/issues/230)) ([7f64d26](https://github.com/camunda/orchestration-cluster-api-dlang/commit/7f64d26a7f5cf3cd4e4a314fe9df773936c63451)), closes [#225](https://github.com/camunda/orchestration-cluster-api-dlang/issues/225)
+
 # [11.0.0-alpha.64](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.63...v11.0.0-alpha.64) (2026-12-22)
 
 
