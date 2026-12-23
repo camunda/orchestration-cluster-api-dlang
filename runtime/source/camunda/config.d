@@ -229,12 +229,12 @@ struct CamundaConfig
     /// (`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`). They are admitted by their own
     /// transport pool, with the same overflow policy and wait, so they can
     /// never take the slots of `httpMaxConnections`: a client opens at most
-    /// `httpMaxConnections + httpMaxLongPolls` sockets for its calls.
-    /// A process creation with `awaitCompletion` holds its slot until the
-    /// process completes: enough of them in flight can take every slot job
-    /// workers need to activate the jobs those processes wait for. Size this
-    /// above the awaited creations run at once
-    /// (https://github.com/camunda/orchestration-cluster-api-dlang/issues/220).
+    /// `httpMaxConnections + 2 * httpMaxLongPolls` sockets for its calls.
+    /// Job activations and process creations with `awaitCompletion` each
+    /// get this many slots in a pool of their own: an awaited creation
+    /// holds its slot until the process completes, and can never take the
+    /// capacity job workers need to activate the jobs it waits for
+    /// (https://github.com/camunda/orchestration-cluster-api-dlang/issues/225).
     int httpMaxLongPolls = 16;
 
     /// Resolve from the process environment.

@@ -1154,6 +1154,7 @@ final class HttpEngine
         private shared int ordinarySockets, longPollSockets;
         /// Most sockets the ordinary pool cache keeps (0: `maxConns`).
         private shared int ordinarySocketCap;
+        private shared int longPollSocketCap;
         private shared long socketSeq;
 
         /// Sockets open in the ordinary (or long-poll) pool's connection
@@ -1173,11 +1174,24 @@ final class HttpEngine
             atomicStore(ordinarySocketCap, cap > 0 ? cap : 0);
         }
 
-        /// Most sockets the ordinary (or long-poll) pool cache keeps.
+        /// Keep at most `cap` sockets in each long-poll pool's cache (one
+        /// pool's admission cap; `longPollConnections` is the budget of all
+        /// long-poll pools together). Takes effect for the next I/O thread.
+        package void limitLongPollSockets(int cap)
+        {
+            import core.atomic : atomicStore;
+            atomicStore(longPollSocketCap, cap > 0 ? cap : 0);
+        }
+
+        /// Most sockets one ordinary (or long-poll) pool cache keeps.
         package int pooledSocketCap(bool longPoll) const
         {
             import core.atomic : atomicLoad;
-            if (longPoll) return longPollConns;
+            if (longPoll)
+            {
+                const l = atomicLoad(longPollSocketCap);
+                return l > 0 && l < longPollConns ? l : longPollConns;
+            }
             const c = atomicLoad(ordinarySocketCap);
             return c > 0 && c < maxConns ? c : maxConns;
         }
@@ -2232,4 +2246,18 @@ unittest
     HttpResult r;
     assert(got.takeFor(r, 10_000), "orphan not ended");
     assert(r.tag == 7 && r.configError, "the orphan was delivered under closeLock");
+}
+
+/// Whether `url` (a full request URL) is `/jobs/activation`, with or without a query.
+bool isActivationUrl(string url) pure nothrow @nogc
+{
+    import std.algorithm.searching : endsWith, findSplitBefore;
+    return url.findSplitBefore("?")[0].endsWith("/jobs/activation");
+}
+
+unittest
+{
+    assert(isActivationUrl("http://localhost:8080/v2/jobs/activation"));
+    assert(isActivationUrl("http://localhost:8080/v2/jobs/activation?x=1"));
+    assert(!isActivationUrl("http://localhost:8080/v2/process-instances"));
 }
