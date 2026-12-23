@@ -2233,3 +2233,17 @@ unittest
     assert(got.takeFor(r, 10_000), "orphan not ended");
     assert(r.tag == 7 && r.configError, "the orphan was delivered under closeLock");
 }
+
+/// Whether `url` (a full request URL) is `/jobs/activation`, with or without a query.
+bool isActivationUrl(string url) pure nothrow @nogc
+{
+    import std.algorithm.searching : endsWith, findSplitBefore;
+    return url.findSplitBefore("?")[0].endsWith("/jobs/activation");
+}
+
+unittest
+{
+    assert(isActivationUrl("http://localhost:8080/v2/jobs/activation"));
+    assert(isActivationUrl("http://localhost:8080/v2/jobs/activation?x=1"));
+    assert(!isActivationUrl("http://localhost:8080/v2/process-instances"));
+}

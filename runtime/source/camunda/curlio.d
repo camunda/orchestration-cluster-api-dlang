@@ -462,12 +462,16 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
     auto engine = engineRef.get;
     import camunda.http : engineThreadOf;
     engineThreadOf = engine;
-    void*[2] shares;
+    void*[3] shares;
     auto multi = newMulti(engine.maxConnections + engine.longPollConnections, shares);
     engine.attach(multi);
     // One connection cache per pool (#223): created after `multi`, freed
     // before it (`scope (exit)` runs in reverse).
-    auto pools = [newPoolSockets(engine, false, shares[0]), newPoolSockets(engine, true, shares[1])];
+    // Job activations and awaited creations are admitted by two pools, so
+    // each has its own cache: a pool's socket count never includes the
+    // other's sockets (#225).
+    auto pools = [newPoolSockets(engine, false, shares[0]), newPoolSockets(engine, true, shares[1]),
+        newPoolSockets(engine, true, shares[2])];
     // A dying I/O thread must not leave the engine marked running.
     scope (failure) engine.crashed();
     Transfer[size_t] active; // by easy handle address
@@ -520,7 +524,7 @@ void ioLoop(ThreadSafe!HttpEngine engineRef)
             auto t = new Transfer;
             t.sub = w;
             t.sub.req.timeoutMs = left;
-            if (w.req.pooled) t.pool = pools[w.req.longPoll ? 1 : 0];
+            if (w.req.pooled) t.pool = pools[poolIndex(w.req)];
             t.origin = reuseKey(w.req);
             HttpResult failed;
             if (!start(multi, t, spare, failed))
@@ -581,7 +585,7 @@ private struct Done
 }
 
 /// A new multi handle, and in `shares` one libcurl share of connections
-/// per transport pool (ordinary, long-poll).
+/// per transport pool (ordinary, job activation, awaited creation).
 /// `@trusted`: `curl_multi_init` takes no arguments.
 /// Its connection cache keeps `maxConnections` (ordinary and long-poll
 /// connections together) alive: libcurl's default (four per handle currently added)
@@ -590,7 +594,7 @@ private struct Done
 /// `@trusted`: `curl_multi_init` takes no arguments; CURLMOPT_MAXCONNECTS
 /// takes a long; `curl_share_setopt` takes an option and one int.
 /// Each share is cleaned up once, by `freeAll` (or here on failure).
-private CURLM* newMulti(int maxConnections, out void*[2] shares) @trusted
+private CURLM* newMulti(int maxConnections, out void*[3] shares) @trusted
 {
     import etc.c.curl : curl_multi_init, curl_multi_setopt, CurlMOption, curl_share_cleanup,
         curl_share_init, curl_share_setopt, CurlShOption;
@@ -609,6 +613,25 @@ private CURLM* newMulti(int maxConnections, out void*[2] shares) @trusted
         }
     }
     return m;
+}
+
+/// Which pool cache a pooled request uses: 0 ordinary, 1 job activation,
+/// 2 awaited creation (the other long polls), as the transport admits them.
+private size_t poolIndex(const ref WireRequest req) pure nothrow @nogc
+{
+    if (!req.longPoll) return 0;
+    return isActivationUrl(req.url) ? 1 : 2;
+}
+
+unittest
+{
+    WireRequest r;
+    r.url = "http://localhost:8080/v2/jobs/activation";
+    assert(poolIndex(r) == 0);
+    r.longPoll = true;
+    assert(poolIndex(r) == 1);
+    r.url = "http://localhost:8080/v2/process-instances";
+    assert(poolIndex(r) == 2, "an awaited creation shares the activation cache");
 }
 
 /// The connection cache of `engine`'s ordinary or long-poll pool: a libcurl

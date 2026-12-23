@@ -641,7 +641,7 @@ final class AdmissionPool
                 granted = takeGrant(id, g);
                 if (!granted && _closed) closed = true;
             });
-            if (granted) return grantedSlot(g, start);
+            if (granted) return grantedSlot(g, start, requestBudgetMs, sendBeforeMonoMs);
             if (closed) throw new CamundaException(engineClosedError);
             const cancelledNow = isCancelled(cancel);
             now = monoNowMs;
@@ -658,7 +658,7 @@ final class AdmissionPool
                     if (!_closed) pool.update((ref TransportPoolState p) { step(p, now, null, acts); });
                 });
                 run(acts);
-                if (granted) return grantedSlot(g, start);
+                if (granted) return grantedSlot(g, start, requestBudgetMs, sendBeforeMonoMs);
                 if (cancelledNow) throw new AdmissionCancelledException(cancelledMessage);
                 if (stop == Expiry.send) throw new SendDeadlineException(sendBeforeMessage);
                 if (stop == Expiry.budget)
@@ -706,12 +706,30 @@ final class AdmissionPool
             }
     }
 
-    private PoolSlot grantedSlot(SyncGrant g, long start)
+    /// The slot granted to a synchronous waiter, or the error it gets. A
+    /// grant decided after one of the waiter's deadlines (its thread was
+    /// descheduled past it) is given back and fails with the deadline that
+    /// expired first at the grant time (send time, then pool, then budget),
+    /// as if the waiter had checked in time: never sent.
+    private PoolSlot grantedSlot(SyncGrant g, long start, long requestBudgetMs, long sendBeforeMonoMs)
     {
         if (!g.admitted) throw rejected(monoNowMs - start);
         auto s = g.slot;
         s.waitedMs = s.admittedAtMs - start;
-        return s;
+        const late = expiry(s.admittedAtMs, start, requestBudgetMs, sendBeforeMonoMs, true);
+        if (late == Expiry.none) return s;
+        HttpResult f;
+        f.stage = SendStage.notSent;
+        f.notSent = true;
+        release(s, f);
+        if (late == Expiry.send) throw new SendDeadlineException(sendBeforeMessage);
+        if (late == Expiry.budget)
+        {
+            auto n = new NetworkException(budgetMessage(s.waitedMs));
+            n.stage = SendStage.notSent;
+            throw n;
+        }
+        throw rejected(s.waitedMs);
     }
 
     /// Admit `req` and submit it to the engine without blocking: at once

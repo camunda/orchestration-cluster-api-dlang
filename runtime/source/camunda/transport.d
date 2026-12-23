@@ -1262,20 +1262,6 @@ bool isJobActivation(string method, string path) pure nothrow @nogc
     return p == "jobs/activation";
 }
 
-/// Whether `url` (a full request URL) is `/jobs/activation`, with or without a query.
-bool isActivationUrl(string url) pure nothrow @nogc
-{
-    import std.algorithm.searching : endsWith, findSplitBefore;
-    return url.findSplitBefore("?")[0].endsWith("/jobs/activation");
-}
-
-unittest
-{
-    assert(isActivationUrl("http://localhost:8080/v2/jobs/activation"));
-    assert(isActivationUrl("http://localhost:8080/v2/jobs/activation?x=1"));
-    assert(!isActivationUrl("http://localhost:8080/v2/process-instances"));
-}
-
 /// Whether a request must go on the wire at most once (`HttpRequest.singleSend`).
 /// Job commands only: a hidden re-send is not counted by their retry
 /// budget (#176). Job activations are not stopped (#195): libcurl re-sends a
