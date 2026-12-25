@@ -15893,7 +15893,7 @@ struct ElementInstanceFilter
         return this;
     }
 
-    /// Type of element as defined set of values.
+    /// Type of element as defined set of values. `SEQUENCE_FLOW` is deprecated and is never returned, because sequence flows are not element instances. Use `GET /v2/process-instances/{processInstanceKey}/sequence-flows` to get sequence flows.
     bool has_type() const { return jsonHas(raw, "type"); }
     string type() const { return jsonGetString(raw, "type"); }
     ref ElementInstanceFilter type(string value) return
@@ -16047,7 +16047,7 @@ struct ElementInstanceFilterFields
         return this;
     }
 
-    /// Type of element as defined set of values.
+    /// Type of element as defined set of values. `SEQUENCE_FLOW` is deprecated and is never returned, because sequence flows are not element instances. Use `GET /v2/process-instances/{processInstanceKey}/sequence-flows` to get sequence flows.
     bool has_type() const { return jsonHas(raw, "type"); }
     string type() const { return jsonGetString(raw, "type"); }
     ref ElementInstanceFilterFields type(string value) return
@@ -16242,7 +16242,7 @@ struct ElementInstanceResult
         return this;
     }
 
-    /// Type of element as defined set of values.
+    /// Type of element as defined set of values. `SEQUENCE_FLOW` is deprecated and is never returned, because sequence flows are not element instances. Use `GET /v2/process-instances/{processInstanceKey}/sequence-flows` to get sequence flows.
     bool has_type() const { return jsonHas(raw, "type"); }
     string type() const { return jsonGetString(raw, "type"); }
     ref ElementInstanceResult type(string value) return
