@@ -1,15 +1,18 @@
 /// Adaptive global backpressure controller.
 ///
 /// Escalates on broker backpressure signals (HTTP 429 / 503 / RESOURCE_EXHAUSTED)
-/// and throttles initiating operations via an adaptive concurrency limiter.
-/// Drain operations (job complete / fail) bypass the gate.
+/// and throttles calls via an adaptive concurrency limiter. Which calls feed
+/// it is the kernel's `routeOf`: initiating calls report backpressure to
+/// their caller, and job commands to nobody. `InitiationLimiter` is the
+/// optional fixed cap on initiating calls.
 module camunda.backpressure;
 
 @safe:
 
 import camunda.clock : Clock;
-import camunda.config : BackpressureProfile;
-import camunda.contract : GateSeverity, HttpGateState, gateMsLast;
+import camunda.config : BackpressureProfile, CamundaConfig, InitiationOverflowPolicy;
+import camunda.contract : GateSeverity, HttpGateState, InitiationAdmission, InitiationLimiterState,
+    InitiationOverflow, SignalClass, SignalRoute, gateMsLast, isBackpressureStatus, pollMsLast, routeOf, routeOutcome;
 import camunda.errors;
 import std.algorithm : max, min;
 
@@ -75,6 +78,135 @@ unittest
     assert(isBackpressureError(mixed));
     mixed.finalFailure = new ApiException(500, `{"title":"RESOURCE_EXHAUSTED"}`);
     assert(isBackpressureError(mixed));
+}
+
+/// The status the kernel routes for a call's final outcome: 200 for a
+/// success, the backpressure status for a backpressure failure (429 when the
+/// body, not the status, says so), else 0 (it changes nothing).
+long signalStatus(Exception failure)
+{
+    if (failure is null) return 200;
+    if (!isBackpressureError(failure)) return 0;
+    if (auto api = cast(ApiException) failure)
+        if (isBackpressureStatus(api.status)) return api.status;
+    return 429;
+}
+
+unittest
+{
+    assert(signalStatus(null) == 200);
+    assert(signalStatus(new ApiException(503, "")) == 503);
+    assert(signalStatus(new ApiException(500, "RESOURCE_EXHAUSTED")) == 429);
+    assert(signalStatus(new ApiException(500, "")) == 0);
+    assert(signalStatus(new NetworkException("x")) == 0);
+}
+
+/// The client's optional cap on concurrent initiating calls: the adapter
+/// (lock, clock, waiting) around the kernel's `InitiationLimiterState`.
+/// Thread-safe; waiting holds no lock.
+final class InitiationLimiter
+{
+    import camunda.safeio : Lock;
+    private Lock lock;
+    private Clock clock;
+    private InitiationLimiterState state_;
+    /// How long a waiting call sleeps before it asks the kernel again.
+    private enum long probeMs = 5;
+
+    this(const ref CamundaConfig config, Clock clock)
+    {
+        this.clock = clock;
+        this.lock = new Lock;
+        if (config.initiationMaxInFlight > 0)
+            state_ = InitiationLimiterState.make(config.initiationMaxInFlight,
+                config.initiationOverflow == InitiationOverflowPolicy.block
+                    ? InitiationOverflow.block : InitiationOverflow.failFast,
+                config.initiationMaxWaitMs);
+    }
+
+    /// A snapshot of the kernel state.
+    InitiationLimiterState state() const { return lock.run(() => state_); }
+
+    /// Admit one call, or throw `BackpressureException` (status 0, nothing
+    /// sent). Pair every return with one `release`. `cancelled` ends a wait.
+    void acquire(string operation, scope bool delegate() @safe cancelled, string cancelMsg)
+    {
+        import std.format : format;
+        const start = clock.nowMs;
+        // The first probe counts as no wait, so a free place is taken
+        // whatever `maxWaitMs` is.
+        long waited = 0;
+        for (;;)
+        {
+            int inFlight;
+            const admission = lock.run(() {
+                const a = state_.acquire(waited);
+                inFlight = state_.inFlight;
+                return a;
+            });
+            final switch (admission)
+            {
+            case InitiationAdmission.admitted: return;
+            case InitiationAdmission.rejected:
+                throw new BackpressureException(format(
+                    "%s: initiation limiter full (%s in flight); not sent", operation, inFlight));
+            case InitiationAdmission.wait: break;
+            }
+            if (cancelled !is null && cancelled()) throw new CamundaException(cancelMsg);
+            clock.sleep(probeMs);
+            waited = min(max(clock.nowMs - start, 0), pollMsLast);
+        }
+    }
+
+    /// Give back the place `acquire` took.
+    void release() { lock.run({ state_.release(); }); }
+}
+
+unittest // disabled by default: nothing is counted and nothing waits
+{
+    import camunda.clock : TestClock;
+    auto clock = new TestClock;
+    auto c = CamundaConfig.fromMap(null);
+    auto l = new InitiationLimiter(c, clock);
+    foreach (_; 0 .. 1000) l.acquire("op", null, null);
+    assert(!l.state.enabled && l.state.inFlight == 0 && clock.sleeps.length == 0);
+}
+
+unittest // FAIL_FAST rejects at once; a release frees the place
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    auto clock = new TestClock;
+    auto c = CamundaConfig.fromMap(["CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT": "2"]);
+    auto l = new InitiationLimiter(c, clock);
+    l.acquire("op", null, null);
+    l.acquire("op", null, null);
+    auto e = collectException!BackpressureException(l.acquire("op", null, null));
+    assert(e !is null && e.status == 0 && e.attempts == 0 && clock.sleeps.length == 0);
+    assert(e.msg == "backpressure error: op: initiation limiter full (2 in flight); not sent", e.msg);
+    l.release();
+    l.acquire("op", null, null);
+    assert(l.state.inFlight == 2);
+}
+
+unittest // BLOCK waits up to the deadline, takes a freed place, and stops on cancel
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    auto clock = new TestClock;
+    auto c = CamundaConfig.fromMap(["CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT": "1",
+        "CAMUNDA_SDK_INITIATION_OVERFLOW": "block", "CAMUNDA_SDK_INITIATION_MAX_WAIT_MS": "50"]);
+    auto l = new InitiationLimiter(c, clock);
+    l.acquire("op", null, null);
+    const start = clock.nowMs;
+    assert(collectException!BackpressureException(l.acquire("op", () => false, "closed")) !is null);
+    assert(clock.nowMs - start == 50);
+    int asked;
+    l.acquire("op", () { if (++asked == 3) l.release(); return false; }, "closed");
+    assert(asked == 3 && l.state.inFlight == 1);
+    auto e = collectException!CamundaException(l.acquire("op", () => true, "closed"));
+    assert(e !is null && e.msg == "closed" && cast(BackpressureException) e is null);
+    assert(l.state.inFlight == 1);
 }
 
 private enum uint MAX_WAITERS = 1000;
@@ -218,19 +350,20 @@ final class BackpressureManager
         lock.run({ gate.releasePermit(token); });
     }
 
-    void recordHealthyHint()
-    {
-        lock.run({
-            gate.onHttpHealthy(gateNow());
-            if (gate.unlimited) backoffMs = 0;
-        });
-    }
+    void recordHealthyHint() { recordOutcome(SignalClass.activation, 200); }
 
-    void recordBackpressure()
+    void recordBackpressure() { recordOutcome(SignalClass.activation, 429); }
+
+    /// Report one call's final outcome (see `signalStatus`). The kernel's
+    /// `routeOutcome` decides whether `class_` reaches the gate.
+    void recordOutcome(SignalClass class_, long status)
     {
         lock.run({
-            gate.onHttpBackpressure(gateNow());
-            if (!gate.unlimited && gate.permitsMax <= gate.floor
+            gate.routeOutcome(class_, status, gateNow());
+            if (routeOf(class_) != SignalRoute.toHttpGate) return;
+            if (gate.unlimited) backoffMs = 0;
+            if (isBackpressureStatus(status)
+                && !gate.unlimited && gate.permitsMax <= gate.floor
                 && gate.severity == GateSeverity.severe)
             {
                 if (backoffMs == 0) backoffMs = BACKOFF_INITIAL_MS;

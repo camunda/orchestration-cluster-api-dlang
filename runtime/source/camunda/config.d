@@ -143,6 +143,44 @@ enum HttpPoolOverflow
     failFast,
 }
 
+/// Over-cap policy of the initiation limiter (`CAMUNDA_SDK_INITIATION_OVERFLOW`).
+enum InitiationOverflowPolicy
+{
+    /// Raise `BackpressureException` (status 0, nothing sent) at once.
+    failFast,
+    /// Wait for a free place, up to `initiationMaxWaitMs`.
+    block,
+}
+
+/// `BLOCK` or `FAIL_FAST`, in any case; anything else is the default, as in
+/// the kernel's reference configuration (`defaults.json`).
+private InitiationOverflowPolicy parseInitiationOverflow(string v)
+{
+    return v.toUpper == "BLOCK" ? InitiationOverflowPolicy.block : InitiationOverflowPolicy.failFast;
+}
+
+/// A number from 0, capped at `last`; one that is missing, negative or not a
+/// number is 0 (`defaults.json`).
+private int parseNatural(string s, int last)
+{
+    import std.algorithm.searching : all;
+    import std.ascii : isDigit;
+    if (!s.length || !s.all!isDigit) return 0;
+    try
+    {
+        const v = s.to!long;
+        return v > last ? last : cast(int) v;
+    }
+    catch (Exception) return last; // digits only, so too large
+}
+
+unittest
+{
+    assert(parseNatural(null, 10) == 0 && parseNatural("x", 10) == 0 && parseNatural("-3", 10) == 0);
+    assert(parseNatural("7", 10) == 7 && parseNatural("11", 10) == 10);
+    assert(parseNatural("99999999999999999999999", 10) == 10);
+}
+
 private HttpPoolOverflow parsePoolOverflow(string v)
 {
     switch (v.strip.toUpper)
@@ -236,6 +274,17 @@ struct CamundaConfig
     /// capacity job workers need to activate the jobs it waits for
     /// (https://github.com/camunda/orchestration-cluster-api-dlang/issues/225).
     int httpMaxLongPolls = 16;
+    /// Most initiating calls (`createProcessInstance`, `deployResources`,
+    /// `publishMessage`, `broadcastSignal`) a client has in flight at once;
+    /// 0 (the default) turns the limiter off
+    /// (`CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT`).
+    int initiationMaxInFlight = 0;
+    /// What an initiating call does when the limiter is full
+    /// (`CAMUNDA_SDK_INITIATION_OVERFLOW`, `FAIL_FAST` or `BLOCK`).
+    InitiationOverflowPolicy initiationOverflow = InitiationOverflowPolicy.failFast;
+    /// With `block`: how long an initiating call waits before it raises
+    /// `BackpressureException` (`CAMUNDA_SDK_INITIATION_MAX_WAIT_MS`).
+    int initiationMaxWaitMs = 0;
 
     /// Resolve from the process environment.
     static CamundaConfig fromEnv()
@@ -317,10 +366,14 @@ struct CamundaConfig
         c.retry.maxAttempts = cast(uint) parseLong(get("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS"), 3);
         c.retry.baseDelayMs = parseLong(get("CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS"), 100);
         c.retry.maxDelayMs = parseLong(get("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS"), 2000);
-        c.retry.retryUnknownOutcome = parseStrictBool(get("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME"),
-            "CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", false);
-        c.retry.retryInitiationBackpressure = parseStrictBool(get("CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE"),
-            "CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE", false);
+        c.retry.retryUnknownOutcome = parseBool(get("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME"), false);
+        c.retry.retryInitiationBackpressure = parseBool(get("CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE"), false);
+        {
+            import camunda.contract : maxSlots, pollMsLast;
+            c.initiationMaxInFlight = parseNatural(get("CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT"), maxSlots);
+            c.initiationOverflow = parseInitiationOverflow(get("CAMUNDA_SDK_INITIATION_OVERFLOW"));
+            c.initiationMaxWaitMs = parseNatural(get("CAMUNDA_SDK_INITIATION_MAX_WAIT_MS"), pollMsLast);
+        }
         c.httpMaxConnections = parsePoolCap(get("CAMUNDA_SDK_HTTP_MAX_CONNECTIONS"), "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS", 16);
         c.httpPoolOverflow = parsePoolOverflow(get("CAMUNDA_SDK_HTTP_POOL_OVERFLOW"));
         c.httpPoolMaxWaitMs = parseLong(get("CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS"), 30_000);
@@ -504,18 +557,6 @@ private bool parseBool(string s, bool fallback)
     case "1", "true", "yes", "on": return true;
     case "0", "false", "no", "off": return false;
     default: return fallback;
-    }
-}
-
-private bool parseStrictBool(string s, string name, bool fallback)
-{
-    if (s is null || !s.length) return fallback;
-    switch (s.toLower)
-    {
-    case "true": return true;
-    case "false": return false;
-    default:
-        throw new ConfigException(format("invalid %s '%s' (expected true or false)", name, s));
     }
 }
 
@@ -915,12 +956,12 @@ unittest
 // #171: the `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` setting.
 unittest
 {
-    import std.exception : assertThrown;
     enum k = "CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE";
     assert(!CamundaConfig.fromMap(null).retry.retryInitiationBackpressure);
     assert(CamundaConfig.fromMap([k: "true"]).retry.retryInitiationBackpressure);
     assert(!CamundaConfig.fromMap([k: "false"]).retry.retryInitiationBackpressure);
-    assertThrown!ConfigException(CamundaConfig.fromMap([k: "maybe"]));
+    assert(CamundaConfig.fromMap([k: "on"]).retry.retryInitiationBackpressure);
+    assert(!CamundaConfig.fromMap([k: "maybe"]).retry.retryInitiationBackpressure);
 }
 
 // #168: the `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` setting.
@@ -934,6 +975,6 @@ unittest
     };
     assert(CamundaConfig.resolve(null, env).retry.retryUnknownOutcome);
     assert(!CamundaConfig.resolve(["CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "false"], env).retry.retryUnknownOutcome);
-    import std.exception : assertThrown;
-    assertThrown!ConfigException(CamundaConfig.fromMap(["CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "maybe"]));
+    assert(CamundaConfig.fromMap(["CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "on"]).retry.retryUnknownOutcome);
+    assert(!CamundaConfig.fromMap(["CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME": "maybe"]).retry.retryUnknownOutcome);
 }

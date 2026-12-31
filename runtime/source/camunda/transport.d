@@ -11,8 +11,8 @@ import camunda.auth;
 import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
-import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, PoolCallKind, RetryAction, TransportPoolState,
-    poolRejectionStep;
+import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, PoolCallKind, RetryAction, SignalClass,
+    SignalRoute, TransportPoolState, poolRejectionStep, routeOf;
 import camunda.pooladmission : AdmissionAuth, AdmissionCancelledException, AdmissionPool, newTransportPool;
 import camunda.errors;
 import camunda.http;
@@ -110,6 +110,8 @@ final class Transport
     private Authentication _auth;
     private Clock _clock;
     private BackpressureManager _bp;
+    // The optional cap on concurrent initiating calls.
+    private InitiationLimiter _initiation;
     private HttpEngine _engine;
     private string _userAgent = sdkUserAgent;
     private string[string] _headers;
@@ -179,6 +181,7 @@ final class Transport
         _clock = options.clock is null ? liveClock() : options.clock;
         _auth = new Authentication(_config, _clock);
         _bp = new BackpressureManager(_config.backpressureProfile, _clock);
+        _initiation = new InitiationLimiter(_config, _clock);
         // The engine carries the ordinary pool's wire capacity, plus one
         // connection for the OAuth token request (it runs on this engine,
         // outside the pools), so an admitted call never waits in the
@@ -344,8 +347,9 @@ final class Transport
     HttpResponse requestRaw(string method, string path, string contentType, const(ubyte)[] rawBody,
         ServerBase server = ServerBase.api, string[string] query = null)
     {
+        const class_ = signalClassOf(method, path);
         auto token = admitRequest(method, path);
-        scope (exit) if (token.counted) _bp.release(token);
+        scope (exit) leave(class_, token);
         HttpResponse res;
         try
         {
@@ -381,10 +385,10 @@ final class Transport
         }
         catch (Exception e)
         {
-            if (isBackpressureError(e)) _bp.recordBackpressure();
+            _bp.recordOutcome(class_, signalStatus(e));
             throw e;
         }
-        _bp.recordHealthyHint();
+        _bp.recordOutcome(class_, signalStatus(null));
         return res;
     }
 
@@ -400,14 +404,27 @@ final class Transport
         }
     }
 
-    /// Take a backpressure permit for `method path` unless it is exempt
-    /// (see `isBackpressureExempt`). The returned token is empty when no
-    /// permit was taken, so the caller releases only what it acquired.
+    /// Admit `method path`: an initiating call by the initiation limiter,
+    /// any other by a backpressure permit unless it is exempt (see
+    /// `isBackpressureExempt`). The returned token is empty when no permit
+    /// was taken. Pair every return with one `leave`.
     private PermitToken admit(string method, string path)
     {
         ensureOpen();
         if (isBackpressureExempt(method, path)) return PermitToken.init;
+        if (routeOf(signalClassOf(method, path)) == SignalRoute.toCaller)
+        {
+            _initiation.acquire(method ~ " " ~ path, () => isClosed, engineClosedError);
+            return PermitToken.init;
+        }
         return _bp.acquireToken(() => isClosed, engineClosedError);
+    }
+
+    /// End a call `admit` let in.
+    private void leave(SignalClass class_, ref PermitToken token)
+    {
+        if (routeOf(class_) == SignalRoute.toCaller) _initiation.release();
+        if (token.counted) _bp.release(token);
     }
 
     /// Throw the engine-closed `CamundaException` once `close` was called:
@@ -420,8 +437,9 @@ final class Transport
     private HttpResponse guardedRequest(string method, string path, JSONValue body_, string[string] query,
         ServerBase server)
     {
+        const class_ = signalClassOf(method, path);
         auto token = admitRequest(method, path);
-        scope (exit) if (token.counted) _bp.release(token);
+        scope (exit) leave(class_, token);
         HttpResponse res;
         try
         {
@@ -457,10 +475,10 @@ final class Transport
         }
         catch (Exception e)
         {
-            if (isBackpressureError(e)) _bp.recordBackpressure();
+            _bp.recordOutcome(class_, signalStatus(e));
             throw e;
         }
-        _bp.recordHealthyHint();
+        _bp.recordOutcome(class_, signalStatus(null));
         return res;
     }
 
@@ -1092,12 +1110,15 @@ final class Transport
     /// ditto
     void recordOutcome(Exception failure, bool confirmed2xx)
     {
-        if (failure is null)
-        {
-            if (confirmed2xx) authStep(AuthEvent.requestOk);
-            _bp.recordHealthyHint();
-        }
-        else if (isBackpressureError(failure)) _bp.recordBackpressure();
+        recordOutcome(failure, confirmed2xx, SignalClass.activation);
+    }
+
+    /// ditto. `class_` says who hears about the outcome (`routeOf`): only
+    /// `activation` feeds the gate; job commands are `exempt`.
+    void recordOutcome(Exception failure, bool confirmed2xx, SignalClass class_)
+    {
+        if (failure is null && confirmed2xx) authStep(AuthEvent.requestOk);
+        _bp.recordOutcome(class_, signalStatus(failure));
     }
 
     /// Step the client-wide auth backoff (activate.auth-backoff, machine
@@ -2121,9 +2142,63 @@ unittest
     assert(authCount == 1);
 }
 
+/// The kernel's signal class of `method path`: initiating calls report
+/// backpressure to their caller, job commands to nobody, and every other
+/// call (job activation included) feeds the client's gate.
+SignalClass signalClassOf(string method, string path) pure nothrow @nogc
+{
+    import std.algorithm.searching : endsWith;
+    if (isInitiatingCall(method, path)) return SignalClass.initiation;
+    if (isBackpressureExempt(method, path) && !path.endsWith("jobs/activation")) return SignalClass.exempt;
+    return SignalClass.activation;
+}
+
+unittest
+{
+    foreach (p; ["/process-instances", "/deployments", "/messages/publication", "/signals/broadcast"])
+        assert(signalClassOf("POST", p) == SignalClass.initiation);
+    foreach (p; ["/jobs/1/completion", "/jobs/1/failure", "/jobs/1/error"])
+        assert(signalClassOf("POST", p) == SignalClass.exempt);
+    assert(signalClassOf("PATCH", "/jobs/1") == SignalClass.exempt);
+    foreach (p; ["/jobs/activation", "jobs/activation", "/jobs/search", "/messages/correlation"])
+        assert(signalClassOf("POST", p) == SignalClass.activation);
+    assert(signalClassOf("GET", "/topology") == SignalClass.activation);
+}
+
+unittest // initiating calls and job commands never feed or wait on the gate; the limiter counts
+{
+    import camunda.clock : TestClock;
+    import std.exception : collectException;
+    auto t = new Transport(CamundaOptions.create
+        .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+        .withKey("CAMUNDA_SDK_BACKPRESSURE_PROFILE", "BALANCED")
+        .withKey("CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT", "1")
+        .withKey("CAMUNDA_SDK_INITIATION_OVERFLOW", "FAIL_FAST")
+        .withClock(new TestClock));
+    scope (exit) t.close();
+    const healthy = t.backpressureState;
+    foreach (_; 0 .. 5)
+    {
+        t.recordOutcome(new ApiException(503, ""), false, SignalClass.exempt);
+        t.recordOutcome(new ApiException(429, ""), false, SignalClass.initiation);
+    }
+    assert(t.backpressureState == healthy);
+    auto token = t.admit("POST", "/process-instances");
+    assert(!token.counted);
+    auto e = collectException!BackpressureException(t.admit("POST", "/deployments"));
+    assert(e !is null && e.status == 0);
+    // The public entry point refuses it too, before anything is sent.
+    auto pub = collectException!BackpressureException(
+        t.requestVoid("POST", "/signals/broadcast", JSONValue.emptyObject, null));
+    assert(pub !is null && pub.status == 0 && pub.attempts == 0);
+    t.leave(SignalClass.initiation, token);
+    t.admit("POST", "/deployments");
+}
+
 /// Whether `method path` bypasses the backpressure gate.
 ///
-/// Only initiating operations are gated. Job activation is bounded by the
+/// Job activation and job commands do; initiating operations have a limiter
+/// of their own (`InitiationLimiter`). Job activation is bounded by the
 /// worker's `maxJobs`, and completing, failing, throwing an error on or
 /// updating a job relieves the broker: queuing those behind the gate makes
 /// them miss the job timeout, so the job runs twice and the late completion
@@ -2184,7 +2259,7 @@ unittest
 unittest
 {
     // #49: with the limiter at its floor and every permit held, job
-    // completion is admitted without waiting; initiating operations are not.
+    // completion is admitted without waiting.
     // Pin BALANCED: under the supported LEGACY profile `recordBackpressure`
     // is observe-only and the limiter never gates, so the fixture must not
     // inherit the developer's CAMUNDA_SDK_BACKPRESSURE_PROFILE.

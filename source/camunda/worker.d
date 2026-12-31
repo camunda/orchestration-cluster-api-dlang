@@ -838,7 +838,7 @@ final class JobWorker
     void run(Ctx)(JobAction function(Job, Ctx) @safe handler, Ctx context)
         if (isSendable!Ctx)
     {
-        import camunda.contract : BackpressureState, CommandSettle, RetryAction, RpcKind, SettleEvent, SettleTransport,
+        import camunda.contract : BackpressureState, CommandSettle, RetryAction, RpcKind, SettleEvent, SettleTransport, SignalClass,
             ActivateErrorClass, AuthEvent, PollEvent, PollOutput, PollState,
             WorkerSlotState, activationBackoffCapMs, activationFloor, admitsRpc, classifyActivateError, isBackpressureStatus,
             DelayWindow, pickDelayMs,
@@ -1285,7 +1285,7 @@ final class JobWorker
                 try
                 {
                     transport.checked(ev.http);
-                    transport.recordOutcome(null);
+                    transport.recordOutcome(null, true, SignalClass.exempt);
                     settleCommand(pending, SettleEvent.send, SettleEvent.ackOk);
                 }
                 catch (Exception caught)
@@ -1326,7 +1326,7 @@ final class JobWorker
                         commandRetry, clock.nowMs + delay, pending.deadlineMs, pending.unknownSeen);
                     if (d.action == RetryAction.done)
                     {
-                        transport.recordOutcome(null, false); // no 2xx: auth unconfirmed
+                        transport.recordOutcome(null, false, SignalClass.exempt); // no 2xx: auth unconfirmed
                         logDoneOnRetry(logLevel, key, kind, e);
                         ctl.count!"doneOnRetry";
                         // Final, but not a confirmed completion.
@@ -1343,7 +1343,7 @@ final class JobWorker
                         retrying[ev.http.tag] = pending;
                         return;
                     }
-                    transport.recordOutcome(e);
+                    transport.recordOutcome(e, false, SignalClass.exempt);
                     // No failJob either way: the engine could not take this
                     // command, so it would not take a failJob either.
                     if (isBudgetSpent(d, pending.attempt, retry.maxAttempts))
