@@ -64,7 +64,7 @@ struct JobWorkerConfig
     long requestTimeoutMs;
     /// Pause after an activation that returned no jobs (for servers that
     /// answer at once rather than long-polling).
-    long pollIntervalMs = 250;
+    long pollIntervalMs = 100;
     /// How long `run` waits, once stopping, for the jobs it holds to be
     /// settled. Each job still held then is reported once: a command sent
     /// without an answer yet in `WorkerStats.outcomeUnknown`, a command

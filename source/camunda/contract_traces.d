@@ -1,6 +1,7 @@
 /// Golden-trace replay of `camunda.contract` against the traces generated
 /// from the SPARK-proved `Camunda_Contract` package (vendored under
-/// `tests/contract-traces/`, see its README): all twelve machines. Test-only.
+/// `tests/contract-traces/`, see its README): every machine the trace schema
+/// names, except the reviewed ones in `notApplicable`. Test-only.
 module camunda.contract_traces;
 
 @safe:
@@ -11,6 +12,21 @@ import camunda.contract;
 import std.conv : to;
 import std.json;
 
+/// Trace machines this SDK does not replay, each with its reason.
+private immutable string[string] notApplicable;
+
+shared static this()
+{
+    notApplicable = [
+        "falconLink": "the Falcon transport adapter (link lifecycle, reconnect backoff, frame mapping). This SDK "
+            ~ "has no Falcon transport (PORTING.md): every command and activation goes over REST, so there is no "
+            ~ "link for the kernel to drive",
+    ];
+}
+
+/// The machines whose trace was replayed in this run, noted by `casesOf`.
+private bool[string] replayedMachines;
+
 private JSONValue[] casesOf(string text, string machine)
 {
     auto doc = parseJSON(text);
@@ -18,6 +34,7 @@ private JSONValue[] casesOf(string text, string machine)
     assert(doc["machine"].str == machine);
     auto cases = doc["cases"].arrayNoRef;
     assert(cases.length > 0, machine ~ ": no cases");
+    replayedMachines[machine] = true;
     return cases;
 }
 
@@ -866,4 +883,91 @@ unittest // transport_pool.json: Transport_Pool_State parity (transport.pool-ove
     }
     assert(steps > 0);
     assert(rejectionSteps > 0);
+}
+
+/// The setting the real client and worker configuration resolve for a
+/// `spec/defaults.json` key, as JSON, given the environment `env`.
+private JSONValue resolvedDefault(string key, string[string] env)
+{
+    import camunda.config : CamundaConfig, InitiationOverflowPolicy, UnfencedJobCommandRetry;
+    import camunda.worker : JobWorkerConfig;
+    const cfg = CamundaConfig.fromMap(env);
+    const worker = JobWorkerConfig.fromDefaults("t", cfg.workerDefaults);
+    switch (key)
+    {
+    case "worker.pollIntervalMs": return JSONValue(worker.pollIntervalMs);
+    case "worker.pollErrorBaseMs": return JSONValue(activationBackoffBaseMs);
+    case "worker.pollErrorCapMs": return JSONValue(activationBackoffCapMs);
+    case "worker.maxJobsActive": return JSONValue(worker.maxJobsActive);
+    case "worker.commandAckTimeoutMs": return JSONValue(CommandSettle.make(SettleTransport.rest).ackTimeoutMs);
+    case "auth.backoffBaseMs": return JSONValue(AuthBackoffState.make().baseMs);
+    case "auth.backoffCapMs": return JSONValue(AuthBackoffState.make().capMs);
+    case "jobCommandRetry.unfencedFailAndError":
+        final switch (cfg.jobCommandRetry.unfencedFailAndError)
+        {
+        case UnfencedJobCommandRetry.off: return JSONValue("Off");
+        case UnfencedJobCommandRetry.withinLease: return JSONValue("Within_Lease");
+        }
+    case "jobCommandRetry.leaseMarginMs": return JSONValue(cfg.jobCommandRetry.leaseMarginMs);
+    case "call.maxAttempts": return JSONValue(cfg.retry.maxAttempts);
+    case "call.retryBaseMs": return JSONValue(cfg.retry.baseDelayMs);
+    case "call.retryMaxMs": return JSONValue(cfg.retry.maxDelayMs);
+    case "call.retryUnknownOutcome": return JSONValue(cfg.retry.retryUnknownOutcome);
+    case "gate.floorBackoffBaseMs": return JSONValue(floorBackoffBaseMs);
+    case "gate.floorBackoffCapMs": return JSONValue(floorBackoffCapMs);
+    case "initiation.retryBackpressure": return JSONValue(cfg.retry.retryInitiationBackpressure);
+    case "initiation.maxInFlight": return JSONValue(cfg.initiationMaxInFlight);
+    case "initiation.overflow":
+        final switch (cfg.initiationOverflow)
+        {
+        case InitiationOverflowPolicy.failFast: return JSONValue("Fail_Fast");
+        case InitiationOverflowPolicy.block: return JSONValue("Block");
+        }
+    case "initiation.maxWaitMs": return JSONValue(cfg.initiationMaxWaitMs);
+    default: assert(false, "defaults key " ~ key ~ " is not mapped in this replay");
+    }
+}
+
+unittest // defaults.json: the resolved client configuration, clean and with one variable set
+{
+    import camunda.errors : ConfigException;
+    import std.algorithm.searching : startsWith;
+    size_t replayed;
+    foreach (c; casesOf(import("defaults.json"), "defaults"))
+    {
+        const name = c["name"].str;
+        const key = c["key"].str;
+        // Settings of the Falcon link: see `notApplicable`.
+        if (key.startsWith("falcon.")) continue;
+        string[string] env;
+        if (c["env"].type != JSONType.null_) env[c["env"]["name"].str] = c["env"]["value"].str;
+        const wantError = optFlag(c["expect"], "error");
+        JSONValue got;
+        bool failed;
+        try got = resolvedDefault(key, env);
+        catch (ConfigException) failed = true;
+        assert(failed == wantError, name ~ (failed ? ": resolution failed" : ": expected an error"));
+        // Compared as text: a D `uint` and a JSON integer differ in type only.
+        if (!failed) assert(got.toString == c["expect"]["value"].toString, name ~ ": resolved " ~ got.toString);
+        replayed++;
+    }
+    assert(replayed > 0);
+}
+
+unittest // Keep last. Every machine of the vendored schema is replayed above or a reviewed exception.
+{
+    auto schema = parseJSON(import("schema.json"));
+    bool[string] named;
+    foreach (m; schema["properties"]["machine"]["enum"].arrayNoRef)
+    {
+        named[m.str] = true;
+        const replayed = (m.str in replayedMachines) !is null;
+        const excepted = (m.str in notApplicable) !is null;
+        assert(replayed || excepted, m.str ~ ": trace neither replayed nor listed in notApplicable");
+        assert(!(replayed && excepted), m.str ~ ": replayed and listed in notApplicable");
+    }
+    foreach (m, reason; notApplicable)
+        assert(m in named && reason.length, m ~ ": exception for a machine the schema does not name");
+    // The exempted trace is vendored too, so an update brings its changes into review.
+    assert(parseJSON(import("falcon_link.json"))["machine"].str == "falconLink");
 }
