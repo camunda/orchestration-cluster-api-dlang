@@ -221,7 +221,6 @@ private LeaseState leaseOf(string name)
 {
     switch (name)
     {
-    case "none": return LeaseState.none;
     case "held": return LeaseState.held;
     case "lost": return LeaseState.lost;
     case "settled": return LeaseState.settled;

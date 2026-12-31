@@ -11,8 +11,9 @@ import camunda.auth;
 import camunda.backpressure;
 import camunda.clock;
 import camunda.config;
-import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, PermitToken, PoolCallKind, RetryAction, SignalClass,
-    SignalRoute, TransportPoolState, poolRejectionStep, routeOf;
+import camunda.contract : AuthBackoffState, AuthEvent, AuthOutput, LeaseState, PermitToken, PoolCallKind,
+    RetryAction, SignalClass, SignalRoute, TransportPoolState, expireLease, maySettle, poolRejectionStep, routeOf,
+    settleLease = settle;
 import camunda.pooladmission : AdmissionAuth, AdmissionCancelledException, AdmissionPool, newTransportPool;
 import camunda.errors;
 import camunda.http;
@@ -342,6 +343,72 @@ final class Transport
         });
     }
 
+    /// Whether lease `id` of `jobKey` may still be settled: held, with its
+    /// deadline ahead on `clock.nowMs`. A lease past its deadline is lost
+    /// for good (`camunda.contract.expireLease`). A forgotten lease may not
+    /// be settled either; id 0 (nothing registered) always may.
+    bool maySettleJobLease(string jobKey, ulong id)
+    {
+        if (id == 0) return true;
+        const now = _clock.nowMs;
+        return _leaseLock.run({
+            auto l = liveLease(jobKey, id, now);
+            return l !is null && maySettle(l.state);
+        });
+    }
+
+    /// Settle lease `id` of `jobKey` (`camunda.contract.settle`): returns
+    /// whether that was allowed, at most once per lease. Id 0 is allowed.
+    bool settleJobLease(string jobKey, ulong id)
+    {
+        if (id == 0) return true;
+        const now = _clock.nowMs;
+        return _leaseLock.run({
+            auto l = liveLease(jobKey, id, now);
+            return l !is null && settleLease(l.state);
+        });
+    }
+
+    /// The deadline of lease `id` of `jobKey`; `long.max` when unknown.
+    long jobLeaseDeadlineMs(string jobKey, ulong id)
+    {
+        return _leaseLock.run({
+            if (auto p = jobKey in _leases)
+                foreach (ref l; *p) if (l.id == id) return l.deadlineMs;
+            return long.max;
+        });
+    }
+
+    /// The registered lease, expired first if its deadline passed; null
+    /// when there is none. Call with `_leaseLock` held.
+    private JobLease* liveLease(string jobKey, ulong id, long now)
+    {
+        if (auto p = jobKey in _leases)
+            foreach (i; 0 .. p.length)
+                if ((*p)[i].id == id)
+                {
+                    auto l = &(*p)[i];
+                    if (now >= l.deadlineMs) expireLease(l.state);
+                    return l;
+                }
+        return null;
+    }
+
+    /// An `updateJob` sent at `sentMs` gave the job a new timeout: the
+    /// deadline of the leases still held for it moves.
+    private void moveJobDeadline(string jobKey, long sentMs, long timeoutMs)
+    {
+        const d = timeoutMs > long.max - sentMs ? long.max : sentMs + timeoutMs;
+        _leaseLock.run({
+            if (auto p = jobKey in _leases)
+                foreach (ref l; *p)
+                {
+                    if (sentMs >= l.deadlineMs) expireLease(l.state);
+                    if (maySettle(l.state)) l.deadlineMs = d;
+                }
+        });
+    }
+
     /// Send a pre-built raw body (e.g. multipart/form-data) with auth,
     /// retry and backpressure. Returns the 2xx response.
     HttpResponse requestRaw(string method, string path, string contentType, const(ubyte)[] rawBody,
@@ -441,6 +508,7 @@ final class Transport
         auto token = admitRequest(method, path);
         scope (exit) leave(class_, token);
         HttpResponse res;
+        const startMs = _clock.nowMs;
         try
         {
             const jobCommand = isJobCommand(method, path);
@@ -478,6 +546,8 @@ final class Transport
             _bp.recordOutcome(class_, signalStatus(e));
             throw e;
         }
+        if (const timeout = jobTimeoutUpdate(method, path, body_))
+            moveJobDeadline(jobCommandKey(path), startMs, timeout);
         _bp.recordOutcome(class_, signalStatus(null));
         return res;
     }
@@ -1315,6 +1385,31 @@ unittest
     assert(!needsFreshConnection("POST", "/jobs/activation", false));
 }
 
+/// The new job timeout an `updateJob` request asks for; 0 for any other.
+private long jobTimeoutUpdate(string method, string path, JSONValue body_)
+{
+    import std.algorithm.searching : canFind, findSplit, startsWith;
+    if (method != "PATCH") return 0;
+    auto p = path.findSplit("?")[0];
+    if (p.startsWith("/")) p = p[1 .. $];
+    if (!p.startsWith("jobs/") || p["jobs/".length .. $].canFind('/')) return 0;
+    if (body_.type != JSONType.object) return 0;
+    auto c = "changeset" in body_.objectNoRef;
+    if (c is null || c.type != JSONType.object) return 0;
+    auto t = "timeout" in c.objectNoRef;
+    if (t is null || t.type != JSONType.integer || t.integer <= 0) return 0;
+    return t.integer;
+}
+
+unittest
+{
+    auto b = parseJSON(`{"changeset":{"timeout":5000}}`);
+    assert(jobTimeoutUpdate("PATCH", "/jobs/1", b) == 5000);
+    assert(jobTimeoutUpdate("PATCH", "/jobs/1/x", b) == 0);
+    assert(jobTimeoutUpdate("POST", "/jobs/1", b) == 0);
+    assert(jobTimeoutUpdate("PATCH", "/jobs/1", parseJSON(`{"changeset":{"timeout":null}}`)) == 0);
+}
+
 /// What a job registered with `Transport.registerJobLease` is held under.
 struct JobLease
 {
@@ -1332,6 +1427,9 @@ struct JobLease
     JobCommandRetryConfig commandRetry;
     /// Set by `registerJobLease`: identifies this activation's lease.
     ulong id;
+    /// Whether the job may still be settled (see
+    /// `Transport.maySettleJobLease`).
+    LeaseState state = LeaseState.held;
     /// When set, told about each command sent through the client for this
     /// lease that is treated as done on a retry (404, or 409 when fenced):
     /// a job worker's `doneOnRetry` statistic.
@@ -1834,7 +1932,7 @@ private struct JobCommandFailure
 private JobCommandFailure[] recentJobCommandFailures;
 private enum maxRecentJobCommandFailures = 32;
 
-private void noteJobCommandFailure(Exception e, string jobKey, bool unknown)
+package void noteJobCommandFailure(Exception e, string jobKey, bool unknown)
 {
     if (recentJobCommandFailures.length >= maxRecentJobCommandFailures)
         recentJobCommandFailures = recentJobCommandFailures[1 .. $].dup;
@@ -2794,6 +2892,32 @@ unittest
     assert(t.jobLease("1").token == "new");
     t.forgetJobLease("1", idb);
     assert(t.jobLease("1").token == "");
+}
+
+// The lease kernel on the transport: settled at most once, lost at its
+// deadline, moved by an `updateJob` timeout only while held.
+unittest
+{
+    import camunda.clock : TestClock;
+    auto clock = new TestClock;
+    auto t = new Transport(CamundaOptions.create.withKey("CAMUNDA_AUTH_STRATEGY", "NONE").withClock(clock));
+    scope (exit) t.close();
+    JobLease l;
+    l.deadlineMs = clock.nowMs + 100;
+    const a = t.registerJobLease("1", l);
+    const b = t.registerJobLease("2", l);
+    const c = t.registerJobLease("3", l);
+    assert(t.maySettleJobLease("1", a) && t.settleJobLease("1", a));
+    assert(!t.maySettleJobLease("1", a) && !t.settleJobLease("1", a));
+    t.moveJobDeadline("3", clock.nowMs, 1_000);
+    assert(t.jobLeaseDeadlineMs("3", c) == clock.nowMs + 1_000);
+    clock.sleep(100);
+    assert(!t.maySettleJobLease("2", b) && !t.settleJobLease("2", b));
+    t.moveJobDeadline("2", clock.nowMs, 1_000);
+    assert(!t.maySettleJobLease("2", b), "a lost lease came back");
+    assert(t.settleJobLease("3", c));
+    t.forgetJobLease("3", c);
+    assert(!t.settleJobLease("3", c) && t.settleJobLease("3", 0));
 }
 
 // #94: an ambiguous lease lookup keeps a cancellation hook both
