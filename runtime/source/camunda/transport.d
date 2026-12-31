@@ -377,7 +377,7 @@ final class Transport
                     isNonIdempotentCall(method, path),
                     effectiveRetryUnknownOutcome(_config.retry.retryUnknownOutcome),
                     effectiveRetryInitiationBackpressure(_config.retry.retryInitiationBackpressure));
-            else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded, &isRetryable);
+            else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded);
         }
         catch (Exception e)
         {
@@ -453,7 +453,7 @@ final class Transport
                     isNonIdempotentCall(method, path),
                     effectiveRetryUnknownOutcome(_config.retry.retryUnknownOutcome),
                     effectiveRetryInitiationBackpressure(_config.retry.retryInitiationBackpressure));
-            else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded, &isRetryable);
+            else res = withRetry!HttpResponse(_config.retry, _clock, &unbounded);
         }
         catch (Exception e)
         {
@@ -465,7 +465,7 @@ final class Transport
     }
 
     /// Send a job command per the job-command retry rule (see
-    /// `shouldRetryJobCommand`): retry with backoff and jitter, treat 404
+    /// `decideJobCommand`): retry with backoff and jitter, treat 404
     /// (and 409 when fenced) on a retry as done, and warn once when the
     /// retries run out. A failure is recorded for `isJobCommandFailureFor`
     /// before it is rethrown.
@@ -482,8 +482,8 @@ final class Transport
         // command originates, whatever lease lookup by key found (#94).
         if (tlsRetryCancellation !is null) lease.cancel = tlsRetryCancellation;
         const commandRetry = lease.hasCommandRetry ? lease.commandRetry : _config.jobCommandRetry;
-        const maxAttempts = _config.retry.maxAttempts < 1 ? 1 : _config.retry.maxAttempts;
-        uint attempt;
+        const budget = _config.retry.maxAttempts;
+        uint attempt = 1; // the attempt being sent, from the kernel's `nextAttempt`
         bool unknownSeen; // an earlier attempt's outcome was unknown
         long poolRejections; // local transport pool rejections (nothing sent)
         PoolRejectedException lastRejection; // reported if a pool retry cannot go out in time
@@ -492,24 +492,23 @@ final class Transport
         {
             // Re-check the lease bound when the retry is due (a slow sleep
             // or clock jump must not send it late).
-            if (attempt > 0 && lease.cancel !is null && lease.cancel.retryCancelled())
+            if (attempt > 1 && lease.cancel !is null && lease.cancel.retryCancelled())
             {
                 // The worker's shutdown deadline passed: send nothing more.
                 // The outcome is what the attempts so far left.
                 if (unknownSeen)
-                    jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt,
+                    jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt - 1,
                         "retry cancelled at the job worker's shutdown deadline"));
                 noteJobCommandFailure(last, key, unknownSeen);
                 throw last;
             }
-            if (attempt > 0 && !jobCommandRetryAllowedAt(kind, fenced, unknownSeen, commandRetry,
+            if (attempt > 1 && !jobCommandRetryAllowedAt(kind, fenced, unknownSeen, commandRetry,
                     _clock.nowMs, deadline))
             {
-                jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
+                jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt - 1));
                 noteJobCommandFailure(last, key, true);
                 throw last;
             }
-            attempt++;
             // The lease bound again, enforced at the last moment before
             // the bytes go out: authentication and the wait for a
             // connection may take longer than the check above allowed for.
@@ -530,8 +529,8 @@ final class Transport
                 // Rejected locally by a full transport pool: never sent.
                 // Retry while the retry would go out before the lease
                 // deadline (transport.pool-rejected-command), so a pending
-                // long poll cannot fail a finished handler's command.
-                attempt--;
+                // long poll cannot fail a finished handler's command. Not a
+                // wire attempt: `attempt` stays.
                 const now = _clock.nowMs;
                 const leaseDeadline = deadline == long.max || deadline < 0 ? 0 : deadline;
                 const d = poolRejectionStep(PoolCallKind.jobCommand, ++poolRejections, now < 0 ? 0 : now,
@@ -545,7 +544,7 @@ final class Transport
                         throw e;
                     }
                     if (unknownSeen)
-                        jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt));
+                        jobCommandLog(_config.logLevel, LogLevel.warn, unknownOutcomeMessage(key, kind, attempt - 1));
                     noteJobCommandFailure(last, key, unknownSeen);
                     throw last;
                 }
@@ -602,23 +601,23 @@ final class Transport
             }
             catch (Exception e)
             {
-                if (isDoneOnRetry(e, attempt, fenced))
+                const delay = backoffDelayMs(_config.retry, attempt - 1);
+                const d = decideJobCommand(e, attempt, budget, kind, fenced, commandRetry,
+                    _clock.nowMs + delay, deadline, unknownSeen);
+                if (d.action == RetryAction.done)
                 {
                     logDoneOnRetry(_config.logLevel, key, kind, e);
                     if (lease.stats !is null) lease.stats.countDoneOnRetry();
                     lastDoneOnRetryJobKey = key;
                     return HttpResponse(204);
                 }
-                const delay = backoffDelayMs(_config.retry, attempt - 1);
-                const retry = shouldRetryJobCommand(e, kind, fenced, commandRetry,
-                    _clock.nowMs + delay, deadline, unknownSeen);
                 const unknownBefore = unknownSeen; // an earlier attempt's outcome was unknown
                 if (isUnknownOutcome(e)) unknownSeen = true;
-                if (!retry || attempt >= maxAttempts)
+                if (d.action != RetryAction.retry)
                 {
                     // Warn once when the command may have landed: after
                     // exhausted retries, or when the rule stops retrying.
-                    const warning = jobCommandStopWarning(key, kind, attempt, e, retry,
+                    const warning = jobCommandStopWarning(key, kind, attempt, e, isBudgetSpent(d, attempt, budget),
                         unknownBefore, unknownSeen);
                     if (warning.length) jobCommandLog(_config.logLevel, LogLevel.warn, warning);
                     noteJobCommandFailure(e, key, unknownSeen);
@@ -647,6 +646,7 @@ final class Transport
                     throw e;
                 }
                 _clock.sleep(delay);
+                attempt = d.nextAttempt;
             }
         }
     }

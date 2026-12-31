@@ -838,13 +838,13 @@ final class JobWorker
     void run(Ctx)(JobAction function(Job, Ctx) @safe handler, Ctx context)
         if (isSendable!Ctx)
     {
-        import camunda.contract : BackpressureState, CommandSettle, RpcKind, SettleEvent, SettleTransport,
+        import camunda.contract : BackpressureState, CommandSettle, RetryAction, RpcKind, SettleEvent, SettleTransport,
             ActivateErrorClass, AuthEvent, PollEvent, PollOutput, PollState,
             WorkerSlotState, activationBackoffCapMs, activationFloor, admitsRpc, classifyActivateError, isBackpressureStatus,
             DelayWindow, pickDelayMs,
             usesBackpressureGate;
-        import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
-            jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage, shouldRetryJobCommand,
+        import camunda.retry : backoffDelayMs, decideJobCommand, isBudgetSpent, isUnknownOutcome,
+            jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage,
             unknownOutcomeMessage;
         import camunda.transport : JobLease, definiteFailureMessage, isDefiniteJobCommandFailure, logDoneOnRetry;
         import std.algorithm.comparison : max, min;
@@ -863,7 +863,6 @@ final class JobWorker
         }
         auto transport = client.transport;
         const retry = transport.config.retry;
-        const maxAttempts = max(1, retry.maxAttempts);
         const commandRetry = config.effectiveJobCommandRetry(transport.config.jobCommandRetry);
         const logLevel = transport.config.logLevel;
         // Jobs whose lease this run registered on the transport; dropped as
@@ -1013,21 +1012,20 @@ final class JobWorker
         // count: a late dispatch must not send it after the lease expired.
         long sendBeforeFor(const ref Pending p)
         {
-            long b = p.attempts > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
+            long b = p.attempt > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
                 p.unknownSeen, commandRetry, p.deadlineMs) : long.max;
             if (p.poolRejections > 0 && p.deadlineMs != long.max && p.deadlineMs < b) b = p.deadlineMs;
             return b;
         }
         void send(long tag, Pending p)
         {
-            p.attempts++;
             inFlight[tag] = p;
             // A retry carries its latest send time: the transport enforces it
             // after authentication and again when a connection is free.
             // Every attempt carries the run's cancellation into admission.
             try
             {
-                version (unittest) if (failSubmitFromAttempt > 0 && p.attempts >= failSubmitFromAttempt)
+                version (unittest) if (failSubmitFromAttempt > 0 && p.attempt >= failSubmitFromAttempt)
                     throw new CamundaException("the HTTP engine is closed");
                 version (unittest) if (poolRejectSubmits > 0)
                 {
@@ -1056,7 +1054,7 @@ final class JobWorker
                 if (p.unknownSeen)
                 {
                     jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
-                        commandKind(p.command.kind), p.attempts - 1, retryNotSentReason(e)));
+                        commandKind(p.command.kind), p.attempt - 1, retryNotSentReason(e)));
                     ctl.count!"outcomeUnknown";
                     settleCommand(p, SettleEvent.send, SettleEvent.errorAfterSend);
                 }
@@ -1298,32 +1296,35 @@ final class JobWorker
                     // A missing pre-send hook (libcurl < 7.80) is permanent:
                     // let it end normally with its upgrade diagnostic.
                     import camunda.retry : sendHookMissingReason;
-                    if (cast(SendDeadlineException) e && pending.poolRejections > 0 && pending.attempts == 1
+                    if (cast(SendDeadlineException) e && pending.poolRejections > 0 && pending.attempt == 1
                         && sendHookMissingReason(e) is null)
                         e = new PoolRejectedException("transport pool full: the lease deadline passed before the retry could be sent");
                     if (cast(PoolRejectedException) e)
                     {
                         // Rejected locally by a full transport pool: never
-                        // sent, so not a wire attempt. Retry while it would
+                        // sent, so not a wire attempt (`attempt` stays). Retry while it would
                         // go out before the lease deadline
                         // (transport.pool-rejected-command).
-                        import camunda.contract : PoolCallKind, RetryAction, poolRejectionStep;
+                        import camunda.contract : PoolCallKind, poolRejectionStep;
                         const now = clock.nowMs;
                         const dl = pending.deadlineMs == long.max || pending.deadlineMs < 0 ? 0 : pending.deadlineMs;
                         const d = poolRejectionStep(PoolCallKind.jobCommand, ++pending.poolRejections,
                             now < 0 ? 0 : now, dl, retry.baseDelayMs, retry.maxDelayMs);
                         if (d.action == RetryAction.retry)
                         {
-                            pending.attempts--;
                             pending.dueMs = now + d.delayMs;
                             retrying[ev.http.tag] = pending;
                             return;
                         }
                     }
                     // The job-command retry rule (#84): see
-                    // `shouldRetryJobCommand`. This is the only retry loop
+                    // `decideJobCommand`. This is the only retry loop
                     // for them: the submit path does not retry.
-                    if (isDoneOnRetry(e, pending.attempts, pending.command.fenced))
+                    long delay = backoffDelayMs(retry, pending.attempt - 1);
+                    version (unittest) if (fixedRetryDelayMs >= 0) delay = fixedRetryDelayMs;
+                    const d = decideJobCommand(e, pending.attempt, retry.maxAttempts, kind, pending.command.fenced,
+                        commandRetry, clock.nowMs + delay, pending.deadlineMs, pending.unknownSeen);
+                    if (d.action == RetryAction.done)
                     {
                         transport.recordOutcome(null, false); // no 2xx: auth unconfirmed
                         logDoneOnRetry(logLevel, key, kind, e);
@@ -1332,13 +1333,10 @@ final class JobWorker
                         settleCommand(pending, SettleEvent.send, SettleEvent.ackRejected);
                         return;
                     }
-                    long delay = backoffDelayMs(retry, pending.attempts - 1);
-                    version (unittest) if (fixedRetryDelayMs >= 0) delay = fixedRetryDelayMs;
-                    const again = shouldRetryJobCommand(e, kind, pending.command.fenced, commandRetry,
-                        clock.nowMs + delay, pending.deadlineMs, pending.unknownSeen);
                     if (isUnknownOutcome(e)) pending.unknownSeen = true;
-                    if (again && pending.attempts < maxAttempts)
+                    if (d.action == RetryAction.retry)
                     {
+                        pending.attempt = d.nextAttempt;
                         // Like the blocking path, only a command given up
                         // on counts as backpressure.
                         pending.dueMs = clock.nowMs + delay;
@@ -1348,9 +1346,9 @@ final class JobWorker
                     transport.recordOutcome(e);
                     // No failJob either way: the engine could not take this
                     // command, so it would not take a failJob either.
-                    if (again)
+                    if (isBudgetSpent(d, pending.attempt, retry.maxAttempts))
                     {
-                        jobCommandLog(logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, pending.attempts));
+                        jobCommandLog(logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, pending.attempt));
                         if (pending.unknownSeen) ctl.count!"outcomeUnknown";
                         else ctl.count!"actionFailures";
                     }
@@ -1362,7 +1360,7 @@ final class JobWorker
                             // A retry dropped at its latest send time, or
                             // rejected by a full pool, was never sent.
                             cast(SendDeadlineException) e || cast(PoolRejectedException) e
-                                ? pending.attempts - 1 : pending.attempts, e));
+                                ? pending.attempt - 1 : pending.attempt, e));
                         ctl.count!"outcomeUnknown";
                     }
                     else if (isDefiniteJobCommandFailure(e))
@@ -1404,7 +1402,7 @@ final class JobWorker
                             p.unknownSeen, commandRetry, clock.nowMs, p.deadlineMs))
                     {
                         jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
-                            commandKind(p.command.kind), p.attempts));
+                            commandKind(p.command.kind), p.attempt - 1));
                         ctl.count!"outcomeUnknown";
                         settleCommand(p, SettleEvent.send, SettleEvent.errorAfterSend);
                         continue;
@@ -1701,7 +1699,7 @@ private struct Event
 private struct Pending
 {
     Command command;
-    uint attempts;
+    uint attempt = 1; // the wire attempt being sent (from the kernel's `nextAttempt`)
     long dueMs; // when retrying: when to send it again
     long deadlineMs = long.max; // the job's deadline (monotonic), long.max if unknown
     bool unknownSeen; // an attempt's outcome was unknown
@@ -4692,8 +4690,10 @@ unittest
             if (fenced)
             {
                 // A token makes the retry idempotent: it is not bounded by the
-                // lease (#84 table) and runs until the attempts run out.
-                assert(commands == 200 && tokens == 200, summary);
+                // lease (#84 table) and runs until the attempts run out: the
+                // kernel allows at most 100, whatever is configured.
+                import camunda.contract : maxAttempts;
+                assert(commands == maxAttempts && tokens == maxAttempts, summary);
             }
             else
             {

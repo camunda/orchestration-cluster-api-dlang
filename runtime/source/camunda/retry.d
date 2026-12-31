@@ -9,7 +9,7 @@ module camunda.retry;
 
 import camunda.clock : Clock;
 import camunda.config : JobCommandRetryConfig, LogLevel, RetryConfig, UnfencedJobCommandRetry;
-import camunda.contract : CallClass, RetryAction, RetryCommand, initiationStep, isBackpressureStatus,
+import camunda.contract : CallClass, GiveUpReason, RetryAction, RetryCommand, RetryDecision, initiationStep, isBackpressureStatus,
     isOutcomeUnknownStatus, isRetryableStatus, kernelOutcomeUnknown = isJobCommandOutcomeUnknown, maxDelayMsLimit,
     contractMaxAttempts = maxAttempts, retryDelayMs, step;
 import camunda.errors;
@@ -100,37 +100,50 @@ bool isUnknownOutcome(Exception err)
 /// A job command: what `completeJob` / `failJob` / `throwJobError` send.
 enum JobCommandKind { complete, fail, throwError }
 
-/// The retry rule for a failed job command attempt
+/// The kernel's decision for a failed job command attempt
 /// (camunda/orchestration-cluster-api-dlang#84). The decision is `step`;
 /// this maps the exception onto the status and sent-bit the kernel takes,
 /// and turns the lease clock into `withinCutoff`.
 ///
-/// - not applied (429, 503, never sent): always retried;
+/// - not applied (429, 503, never sent): retried while attempts are left;
 /// - unknown outcome (504, timeout, reset after sending, 408): retried for
 ///   `completeJob` and for any command fenced by a job lease token. An
 ///   unfenced `failJob` / `throwError` is retried only with
 ///   `UnfencedJobCommandRetry.withinLease`, and only when the retry is
 ///   sent before `leaseDeadlineMs - cfg.leaseMarginMs` (`long.max`: the
 ///   deadline is not known, so no retry);
-/// - anything else (4xx, a closed client): not retried.
+/// - 404, or 409 on a fenced command, on attempt 2 or later: `done` (the
+///   first attempt landed, the job is gone, or the token is stale). Neither
+///   is an error, and no `failJob` follows;
+/// - anything else (4xx, a closed client): given up.
 ///
-/// `retryAtMs` and `leaseDeadlineMs` are on the same (monotonic) clock.
-/// The attempt bound is the caller's: this asks `step` as attempt 1 of 2.
-bool shouldRetryJobCommand(Exception err, JobCommandKind kind, bool fenced,
+/// `attempt` (1-based) is the attempt that failed; on a retry the caller
+/// continues with the decision's `nextAttempt`. `retryAtMs` and
+/// `leaseDeadlineMs` are on the same (monotonic) clock.
+RetryDecision decideJobCommand(Exception err, uint attempt, uint attemptBudget, JobCommandKind kind, bool fenced,
     const ref JobCommandRetryConfig cfg, long retryAtMs, long leaseDeadlineMs, bool unknownSeen = false)
 {
     long status;
     bool requestSent;
     commandFacts(err, status, requestSent);
-    auto d = step(CallClass.job, 1, status, requestSent, 2, 1, 1,
+    return step(CallClass.job, attempt, status, requestSent, attemptBudget, 1, 1,
         retryCommand(kind), fenced, unknownSeen, withinLeaseCutoff(cfg, retryAtMs, leaseDeadlineMs));
-    return d.action == RetryAction.retry;
+}
+
+/// Whether the give-up `d` of `attempt` came from the attempt budget, not
+/// from the retry rule. Only the wording of the warning depends on it.
+bool isBudgetSpent(RetryDecision d, uint attempt, uint attemptBudget) pure nothrow @nogc
+{
+    if (d.action != RetryAction.giveUp) return false;
+    if (d.reason == GiveUpReason.exhausted) return true;
+    return d.reason == GiveUpReason.outcomeUnknown
+        && attempt >= (attemptBudget < contractMaxAttempts ? attemptBudget : contractMaxAttempts);
 }
 
 /// Whether a retry of a job command that failed with a retryable error may
 /// be sent at `atMs`. `unknownSeen`: some attempt's outcome was unknown.
 /// Only an unfenced `failJob` / `throwError` after an unknown outcome is
-/// bounded (see `shouldRetryJobCommand`); callers re-check this when the
+/// bounded (see `decideJobCommand`); callers re-check this when the
 /// retry is due, so a late dispatch is dropped. The rule is `step`'s.
 bool jobCommandRetryAllowedAt(JobCommandKind kind, bool fenced, bool unknownSeen,
     const ref JobCommandRetryConfig cfg, long atMs, long leaseDeadlineMs)
@@ -155,20 +168,6 @@ long jobCommandSendBeforeMs(JobCommandKind kind, bool fenced, bool unknownSeen,
     if (cfg.unfencedFailAndError != UnfencedJobCommandRetry.withinLease) return long.min;
     if (leaseDeadlineMs == long.max) return long.min;
     return leaseDeadlineMs - cfg.leaseMarginMs;
-}
-
-/// Whether a failure of a job command's retry (attempt 2 or later) means
-/// the command is done: 404 (the first attempt landed, or the job is gone),
-/// or 409 on a fenced command (the job was re-activated: the token is
-/// stale). Neither is an error, and no `failJob` follows. `step` says done.
-bool isDoneOnRetry(Exception err, uint attempt, bool fenced)
-{
-    if (attempt < 2) return false;
-    auto api = cast(ApiException) err;
-    if (api is null) return false;
-    auto d = step(CallClass.job, attempt, api.status, true, attempt + 1, 1, 1,
-        RetryCommand.fail, fenced);
-    return d.action == RetryAction.done;
 }
 
 private RetryCommand retryCommand(JobCommandKind kind) pure nothrow @nogc
@@ -431,37 +430,25 @@ unittest
     assert(backoffCapMs(cfg, 999) == 5000);
 }
 
-/// Run `op`, retrying on transient failures per `cfg`.
+/// Run the idempotent `op`, retrying on transient failures per `cfg`. Each
+/// decision, and the attempt number, is the kernel's `step` (which allows at
+/// most `camunda.contract.maxAttempts` attempts).
 T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op)
 {
-    return withRetry!T(cfg, clock, op, &isRetryable);
-}
-
-/// ditto, with `retryable` deciding which failures are retried.
-T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
-    bool function(Exception) @safe retryable)
-{
-    return withRetry!T(cfg, clock, op, retryable, null);
-}
-
-/// ditto, with `cancelled` asked before each retry (after the backoff
-/// sleep): once it returns true, the last failure is rethrown instead of
-/// sending another attempt. `null` never cancels.
-T withRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
-    bool function(Exception) @safe retryable, scope bool delegate() @safe cancelled)
-{
-    const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
-    uint attempt = 0;
+    uint attempt = 1;
     while (true)
     {
         try return op();
         catch (Exception err)
         {
-            attempt += 1;
-            if (attempt >= maxAttempts || !retryable(err)) throw err;
-            if (cancelled !is null && cancelled()) throw err;
+            long status;
+            bool requestSent;
+            if (!kernelInputs(err, status, requestSent)) throw err;
+            const d = step(CallClass.ordinary, attempt, status, requestSent, cfg.maxAttempts,
+                cfg.baseDelayMs, cfg.maxDelayMs);
+            if (d.action != RetryAction.retry) throw err;
             clock.sleep(backoffDelayMs(cfg, attempt - 1));
-            if (cancelled !is null && cancelled()) throw err;
+            attempt = d.nextAttempt;
         }
     }
 }
@@ -530,21 +517,19 @@ T withInitiatingRetry(T)(const ref RetryConfig cfg, Clock clock, scope T delegat
 
 /// The one loop behind `withNonIdempotentRetry` and `withInitiatingRetry`.
 /// Each decision is the kernel's `initiationStep`; this maps the exception
-/// onto its status and sent-bit and keeps `cfg.maxAttempts` as the cap.
+/// onto its status and sent-bit.
 /// `typedBackpressure`: a call that stops on 429 / 503 raises
 /// `BackpressureException` instead of the raw `ApiException`.
 private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate() @safe op,
     bool nonIdempotent, bool retryUnknownOutcome, bool retryBackpressure, bool typedBackpressure)
 {
-    const maxAttempts = cfg.maxAttempts < 1 ? 1 : cfg.maxAttempts;
-    uint attempt = 0;
+    uint attempt = 1;
     Exception lastUnknown; // the last attempt that may have been applied
     while (true)
     {
         try return op();
         catch (Exception err)
         {
-            attempt += 1;
             const abandoned = nonIdempotent && cast(RequestAbandonedException) err !is null;
             long status;
             bool requestSent;
@@ -554,12 +539,9 @@ private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate(
                 || (known && kernelOutcomeUnknown(status, requestSent)));
             if (unknown) lastUnknown = err;
             const backpressure = known && isBackpressureStatus(status);
-            // The kernel decides on this attempt alone (cap attempt + 1);
-            // cfg.maxAttempts is applied below.
-            const retry = !abandoned && known
-                && initiationStep(1, status, requestSent, 2, 1, 1, sawUnknown, !nonIdempotent,
-                    retryUnknownOutcome, retryBackpressure).action == RetryAction.retry;
-            if (!retry || attempt >= maxAttempts)
+            const d = initiationStep(attempt, status, requestSent, cfg.maxAttempts, cfg.baseDelayMs,
+                cfg.maxDelayMs, sawUnknown, !nonIdempotent, retryUnknownOutcome, retryBackpressure);
+            if (abandoned || !known || d.action != RetryAction.retry)
             {
                 auto api = cast(ApiException) err;
                 // The most uncertain outcome across all attempts wins.
@@ -573,6 +555,7 @@ private T retryLoop(T)(const ref RetryConfig cfg, Clock clock, scope T delegate(
                 throw err;
             }
             clock.sleep(backoffDelayMs(cfg, attempt - 1));
+            attempt = d.nextAttempt;
         }
     }
 }
@@ -858,26 +841,6 @@ unittest
     assert(!isUnknownOutcome(new ApiException(503, "")));
 }
 
-unittest
-{
-    import camunda.clock : TestClock;
-    auto clock = new TestClock;
-    RetryConfig cfg;
-    cfg.maxAttempts = 4;
-    int calls;
-    bool threw;
-    try
-    {
-        cast(void) withRetry!int(cfg, clock, {
-            calls += 1;
-            throw new ApiException(504, "");
-            return 0;
-        }, &isJobCommandRetryable);
-    }
-    catch (ApiException) threw = true;
-    assert(threw && calls == 1);
-}
-
 // #84: the job-command retry table.
 unittest
 {
@@ -887,69 +850,84 @@ unittest
     auto unknown = new ApiException(504, "");
     auto timeout = new NetworkException("Timeout was reached");
     auto notApplied = new ApiException(503, "");
+    bool retried(Exception e, JobCommandKind k, bool fenced, const ref JobCommandRetryConfig cfg, long at,
+        long deadline, bool unknownSeen = false)
+    {
+        const d = decideJobCommand(e, 1, 2, k, fenced, cfg, at, deadline, unknownSeen);
+        // The same failure on the last attempt is never retried.
+        assert(decideJobCommand(e, 2, 2, k, fenced, cfg, at, deadline, unknownSeen).action != RetryAction.retry);
+        if (d.action == RetryAction.retry) assert(d.nextAttempt == 2);
+        return d.action == RetryAction.retry;
+    }
     with (JobCommandKind)
     {
         // complete: unknown retried with and without a token.
         foreach (fenced; [false, true])
         {
-            assert(shouldRetryJobCommand(unknown, complete, fenced, off, 0, long.max));
-            assert(shouldRetryJobCommand(timeout, complete, fenced, off, 0, long.max));
+            assert(retried(unknown, complete, fenced, off, 0, long.max));
+            assert(retried(timeout, complete, fenced, off, 0, long.max));
         }
         foreach (k; [fail, throwError])
         {
             // Not applied: always.
-            assert(shouldRetryJobCommand(notApplied, k, false, off, 0, long.max));
+            assert(retried(notApplied, k, false, off, 0, long.max));
             // Fenced: unknown retried.
-            assert(shouldRetryJobCommand(unknown, k, true, off, 0, long.max));
+            assert(retried(unknown, k, true, off, 0, long.max));
             // Unfenced, off: not retried.
-            assert(!shouldRetryJobCommand(unknown, k, false, off, 0, 60_000));
+            assert(!retried(unknown, k, false, off, 0, 60_000));
             // within-lease: retried until deadline - margin.
-            assert(shouldRetryJobCommand(unknown, k, false, within, 57_999, 60_000));
-            assert(!shouldRetryJobCommand(unknown, k, false, within, 58_000, 60_000));
-            assert(!shouldRetryJobCommand(unknown, k, false, within, 0, long.max));
+            assert(retried(unknown, k, false, within, 57_999, 60_000));
+            assert(!retried(unknown, k, false, within, 58_000, 60_000));
+            assert(!retried(unknown, k, false, within, 0, long.max));
             // Not applied after an earlier unknown outcome: still bounded.
-            assert(shouldRetryJobCommand(notApplied, k, false, within, 57_999, 60_000, true));
-            assert(!shouldRetryJobCommand(notApplied, k, false, within, 58_000, 60_000, true));
-            assert(!shouldRetryJobCommand(notApplied, k, false, off, 0, 60_000, true));
-            assert(shouldRetryJobCommand(notApplied, k, true, off, 0, 60_000, true));
+            assert(retried(notApplied, k, false, within, 57_999, 60_000, true));
+            assert(!retried(notApplied, k, false, within, 58_000, 60_000, true));
+            assert(!retried(notApplied, k, false, off, 0, 60_000, true));
+            assert(retried(notApplied, k, true, off, 0, 60_000, true));
             // Re-checked at dispatch.
             assert(!jobCommandRetryAllowedAt(k, false, true, within, 58_000, 60_000));
             assert(jobCommandRetryAllowedAt(k, false, false, within, 99_000, 60_000));
         }
-        assert(shouldRetryJobCommand(notApplied, complete, false, off, 0, 60_000, true));
-        assert(!shouldRetryJobCommand(new ApiException(400, ""), complete, true, within, 0, 60_000));
-        assert(!shouldRetryJobCommand(new RequestAbandonedException("closed"), complete, true, off, 0, long.max));
+        assert(retried(notApplied, complete, false, off, 0, 60_000, true));
+        assert(!retried(new ApiException(400, ""), complete, true, within, 0, 60_000));
+        assert(!retried(new RequestAbandonedException("closed"), complete, true, off, 0, long.max));
     }
-    assert(isDoneOnRetry(new ApiException(404, ""), 2, false));
-    assert(!isDoneOnRetry(new ApiException(404, ""), 1, false));
-    assert(isDoneOnRetry(new ApiException(409, ""), 2, true));
-    assert(!isDoneOnRetry(new ApiException(409, ""), 2, false));
+    bool done(int status, uint attempt, bool fenced)
+    {
+        return decideJobCommand(new ApiException(status, ""), attempt, 3, JobCommandKind.fail, fenced, off, 0,
+            long.max).action == RetryAction.done;
+    }
+    assert(done(404, 2, false) && !done(404, 1, false));
+    assert(done(404, 3, false), "done on the last attempt too");
+    assert(done(409, 2, true) && !done(409, 2, false));
+    {
+        auto d = decideJobCommand(notApplied, 3, 3, JobCommandKind.fail, false, off, 0, long.max);
+        assert(d.reason == GiveUpReason.exhausted && isBudgetSpent(d, 3, 3));
+        d = decideJobCommand(unknown, 3, 3, JobCommandKind.complete, false, off, 0, long.max);
+        assert(d.reason == GiveUpReason.outcomeUnknown && isBudgetSpent(d, 3, 3));
+        d = decideJobCommand(unknown, 1, 3, JobCommandKind.fail, false, off, 0, long.max);
+        assert(d.reason == GiveUpReason.outcomeUnknown && !isBudgetSpent(d, 1, 3));
+    }
     assert(retriesExhaustedMessage("7", JobCommandKind.fail, 3)
         == "job 7: failJob outcome unknown after 3 attempts; the job will time out and be re-activated");
 }
 
 unittest
 {
-    // `withRetry` with a cancellation hook stops retrying once it fires.
+    // The kernel's attempt bound wins over a larger configured budget.
     import camunda.clock : TestClock;
-    import camunda.errors : ApiException;
+    import std.exception : collectException;
     RetryConfig cfg;
-    cfg.maxAttempts = 10;
+    cfg.maxAttempts = 1000;
     cfg.baseDelayMs = 1;
     cfg.maxDelayMs = 1;
-    auto clock = new TestClock;
     int calls;
-    bool cancelled() @safe { return calls >= 3; }
-    Exception err;
-    try cast(void) withRetry!int(cfg, clock, delegate int() @safe { calls++; throw new ApiException(503, ""); },
-        &isRetryable, &cancelled);
-    catch (Exception e) err = e;
-    assert(err !is null && calls == 3);
+    int op() @safe { calls++; throw new ApiException(503, ""); }
+    assert(collectException(withRetry!int(cfg, new TestClock, &op)) !is null && calls == contractMaxAttempts);
+    // Zero means one attempt.
+    cfg.maxAttempts = 0;
     calls = 0;
-    try cast(void) withRetry!int(cfg, clock, delegate int() @safe { calls++; throw new ApiException(503, ""); },
-        &isRetryable, null);
-    catch (Exception e) {}
-    assert(calls == 10);
+    assert(collectException(withRetry!int(cfg, new TestClock, &op)) !is null && calls == 1);
 }
 
 // #168: the transport's stage wins over the message. The same libcurl
