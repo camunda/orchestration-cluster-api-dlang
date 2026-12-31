@@ -4836,10 +4836,12 @@ unittest
         return r;
     }
 
-    foreach (envIds; ["", "env-a,env-b"])
+    // "," is an empty tenant list. An empty override would not do: it falls
+    // back to the `CAMUNDA_TENANT_IDS` of the machine running the test.
+    foreach (envIds; [",", "env-a,env-b"])
         foreach (ids; [string[].init, ["x"]])
         {
-            const expected = ids.length ? ids : envIds.length ? ["env-a", "env-b"] : ["dflt"];
+            const expected = ids.length ? ids : envIds != "," ? ["env-a", "env-b"] : ["dflt"];
 
             auto assigned = activation(envIds, ids, nullable(TenantFilterEnum.ASSIGNED));
             assert(assigned["tenantFilter"].str == "ASSIGNED");
