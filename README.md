@@ -308,7 +308,10 @@ command has settled the job (or may have), or the job's timeout has passed
 it: `job.complete` and the others throw a `CamundaException`, and the
 worker's own command is dropped with a warning and counted as
 `actionFailures`. A handler that needs longer extends the timeout with
-`updateJob` through `job.client`; the worker follows the new deadline.
+`updateJob` through `job.client`; the worker follows the new deadline. The
+timeout is checked again right before the command's first send, after
+authentication and any wait for a connection (with libcurl before 7.80, when
+the transfer starts).
 
 <!-- snippet-source: examples/readme.d | regions: JobWorker -->
 

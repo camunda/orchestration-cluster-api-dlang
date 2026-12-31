@@ -369,6 +369,20 @@ final class Transport
         });
     }
 
+    /// The lease `id` of `jobKey`, whatever other activations of the job are
+    /// registered. One that is gone has run out: nothing may be sent for it.
+    package JobLease jobLeaseById(string jobKey, ulong id)
+    {
+        return _leaseLock.run({
+            if (auto p = jobKey in _leases)
+                foreach (ref l; *p) if (l.id == id) return l;
+            JobLease gone;
+            gone.state = LeaseState.lost;
+            gone.expiresAtMs = long.min;
+            return gone;
+        });
+    }
+
     /// The deadline of lease `id` of `jobKey`; `long.max` when unknown.
     long jobLeaseDeadlineMs(string jobKey, ulong id)
     {
@@ -388,14 +402,14 @@ final class Transport
                 if ((*p)[i].id == id)
                 {
                     auto l = &(*p)[i];
-                    if (now >= l.deadlineMs) expireLease(l.state);
+                    if (now >= l.expiryMs) expireLease(l.state);
                     return l;
                 }
         return null;
     }
 
-    /// An `updateJob` sent at `sentMs` gave the job a new timeout: the
-    /// deadline of the leases still held for it moves.
+    /// An `updateJob` whose successful attempt was sent at `sentMs` gave the
+    /// job a new timeout: the deadline of the leases still held for it moves.
     private void moveJobDeadline(string jobKey, long sentMs, long timeoutMs)
     {
         const d = timeoutMs > long.max - sentMs ? long.max : sentMs + timeoutMs;
@@ -403,8 +417,8 @@ final class Transport
             if (auto p = jobKey in _leases)
                 foreach (ref l; *p)
                 {
-                    if (sentMs >= l.deadlineMs) expireLease(l.state);
-                    if (maySettle(l.state)) l.deadlineMs = d;
+                    if (sentMs >= l.expiryMs) expireLease(l.state);
+                    if (maySettle(l.state)) l.deadlineMs = l.expiresAtMs = d;
                 }
         });
     }
@@ -428,7 +442,7 @@ final class Transport
             auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
             if (jobCommand)
                 payload = rawWithJobLeaseToken(contentType, rawBody, lease.token, fenced);
-            HttpResponse once(long sendBeforeMs, RetryCancellation cancel)
+            HttpResponse once(long sendBeforeMs, bool bestEffort, RetryCancellation cancel)
             {
                 HttpRequest req = baseRequest(method, path, query, server);
                 req.contentType = contentType;
@@ -438,11 +452,11 @@ final class Transport
                 req.longPoll = req.longPoll || isRawLongWait(method, path, effectiveContentType(req), req.rawBody);
                 req.freshConnection = needsFreshConnection(method, path, fenced);
                 req.singleSend = needsSingleSend(method, path);
-                applySendBefore(req, sendBeforeMs);
+                applySendBefore(req, sendBeforeMs, bestEffort);
                 return send(req, cancel);
             }
-            HttpResponse unbounded() { return once(long.max, null); }
-            if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
+            HttpResponse unbounded() { return once(long.max, false, null); }
+            if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, long.max, &once);
             else if (isInitiatingCall(method, path))
                 res = withInitiatingRetry!HttpResponse(_config.retry, _clock, &unbounded,
                     isNonIdempotentCall(method, path),
@@ -501,24 +515,34 @@ final class Transport
         if (isClosed) throw new CamundaException(engineClosedError);
     }
 
+    /// Send a job command for the activation whose lease is `leaseId` (0:
+    /// not known, as `requestVoid`). Its first send goes out before that
+    /// lease runs out or not at all (`SendDeadlineException`), however long
+    /// authentication or the wait for a connection takes.
+    package void requestForLease(string path, JSONValue body_, ulong leaseId)
+    {
+        guardedRequest("POST", path, body_, null, ServerBase.api, leaseId);
+    }
+
     private HttpResponse guardedRequest(string method, string path, JSONValue body_, string[string] query,
-        ServerBase server)
+        ServerBase server, ulong leaseId = 0)
     {
         const class_ = signalClassOf(method, path);
         auto token = admitRequest(method, path);
         scope (exit) leave(class_, token);
         HttpResponse res;
-        const startMs = _clock.nowMs;
+        long attemptMs; // when the last attempt was handed to its pool
         try
         {
             const jobCommand = isJobCommand(method, path);
             JSONValue payload = body_;
             // One lease snapshot for the token and the retry bound, so a
             // reactivation in between cannot mix two activations.
-            auto lease = jobCommand ? jobLease(jobCommandKey(path)) : JobLease.init;
+            auto lease = !jobCommand ? JobLease.init
+                : leaseId ? jobLeaseById(jobCommandKey(path), leaseId) : jobLease(jobCommandKey(path));
             if (jobCommand) payload = withJobLeaseToken(payload, lease.token);
             const fenced = jobCommand && hasLeaseToken(payload);
-            HttpResponse once(long sendBeforeMs, RetryCancellation cancel)
+            HttpResponse once(long sendBeforeMs, bool bestEffort, RetryCancellation cancel)
             {
                 HttpRequest req = baseRequest(method, path, query, server);
                 if (shouldSendJsonBody(method, payload))
@@ -529,11 +553,13 @@ final class Transport
                 req.longPoll = req.longPoll || isLongWait(method, path, req.body_);
                 req.freshConnection = needsFreshConnection(method, path, fenced);
                 req.singleSend = needsSingleSend(method, path);
-                applySendBefore(req, sendBeforeMs);
+                applySendBefore(req, sendBeforeMs, bestEffort);
+                attemptMs = _clock.nowMs;
                 return send(req, cancel);
             }
-            HttpResponse unbounded() { return once(long.max, null); }
-            if (jobCommand) res = jobCommandWithRetry(path, lease, fenced, &once);
+            HttpResponse unbounded() { return once(long.max, false, null); }
+            if (jobCommand)
+                res = jobCommandWithRetry(path, lease, fenced, leaseId ? lease.expiryMs : long.max, &once);
             else if (isInitiatingCall(method, path))
                 res = withInitiatingRetry!HttpResponse(_config.retry, _clock, &unbounded,
                     isNonIdempotentCall(method, path),
@@ -547,7 +573,13 @@ final class Transport
             throw e;
         }
         if (const timeout = jobTimeoutUpdate(method, path, body_))
-            moveJobDeadline(jobCommandKey(path), startMs, timeout);
+        {
+            // The engine counts the timeout from the attempt it accepted,
+            // not from before authentication, the pool wait or a retry.
+            import camunda.safeio : monoNowMs;
+            const mono = monoNowMs;
+            moveJobDeadline(jobCommandKey(path), sendClockMs(attemptMs, _clock.nowMs, mono, res.sentAtMs), timeout);
+        }
         _bp.recordOutcome(class_, signalStatus(null));
         return res;
     }
@@ -558,14 +590,20 @@ final class Transport
     /// retries run out. A failure is recorded for `isJobCommandFailureFor`
     /// before it is rethrown.
     /// `lease` is the snapshot the caller took the token from.
-    /// `once` sends one attempt no later than its argument, the latest
-    /// send time on `_clock` (see `applySendBefore`).
-    private HttpResponse jobCommandWithRetry(string path, JobLease lease, bool fenced,
-        scope HttpResponse delegate(long, RetryCancellation) @safe once)
+    /// `firstSendBefore` is the latest time of the first send (`long.max`:
+    /// none); retries follow the retry rule instead.
+    /// `once` sends one attempt no later than its first argument, the latest
+    /// send time on `_clock`; the second says whether that is best effort
+    /// (see `applySendBefore`).
+    private HttpResponse jobCommandWithRetry(string path, JobLease lease, bool fenced, long firstSendBefore,
+        scope HttpResponse delegate(long, bool, RetryCancellation) @safe once)
     {
         const key = jobCommandKey(path);
         const kind = jobCommandKind(path);
         const deadline = lease.deadlineMs;
+        // A command its pool rejected was never sent: it may go out until
+        // the lease really runs out, not only until the retry bound.
+        const expiry = lease.expiryMs;
         // The calling thread's run takes precedence: it is where the
         // command originates, whatever lease lookup by key found (#94).
         if (tlsRetryCancellation !is null) lease.cancel = tlsRetryCancellation;
@@ -602,16 +640,16 @@ final class Transport
             // connection may take longer than the check above allowed for.
             long sendBefore = attempt > 1
                 ? jobCommandSendBeforeMs(kind, fenced, unknownSeen, commandRetry, deadline)
-                : long.max;
+                : firstSendBefore;
             // A retry after a local pool rejection is bounded by the lease
             // whatever the wire-attempt count: a slow sleep or slow
             // authentication must not send it after the lease expired.
-            if (poolRejections > 0 && deadline != long.max && deadline < sendBefore)
-                sendBefore = deadline;
+            if (poolRejections > 0 && expiry < sendBefore) sendBefore = expiry;
+            const firstSend = attempt == 1 && poolRejections == 0;
             // Every attempt, the first included, carries the cancellation
             // into pool admission: it may wait for a slot past the worker's
             // shutdown deadline, when no worker reads its result.
-            try return once(sendBefore, lease.cancel);
+            try return once(sendBefore, firstSend, lease.cancel);
             catch (PoolRejectedException e)
             {
                 // Rejected locally by a full transport pool: never sent.
@@ -620,7 +658,7 @@ final class Transport
                 // long poll cannot fail a finished handler's command. Not a
                 // wire attempt: `attempt` stays.
                 const now = _clock.nowMs;
-                const leaseDeadline = deadline == long.max || deadline < 0 ? 0 : deadline;
+                const leaseDeadline = expiry == long.max || expiry < 0 ? 0 : expiry;
                 const d = poolRejectionStep(PoolCallKind.jobCommand, ++poolRejections, now < 0 ? 0 : now,
                     leaseDeadline, _config.retry.baseDelayMs, _config.retry.maxDelayMs);
                 if (d.action != RetryAction.retry || (lease.cancel !is null && lease.cancel.retryCancelled()))
@@ -661,8 +699,8 @@ final class Transport
                 // Not sent: the outcome stays what the earlier attempt left.
                 if (last is null)
                 {
-                    // Only pool rejections so far: the lease bound passed
-                    // before the pool retry could go out. Nothing was sent.
+                    // The lease ran out before the first send, or before a
+                    // retry after pool rejections. Nothing was sent.
                     // A missing pre-send hook is permanent: keep its
                     // diagnostic rather than report pool exhaustion.
                     import camunda.retry : sendHookMissingReason;
@@ -756,7 +794,8 @@ final class Transport
     /// `SendDeadlineException` when the time has passed already, and
     /// otherwise hands the rest of the budget to the engine, which checks
     /// it again when a connection is free and the transfer would start.
-    private void applySendBefore(ref HttpRequest req, long sendBeforeMs)
+    /// `bestEffort`: see `WireRequest.sendBeforeBestEffort`.
+    private void applySendBefore(ref HttpRequest req, long sendBeforeMs, bool bestEffort)
     {
         if (sendBeforeMs == long.max) return;
         // The engine's time is read first: a delay before the clock read
@@ -766,6 +805,7 @@ final class Transport
         if (sendBeforeMs == long.min || now >= sendBeforeMs)
             throw new SendDeadlineException("not sent: the latest send time passed before the request was ready");
         req.sendBeforeMonoMs = mono + (sendBeforeMs - now);
+        req.sendBeforeBestEffort = bestEffort;
     }
 
     private HttpRequest requestWith(string[string] authHeaders, string method, string path,
@@ -842,10 +882,18 @@ final class Transport
     void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
         bool longPoll, long timeoutMs, long sendBeforeMs, RetryCancellation cancel)
     {
+        submitJson(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs, cancel, false);
+    }
+
+    /// ditto. `bestEffortDeadline`: a libcurl without the pre-send hook
+    /// still sends the request (see `WireRequest.sendBeforeBestEffort`).
+    void submitJson(string method, string path, string jsonBody, ThreadSafe!HttpSink sink, long tag,
+        bool longPoll, long timeoutMs, long sendBeforeMs, RetryCancellation cancel, bool bestEffortDeadline)
+    {
         ensureOpen();
         auto p = Prepared(method, path, jsonBody, sink, tag, longPoll, timeoutMs, sendBeforeMs,
             // Immutable holder; `RetryCancellation` is thread-safe by contract.
-            ThreadSafe!CancelRef.assumeThreadSafe(new CancelRef(cancel)));
+            ThreadSafe!CancelRef.assumeThreadSafe(new CancelRef(cancel)), bestEffortDeadline);
         string[string] authHeaders;
         if (_auth.tryHeaders(authHeaders))
         {
@@ -1082,7 +1130,7 @@ final class Transport
         req.freshConnection = needsFreshConnection(p.method, p.path, false)
             && !jsonHasLeaseToken(p.jsonBody);
         req.singleSend = needsSingleSend(p.method, p.path);
-        try applySendBefore(req, p.sendBeforeMs);
+        try applySendBefore(req, p.sendBeforeMs, p.bestEffortDeadline);
         catch (SendDeadlineException e)
         {
             // Delivered like an engine-side miss, never thrown to the caller.
@@ -1334,6 +1382,7 @@ private struct Prepared
     long timeoutMs;
     long sendBeforeMs = long.max; // on the transport clock; see `applySendBefore`
     ThreadSafe!CancelRef cancel;
+    bool bestEffortDeadline; // see `WireRequest.sendBeforeBestEffort`
 }
 
 /// A `RetryCancellation` (an interface) as a class `ThreadSafe` can hold.
@@ -1417,7 +1466,8 @@ struct JobLease
     /// the job was activated without `withLease`.
     string token;
     /// The job's deadline on the client's `Clock.nowMs`; `long.max` when
-    /// unknown.
+    /// unknown. It bounds retries, so it must never be later than the
+    /// engine's; it may be earlier (see `expiresAtMs`).
     long deadlineMs = long.max;
     /// Whether `commandRetry` applies; when false the client's
     /// `jobCommandRetry` does.
@@ -1439,6 +1489,29 @@ struct JobLease
     /// further attempt is sent and the last failure is rethrown. A job
     /// worker cancels at its shutdown deadline (#94).
     RetryCancellation cancel;
+    /// When the lease runs out, on the client's `Clock.nowMs`: the best
+    /// estimate of the engine's deadline, where `deadlineMs` is a bound
+    /// that may be much earlier (a long poll that waited before it got the
+    /// job). `long.max`: `deadlineMs` applies.
+    long expiresAtMs = long.max;
+
+    /// When the lease runs out: `expiresAtMs`, or `deadlineMs` without one.
+    long expiryMs() const pure nothrow @nogc
+    {
+        return expiresAtMs != long.max ? expiresAtMs : deadlineMs;
+    }
+}
+
+/// When a request went out, on the caller's clock: its send time
+/// (`sentAtMono`, `monoNowMs`; 0 when the backend does not report it)
+/// carried over to the clock by its age, never before `notBeforeMs` (when
+/// the caller handed it over) nor after now. Falls back to `notBeforeMs`.
+long sendClockMs(long notBeforeMs, long nowMs, long nowMono, long sentAtMono) pure nothrow @nogc
+{
+    if (sentAtMono <= 0 || sentAtMono > nowMono) return notBeforeMs;
+    const age = nowMono - sentAtMono;
+    const t = age > nowMs - notBeforeMs ? notBeforeMs : nowMs - age;
+    return t > nowMs ? nowMs : t;
 }
 
 // The retry cancellation of the run the current thread handles jobs for.
@@ -2920,6 +2993,35 @@ unittest
     assert(!t.settleJobLease("3", c) && t.settleJobLease("3", 0));
 }
 
+// A lease runs out at `expiresAtMs`, not at the earlier retry bound, and is
+// found by id while another activation of the job is registered.
+unittest
+{
+    import camunda.clock : TestClock;
+    auto clock = new TestClock(10_000);
+    auto t = new Transport(CamundaOptions.create.withKey("CAMUNDA_AUTH_STRATEGY", "NONE").withClock(clock));
+    scope (exit) t.close();
+    JobLease l;
+    l.deadlineMs = 9_000;
+    l.expiresAtMs = 11_000;
+    const a = t.registerJobLease("1", l);
+    l.expiresAtMs = 12_000;
+    const b = t.registerJobLease("1", l);
+    assert(t.maySettleJobLease("1", a) && t.jobLeaseDeadlineMs("1", a) == 9_000);
+    assert(t.jobLeaseById("1", a).expiryMs == 11_000 && t.jobLeaseById("1", b).expiryMs == 12_000);
+    assert(t.jobLeaseById("1", b + 1).expiryMs == long.min);
+    clock.advance(1_000);
+    assert(!t.settleJobLease("1", a) && t.settleJobLease("1", b));
+}
+
+unittest
+{
+    assert(sendClockMs(1_000, 7_000, 50_000, 49_000) == 6_000);
+    assert(sendClockMs(1_000, 7_000, 50_000, 0) == 1_000);
+    assert(sendClockMs(1_000, 7_000, 50_000, 40_000) == 1_000);
+    assert(sendClockMs(1_000, 7_000, 50_000, 60_000) == 1_000);
+}
+
 // #94: an ambiguous lease lookup keeps a cancellation hook both
 // activations share, and drops differing ones.
 unittest
@@ -3070,6 +3172,76 @@ unittest
     assert(isJobCommandFailureFor(err, "1"));
     assert(jobCommandLogLines.length == 1 && jobCommandLogLines[0].canFind("outcome unknown after 1 attempt(s)"),
         format("%s", jobCommandLogLines));
+}
+
+// The first send of an activation's command is bounded by its lease after
+// authentication, on either libcurl behaviour; in time it is always sent. A
+// successful `updateJob` counts from the attempt the engine accepted.
+unittest
+{
+    import core.atomic : atomicStore;
+    import camunda.clock : TestClock;
+    import camunda.http : sendHookMode, sendHookTestModes;
+    import std.conv : to;
+    import std.exception : collectException;
+    import std.format : format;
+    static struct Case { string name; int failures; long authMs; int sent; }
+    static immutable Case[] cases = [
+        Case("in time", 0, 0, 1),
+        Case("late", 0, 2_000, 0),
+        Case("update, slow auth", 0, 6_000, 1),
+        Case("update, retried", 1, 0, 2),
+    ];
+    foreach (hookMode; sendHookTestModes)
+    foreach (c; cases)
+    {
+        atomicStore(sendHookMode, cast(int) hookMode);
+        scope (exit) atomicStore(sendHookMode, 0);
+        const update = c.name[0] == 'u';
+        auto port = Chan!int.make;
+        auto count = Chan!int.make;
+        auto quit = Chan!int.make;
+        int failures = c.failures;
+        auto server = spawnBackground(&statusThenOkServer, 503, failures, port, count, quit);
+        bool joined;
+        scope (exit) if (!joined) { quit.put(1); server.join(); }
+        int p;
+        port.take(p);
+        auto clock = new TestClock(10_000);
+        CamundaOptions o;
+        o.config = [
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS": "2000",
+        ];
+        auto t = new Transport(o.withClock(clock));
+        scope (exit) t.close();
+        JobLease lease;
+        lease.deadlineMs = lease.expiresAtMs = update ? 20_000 : 12_000;
+        const id = t.registerJobLease("1", lease);
+        // A second activation makes the lookup by key ambiguous.
+        if (!update) t.registerJobLease("1", JobLease.init);
+        afterAuthHook = (string) { clock.advance(c.authMs); };
+        scope (exit) afterAuthHook = null;
+        Exception err;
+        if (update)
+        {
+            t.requestJson("PATCH", "/jobs/1", parseJSON(`{"changeset":{"timeout":5000}}`), null);
+            assert(t.jobLeaseById("1", id).expiryMs == clock.nowMs + 5_000
+                && t.jobLeaseDeadlineMs("1", id) == clock.nowMs + 5_000, c.name);
+            assert(t.maySettleJobLease("1", id), c.name);
+        }
+        else err = collectException(t.requestForLease("/jobs/1/failure", JSONValue.emptyObject, id));
+        quit.put(1);
+        server.join();
+        joined = true;
+        int sent;
+        count.take(sent);
+        assert(sent == c.sent, format("%s, %s: %s sent", hookMode, c.name, sent));
+        assert((cast(SendDeadlineException) err !is null) == (c.sent == 0), err is null ? c.name : err.msg);
+        if (err !is null)
+            assert(isJobCommandFailureFor(err, "1") && !isUnknownJobCommandFailureFor(err, "1"));
+    }
 }
 
 // The same bound on the submit path (what a job worker's retry uses): a
@@ -3506,7 +3678,16 @@ version (Windows) {} else version (unittest)
         {
             auto ready = new SocketSet;
             ready.add(listener);
-            if (Socket.select(ready, null, null, dur!"msecs"(1_000)) <= 0) return;
+            // A GC pause interrupts `select` (-1): only 0 is a timeout.
+            int picked;
+            do
+            {
+                ready.reset();
+                ready.add(listener);
+                picked = Socket.select(ready, null, null, dur!"msecs"(1_000));
+            }
+            while (picked < 0);
+            if (picked == 0) return;
             auto conn = listener.accept();
             scope (exit) conn.close();
             conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(2_000));
@@ -3639,7 +3820,16 @@ version (Windows) {} else version (unittest)
         {
             auto ready = new SocketSet;
             ready.add(listener);
-            if (Socket.select(ready, null, null, dur!"msecs"(1_000)) <= 0) return;
+            // A GC pause interrupts `select` (-1): only 0 is a timeout.
+            int picked;
+            do
+            {
+                ready.reset();
+                ready.add(listener);
+                picked = Socket.select(ready, null, null, dur!"msecs"(1_000));
+            }
+            while (picked < 0);
+            if (picked == 0) return;
             auto conn = listener.accept();
             scope (exit) conn.close();
             conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(2_000));

@@ -469,7 +469,7 @@ struct Job
         void settleLease() { if (_ledger !is null) _client.get.transport.settleJobLease(c.jobKey, _ledger.leaseId); }
         import camunda.transport : takeJobCommandDoneOnRetry, isUnknownJobCommandFailureFor;
         takeJobCommandDoneOnRetry(c.jobKey);
-        try _client.get.requestVoid("POST", c.path, parseJSON(c.body_), null);
+        try _client.get.transport.requestForLease(c.path, parseJSON(c.body_), _ledger is null ? 0 : _ledger.leaseId);
         catch (Exception e)
         {
             import camunda.retry : isUnknownOutcome;
@@ -1062,20 +1062,20 @@ final class JobWorker
             }
             assert(p.settle.isFinal, "a job command left its settle kernel open");
         }
-        // The latest send time of `p`'s next attempt. A retry after a local
+        // The latest send time of `p`'s next attempt. The first goes out
+        // before the lease runs out or not at all. A retry after a local
         // pool rejection is bounded by the lease whatever the wire-attempt
         // count: a late dispatch must not send it after the lease expired.
         long sendBeforeFor(const ref Pending p)
         {
-            long b = p.attempt > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
-                p.unknownSeen, commandRetry, p.deadlineMs) : long.max;
-            if (p.poolRejections > 0 && p.deadlineMs != long.max && p.deadlineMs < b) b = p.deadlineMs;
-            return b;
+            const b = p.attempt > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
+                p.unknownSeen, commandRetry, p.deadlineMs) : p.expiresAtMs;
+            return p.poolRejections > 0 ? min(b, p.expiresAtMs) : b;
         }
         void send(long tag, Pending p)
         {
             inFlight[tag] = p;
-            // A retry carries its latest send time: the transport enforces it
+            // Each carries its latest send time: the transport enforces it
             // after authentication and again when a connection is free.
             // Every attempt carries the run's cancellation into admission.
             try
@@ -1098,7 +1098,8 @@ final class JobWorker
                 }
                 transport.submitJson("POST", p.command.path, p.command.body_, sink, tag,
                     false, 0, sendBeforeFor(p),
-                    retryCancel); // every attempt: one queued past the shutdown cutoff is never sent
+                    retryCancel, // every attempt: one queued past the shutdown cutoff is never sent
+                    p.attempt == 1 && p.poolRejections == 0);
             }
             catch (Exception e)
             {
@@ -1226,10 +1227,11 @@ final class JobWorker
             }
             foreach (j; jobs)
             {
-                // Register the job's lease: its token (if any) and its
-                // deadline on the monotonic clock. The engine's deadline is
-                // wall-clock; the local bound (activation sent + timeout) is
-                // never later than the true one.
+                // Register the job's lease: its token (if any), when it runs
+                // out, and the bound for retries, both on the monotonic
+                // clock. The engine's deadline is wall-clock; the local bound
+                // (activation sent + timeout) is never later than the true
+                // one, but much earlier after a long wait for a job.
                 auto a = ActivatedJobResult.fromJson(j);
                 ulong leaseId;
                 if (a.has_jobKey && a.jobKey.value.length)
@@ -1237,6 +1239,8 @@ final class JobWorker
                     JobLease l;
                     l.token = leaseTokenOf(a);
                     l.deadlineMs = jobLeaseDeadlineMs(leaseStartMs, config.jobTimeoutMs,
+                        a.has_deadline ? a.deadline : 0, clock.nowMs, clock.nowWallMs);
+                    l.expiresAtMs = jobLeaseExpiryMs(leaseStartMs, config.jobTimeoutMs,
                         a.has_deadline ? a.deadline : 0, clock.nowMs, clock.nowWallMs);
                     l.hasCommandRetry = true;
                     l.commandRetry = commandRetry;
@@ -1318,7 +1322,12 @@ final class JobWorker
                 }
                 auto fresh = Pending(ev.command);
                 const key = ev.command.jobKey;
-                fresh.deadlineMs = transport.jobLeaseDeadlineMs(key, ev.command.leaseId);
+                if (ev.command.leaseId)
+                {
+                    const lease = transport.jobLeaseById(key, ev.command.leaseId);
+                    fresh.deadlineMs = lease.deadlineMs;
+                    fresh.expiresAtMs = lease.expiryMs;
+                }
                 // This is the job's one automatic command, so it settles
                 // the lease. A lost lease (the job's timeout passed) or one
                 // the handler settled is never settled again.
@@ -1368,7 +1377,7 @@ final class JobWorker
                         // (transport.pool-rejected-command).
                         import camunda.contract : PoolCallKind, poolRejectionStep;
                         const now = clock.nowMs;
-                        const dl = pending.deadlineMs == long.max || pending.deadlineMs < 0 ? 0 : pending.deadlineMs;
+                        const dl = pending.expiresAtMs == long.max || pending.expiresAtMs < 0 ? 0 : pending.expiresAtMs;
                         const d = poolRejectionStep(PoolCallKind.jobCommand, ++pending.poolRejections,
                             now < 0 ? 0 : now, dl, retry.baseDelayMs, retry.maxDelayMs);
                         if (d.action == RetryAction.retry)
@@ -1764,7 +1773,8 @@ private struct Pending
     Command command;
     uint attempt = 1; // the wire attempt being sent (from the kernel's `nextAttempt`)
     long dueMs; // when retrying: when to send it again
-    long deadlineMs = long.max; // the job's deadline (monotonic), long.max if unknown
+    long deadlineMs = long.max; // the bound for retries (monotonic), long.max if unknown
+    long expiresAtMs = long.max; // when the lease runs out (monotonic), long.max if unknown
     bool unknownSeen; // an attempt's outcome was unknown
     long poolRejections; // local transport pool rejections (nothing sent)
     // The command's settle lifecycle: frees the slot and counts completion.
@@ -1976,10 +1986,8 @@ unittest // every held job lands in exactly one bucket
 /// (`submittedMs`) nor after now. Falls back to `submittedMs`.
 long activationSendClockMs(long submittedMs, long nowMs, long nowMono, long sentAtMono) pure nothrow @nogc
 {
-    if (sentAtMono <= 0 || sentAtMono > nowMono) return submittedMs;
-    const age = nowMono - sentAtMono;
-    long t = age > nowMs - submittedMs ? submittedMs : nowMs - age;
-    return t > nowMs ? nowMs : t;
+    import camunda.transport : sendClockMs;
+    return sendClockMs(submittedMs, nowMs, nowMono, sentAtMono);
 }
 
 unittest
@@ -2015,6 +2023,30 @@ unittest
     assert(jobLeaseDeadlineMs(1_000, 60_000, 5_000_300, 1_050, 5_000_000) == 1_350);
     // A later engine deadline never extends the local bound.
     assert(jobLeaseDeadlineMs(1_000, 60_000, 5_900_000, 1_050, 5_000_000) == 61_000);
+}
+
+/// When a job's lease runs out, on the monotonic clock: the engine's
+/// `deadline` (wall-clock epoch ms, `<= 0` when absent), kept within what is
+/// certain whatever the two wall clocks say: the engine activated the job
+/// after the activation was sent and before its answer was handled (`nowMs`).
+/// Without a `deadline`, the later end, so a job still held is not refused.
+long jobLeaseExpiryMs(long activationSentMs, long jobTimeoutMs, long engineDeadlineWallMs,
+    long nowMs, long nowWallMs) pure nothrow @nogc
+{
+    import std.algorithm.comparison : max, min;
+    const last = nowMs + jobTimeoutMs;
+    if (engineDeadlineWallMs <= 0) return last;
+    return max(activationSentMs + jobTimeoutMs, min(last, nowMs + (engineDeadlineWallMs - nowWallMs)));
+}
+
+unittest
+{
+    // A 30 s long poll with a 10 s timeout, activated 1 s before the answer.
+    assert(jobLeaseExpiryMs(1_000, 10_000, 5_009_000, 31_000, 5_000_000) == 40_000);
+    assert(jobLeaseExpiryMs(1_000, 10_000, 0, 31_000, 5_000_000) == 41_000);
+    // Skewed wall clocks, either way.
+    assert(jobLeaseExpiryMs(1_000, 10_000, 4_000_000, 31_000, 5_000_000) == 11_000);
+    assert(jobLeaseExpiryMs(1_000, 10_000, 6_000_000, 31_000, 5_000_000) == 41_000);
 }
 
 /// Warn about a job command given up on at a shutdown timeout.
@@ -2495,6 +2527,9 @@ unittest
 
 version (unittest)
 {
+    /// How long the server holds back the job of its first activation.
+    private shared long scriptedActivationDelayMs;
+
     /// A fake engine with one job (`jobJson`, key 1). Requests to
     /// `POST /v2/jobs/1/<command>` answer the statuses in `statuses` in
     /// turn, then 200. When such a request succeeded, or `settle` of them
@@ -2566,9 +2601,13 @@ version (unittest)
                     const isTarget = head.canFind(target);
                     if (head.startsWith("POST /v2/jobs/activation "))
                     {
+                        import camunda.safeio : sleepMs;
+                        import core.atomic : atomicLoad;
+                        if (!handedOut) sleepMs(atomicLoad(scriptedActivationDelayMs));
                         reply = handedOut ? `{"jobs":[]}` : `{"jobs":[` ~ jobJson ~ `]}`;
                         handedOut = true;
                     }
+                    else if (head.canFind("/v2/stall ")) status = -1;
                     else if (isTarget)
                     {
                         if (commands < statuses.length) status = statuses[commands];
@@ -4975,13 +5014,20 @@ version (unittest)
 version (unittest)
 {
     /// How `leaseHandler` breaks the lease rule.
-    private enum LeaseAct { late, lateOwn, twice, extended }
+    private enum LeaseAct { late, lateOwn, twice, extended, own, queued, queuedOwn }
 
     private JobAction leaseHandler(Job job, LeaseAct act)
     {
         import camunda.generated : JobChangeset, JobKey, JobUpdateRequest;
         import camunda.safeio : sleepMs;
         import std.exception : assertThrown;
+        // Takes the client's only connection until it times out, long after
+        // the job's lease ran out.
+        void stall()
+        {
+            import camunda.http : ChanSink;
+            job.client.transport.submitJson("GET", "/stall", null, ChanSink.of(Chan!HttpResult.make), 1, false, 1_500);
+        }
         job.stopWorker(); // one job, then the run ends
         final switch (act)
         {
@@ -5001,22 +5047,39 @@ version (unittest)
                 .changeset(JobChangeset.initEmpty().timeout(60_000)));
             sleepMs(1200);
             return JobAction.complete();
+        case LeaseAct.own:
+            job.complete();
+            return JobAction.leave();
+        case LeaseAct.queued:
+            stall();
+            return JobAction.complete();
+        case LeaseAct.queuedOwn:
+            stall();
+            job.complete();
+            return JobAction.leave();
         }
     }
 }
 
 // The lease kernel decides whether a job is settled: never after its timeout
-// (an `updateJob` timeout counts), and never twice.
+// (an `updateJob` timeout counts), not even when the command had to wait for
+// a connection, and never twice. An activation that waited longer than the
+// job's timeout before it got the job does not count against the job.
 unittest
 {
+    import core.atomic : atomicStore;
     import std.conv : to;
     import std.format : format;
-    static struct Case { LeaseAct act; long timeoutMs; string sent; long completed, failures; }
+    static struct Case { LeaseAct act; long timeoutMs; string sent; long completed, failures, delayMs; }
     static immutable Case[] cases = [
         Case(LeaseAct.late, 150, "0 0 0", 0, 1),
         Case(LeaseAct.lateOwn, 150, "0 0 0", 0, 1),
         Case(LeaseAct.twice, 60_000, "1 0 0", 1, 0),
         Case(LeaseAct.extended, 1000, "1 0 0", 1, 0),
+        Case(LeaseAct.queued, 500, "0 0 0", 0, 1),
+        Case(LeaseAct.queuedOwn, 500, "0 0 0", 0, 1),
+        Case(LeaseAct.own, 1000, "1 0 0", 1, 0, 1_500),
+        Case(LeaseAct.extended, 1000, "1 0 0", 1, 0, 1_500),
     ];
     foreach (c; cases)
     {
@@ -5024,12 +5087,15 @@ unittest
         auto done = Chan!string.make;
         auto quit = Chan!int.make;
         immutable(int)[] statuses;
+        atomicStore(scriptedActivationDelayMs, c.delayMs);
+        scope (exit) atomicStore(scriptedActivationDelayMs, 0);
         auto server = spawn(&scriptedCommandServer, statuses, 1, "completion", plainJob, port, done, quit);
         int p;
         port.take(p);
         auto client = CamundaClient.fromEnv([
             "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
             "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
         ]);
         auto worker = client.createJobWorker(JobWorkerConfig.create("t").maxJobs(1).threads(1).timeoutMs(c.timeoutMs));
         worker.run(&leaseHandler, c.act);
