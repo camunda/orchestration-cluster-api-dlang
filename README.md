@@ -375,6 +375,27 @@ worker.run((Job job, Chan!string log) {
 }, log);
 ```
 
+A worker activates jobs for the tenants in `tenants(...)`; when none are
+given, for those in `CAMUNDA_TENANT_IDS`, and else for the default tenant
+(`CAMUNDA_DEFAULT_TENANT_ID`, or `<default>`). Set
+`withTenantFilter(TenantFilterEnum.ASSIGNED)` to activate jobs for all
+tenants assigned to the authenticated principal instead; no tenant ids are
+sent then, even if some are configured. The filter needs Camunda 8.9 or later.
+
+<!-- snippet-source: examples/readme.d | regions: JobWorkerTenants -->
+
+```d
+import camunda;
+
+// Jobs of these tenants only.
+auto twoTenants = client.createJobWorker(
+    JobWorkerConfig.create("payment-service").tenants(["tenant-a", "tenant-b"]));
+
+// Jobs of every tenant assigned to the authenticated principal.
+auto allAssigned = client.createJobWorker(
+    JobWorkerConfig.create("payment-service").withTenantFilter(TenantFilterEnum.ASSIGNED));
+```
+
 One `CamundaClient` is safe to use from many threads: authentication and
 backpressure state are locked, and every request runs on the client's own
 I/O thread, which drives libcurl's multi interface over a small pool of

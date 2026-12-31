@@ -121,6 +121,24 @@ void jobWorkerOutcomes()
     // endregion JobWorkerOutcomes
 }
 
+void jobWorkerTenants()
+{
+    auto client = CamundaClient.fromEnv();
+    // region JobWorkerTenants
+    import camunda;
+
+    // Jobs of these tenants only.
+    auto twoTenants = client.createJobWorker(
+        JobWorkerConfig.create("payment-service").tenants(["tenant-a", "tenant-b"]));
+
+    // Jobs of every tenant assigned to the authenticated principal.
+    auto allAssigned = client.createJobWorker(
+        JobWorkerConfig.create("payment-service").withTenantFilter(TenantFilterEnum.ASSIGNED));
+    // endregion JobWorkerTenants
+    cast(void) twoTenants;
+    cast(void) allAssigned;
+}
+
 void eventualConsistency()
 {
     auto client = CamundaClient.fromEnv();
