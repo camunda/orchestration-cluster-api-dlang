@@ -13704,7 +13704,7 @@ struct DecisionInstanceDeletionBatchOperationRequest
         return m;
     }
 
-    /// The decision instance filter. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored.
+    /// The decision instance filter. At least one property must be set. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored.
     bool has_filter() const { return jsonHas(raw, "filter"); }
     DecisionInstanceFilter filter() const { return DecisionInstanceFilter.fromJson(jsonGet(raw, "filter")); }
     ref DecisionInstanceDeletionBatchOperationRequest filter(DecisionInstanceFilter value) return
@@ -26828,7 +26828,7 @@ struct ProcessInstanceCancellationBatchOperationRequest
         return m;
     }
 
-    /// The process instance filter. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
+    /// The process instance filter. At least one property must be set. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
     bool has_filter() const { return jsonHas(raw, "filter"); }
     ProcessInstanceFilter filter() const { return ProcessInstanceFilter.fromJson(jsonGet(raw, "filter")); }
     ref ProcessInstanceCancellationBatchOperationRequest filter(ProcessInstanceFilter value) return
@@ -27497,7 +27497,7 @@ struct ProcessInstanceDeletionBatchOperationRequest
         return m;
     }
 
-    /// The process instance filter. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
+    /// The process instance filter. At least one property must be set. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
     bool has_filter() const { return jsonHas(raw, "filter"); }
     ProcessInstanceFilter filter() const { return ProcessInstanceFilter.fromJson(jsonGet(raw, "filter")); }
     ref ProcessInstanceDeletionBatchOperationRequest filter(ProcessInstanceFilter value) return
@@ -28060,7 +28060,7 @@ struct ProcessInstanceIncidentResolutionBatchOperationRequest
         return m;
     }
 
-    /// The process instance filter. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
+    /// The process instance filter. At least one property must be set. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
     bool has_filter() const { return jsonHas(raw, "filter"); }
     ProcessInstanceFilter filter() const { return ProcessInstanceFilter.fromJson(jsonGet(raw, "filter")); }
     ref ProcessInstanceIncidentResolutionBatchOperationRequest filter(ProcessInstanceFilter value) return
@@ -28158,7 +28158,7 @@ struct ProcessInstanceMigrationBatchOperationRequest
         return m;
     }
 
-    /// The process instance filter. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
+    /// The process instance filter. At least one property must be set. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
     bool has_filter() const { return jsonHas(raw, "filter"); }
     ProcessInstanceFilter filter() const { return ProcessInstanceFilter.fromJson(jsonGet(raw, "filter")); }
     ref ProcessInstanceMigrationBatchOperationRequest filter(ProcessInstanceFilter value) return
@@ -28297,7 +28297,7 @@ struct ProcessInstanceModificationBatchOperationRequest
         return m;
     }
 
-    /// The process instance filter. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
+    /// The process instance filter. At least one property must be set. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
     bool has_filter() const { return jsonHas(raw, "filter"); }
     ProcessInstanceFilter filter() const { return ProcessInstanceFilter.fromJson(jsonGet(raw, "filter")); }
     ref ProcessInstanceModificationBatchOperationRequest filter(ProcessInstanceFilter value) return
@@ -28784,7 +28784,7 @@ struct ProcessInstanceResumptionBatchOperationRequest
         return m;
     }
 
-    /// The process instance filter. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
+    /// The process instance filter. At least one property must be set. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
     bool has_filter() const { return jsonHas(raw, "filter"); }
     ProcessInstanceFilter filter() const { return ProcessInstanceFilter.fromJson(jsonGet(raw, "filter")); }
     ref ProcessInstanceResumptionBatchOperationRequest filter(ProcessInstanceFilter value) return
@@ -29076,7 +29076,7 @@ struct ProcessInstanceSuspensionBatchOperationRequest
         return m;
     }
 
-    /// The process instance filter. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
+    /// The process instance filter. At least one property must be set. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{"$in": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{"$eq": "1", "$in": []}`) is accepted and the empty list is ignored. This also applies to the properties of each `$or` branch and to the `value` of each `variables` entry.
     bool has_filter() const { return jsonHas(raw, "filter"); }
     ProcessInstanceFilter filter() const { return ProcessInstanceFilter.fromJson(jsonGet(raw, "filter")); }
     ref ProcessInstanceSuspensionBatchOperationRequest filter(ProcessInstanceFilter value) return
