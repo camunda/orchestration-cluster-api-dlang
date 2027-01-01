@@ -60,6 +60,8 @@ struct HttpRequest
     bool singleSend;
     /// Admitted by the transport pool: see `WireRequest.pooled`.
     bool pooled;
+    /// See `WireRequest.sendBeforeBestEffort`.
+    bool sendBeforeBestEffort;
 }
 
 struct HttpResponse
@@ -248,7 +250,8 @@ package SendHookMode[] sendHookTestModes()
 /// Whether this HTTP backend can enforce a request's latest send time right
 /// before it goes out. libcurl before 7.80 has no pre-send hook: there a
 /// request with a latest send time (a bounded job-command retry) is never
-/// sent and ends as `notSent` with `sendHookMissingError`.
+/// sent and ends as `notSent` with `sendHookMissingError`, unless it sets
+/// `sendBeforeBestEffort`.
 bool sendDeadlineEnforceable()
 {
     version (Windows) return true;
@@ -390,6 +393,11 @@ struct WireRequest
     /// multiplexes two calls on one socket. Other requests (OAuth token
     /// fetches, standalone `perform`) keep HTTP/2 negotiation.
     bool pooled;
+    /// Without libcurl's pre-send hook (before 7.80), send the request
+    /// anyway when `sendBeforeMonoMs` is still ahead as the transfer starts,
+    /// instead of never sending it (`sendHookMissingError`). For the first
+    /// send of a job command: refusing those would stop every job.
+    bool sendBeforeBestEffort;
 
     /// The request this was made from.
     HttpRequest toRequest() const
@@ -417,6 +425,7 @@ struct WireRequest
         r.sendBeforeMonoMs = sendBeforeMonoMs;
         r.singleSend = singleSend;
         r.pooled = pooled;
+        r.sendBeforeBestEffort = sendBeforeBestEffort;
         return r;
     }
 }
@@ -471,6 +480,7 @@ WireRequest toWire(const ref HttpRequest req)
     w.sendBeforeMonoMs = req.sendBeforeMonoMs;
     w.singleSend = req.singleSend;
     w.pooled = req.pooled;
+    w.sendBeforeBestEffort = req.sendBeforeBestEffort;
     return w;
 }
 

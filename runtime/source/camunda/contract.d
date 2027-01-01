@@ -400,14 +400,16 @@ unittest // activate.error-backoff windows (poll.json)
 
 enum LeaseState
 {
-    /// The job was activated without a lease.
-    none,
-    /// The worker holds the lease: the job may be settled.
+    /// The job is activated and its deadline has not passed: the job may
+    /// be settled.
     held,
     /// The lease ran out or was revoked.
     lost,
     /// The job was completed, failed or errored.
     settled,
+    /// Not a state of the Ada machine, and no transition reaches it: kept
+    /// so that code naming it still compiles.
+    none,
 }
 
 /// A job may be settled only while its lease is held.
@@ -1680,6 +1682,7 @@ unittest // leases and gating
     assert(!settle(l));
     auto n = LeaseState.lost;
     assert(!settle(n) && n == LeaseState.lost);
+    assert(LeaseState.init == LeaseState.held);
     assert(!maySettle(LeaseState.none));
     assert(usesBackpressureGate(RpcKind.activate));
     assert(!usesBackpressureGate(RpcKind.complete));

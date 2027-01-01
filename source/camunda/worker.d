@@ -32,7 +32,8 @@ import camunda.http : HttpResult, HttpSink, sendDeadlineEnforceable;
 import camunda.transport : JobCommandStats, RetryCancellation;
 import camunda.jsonx;
 import camunda.retry : JobCommandKind, closingReason, unknownOutcomeMessage;
-import camunda.contract : CommandSettle, SettleTransport;
+import camunda.contract : CommandSettle, HandlerCommand, HandlerDecision, HandlerOutcome, HandlerReason,
+    SettlementKind, SettleTransport, decideHandler;
 import camunda.safeio : Chan, Isolated, JoinHandle, ThreadSafe, assumeIsolated, isSendable, spawn;
 import std.json;
 
@@ -63,7 +64,7 @@ struct JobWorkerConfig
     long requestTimeoutMs;
     /// Pause after an activation that returned no jobs (for servers that
     /// answer at once rather than long-polling).
-    long pollIntervalMs = 250;
+    long pollIntervalMs = 100;
     /// How long `run` waits, once stopping, for the jobs it holds to be
     /// settled. Each job still held then is reported once: a command sent
     /// without an answer yet in `WorkerStats.outcomeUnknown`, a command
@@ -448,6 +449,10 @@ struct Job
     /// is recorded in the job's command ledger before it is sent, so even
     /// when it throws (its outcome may be unknown) the worker does not send
     /// an automatic command after the handler.
+    ///
+    /// Throws without sending anything when the job's lease is no longer
+    /// held: an earlier command settled the job (or may have), or the job's
+    /// timeout passed, so the engine may have given it to another worker.
     void settle(JobAction action)
     {
         version (unittest) lastSettled = action;
@@ -460,24 +465,34 @@ struct Job
             if (_control.get !is null && _control.get.abandonedRun(_ledger.gen))
                 throw new CamundaException("camunda worker: the run was abandoned at its shutdown timeout; "
                     ~ "not sending " ~ c.path);
+            if (_client.get !is null && !_client.get.transport.maySettleJobLease(c.jobKey, _ledger.leaseId))
+            {
+                import camunda.transport : noteJobCommandFailure;
+                auto refused = new CamundaException(leaseNotHeldMessage(c.jobKey, c.path));
+                noteJobCommandFailure(refused, c.jobKey, false);
+                throw refused;
+            }
             _ledger.record(action.kind);
         }
+        // A rejected command leaves the lease held: the handler may send another.
+        void settleLease() { if (_ledger !is null) _client.get.transport.settleJobLease(c.jobKey, _ledger.leaseId); }
         import camunda.transport : takeJobCommandDoneOnRetry, isUnknownJobCommandFailureFor;
         takeJobCommandDoneOnRetry(c.jobKey);
-        try _client.get.requestVoid("POST", c.path, parseJSON(c.body_), null);
+        try _client.get.transport.requestForLease(c.path, parseJSON(c.body_), _ledger is null ? 0 : _ledger.leaseId);
         catch (Exception e)
         {
             import camunda.retry : isUnknownOutcome;
             // An earlier attempt's unknown outcome counts, even when the
             // last response was a definite failure.
-            if (_ledger !is null)
-                _ledger.settle(isUnknownOutcome(e) || isUnknownJobCommandFailureFor(e, c.jobKey)
-                    ? HandlerOutcome.unknown : HandlerOutcome.failed);
+            const unknown = isUnknownOutcome(e) || isUnknownJobCommandFailureFor(e, c.jobKey);
+            if (_ledger !is null) _ledger.settle(unknown ? CommandOutcome.unknown : CommandOutcome.failed);
+            if (unknown) settleLease();
             throw e;
         }
+        settleLease();
         // Done on retry: superseded, not applied (counted as doneOnRetry).
         if (_ledger !is null)
-            _ledger.settle(takeJobCommandDoneOnRetry(c.jobKey) ? HandlerOutcome.doneOnRetry : HandlerOutcome.applied);
+            _ledger.settle(takeJobCommandDoneOnRetry(c.jobKey) ? CommandOutcome.doneOnRetry : CommandOutcome.applied);
     }
 
     /// Whether the handler already sent a terminal command (complete, fail
@@ -504,10 +519,12 @@ private final class CommandLedger
 {
     JobAction.Kind kind;   /// the terminal command that counts
     bool terminal;         /// a terminal command was sent (outcome may be unknown)
-    HandlerOutcome outcome; /// how that terminal command ended
+    CommandOutcome outcome; /// how that terminal command ended
     long gen;              /// the run that activated the job
 
-    this(long gen) { this.gen = gen; }
+    ulong leaseId;         /// the activation's lease on the transport (0: none)
+
+    this(long gen, ulong leaseId = 0) { this.gen = gen; this.leaseId = leaseId; }
 
     /// A command is about to be sent. The first one counts, unless the
     /// engine rejected it (`failed`): then the handler's next command
@@ -515,25 +532,32 @@ private final class CommandLedger
     /// or unknown command keeps counting.
     void record(JobAction.Kind k)
     {
-        if (!terminal || outcome == HandlerOutcome.failed)
+        if (!terminal || outcome == CommandOutcome.failed)
         {
             kind = k;
-            outcome = HandlerOutcome.pending;
+            outcome = CommandOutcome.pending;
         }
         terminal = true;
     }
 
     /// The outcome of the command that counts.
-    void settle(HandlerOutcome o)
+    void settle(CommandOutcome o)
     {
-        if (outcome == HandlerOutcome.pending) outcome = o;
+        if (outcome == CommandOutcome.pending) outcome = o;
     }
+}
+
+/// Why a job command was not sent.
+private string leaseNotHeldMessage(string jobKey, string path)
+{
+    return "camunda worker: job " ~ jobKey ~ " is no longer held (already settled, or its timeout passed); "
+        ~ "not sending " ~ path;
 }
 
 /// How a handler-issued terminal command ended. The dispatcher counts it
 /// when the handler is done (`handled` or `aborted`), so a run abandoned at
 /// its shutdown timeout counts the job once, as unaccounted.
-private enum HandlerOutcome
+private enum CommandOutcome
 {
     pending,  /// still being sent (or the thread died while sending it)
     applied,  /// the engine accepted it
@@ -584,7 +608,7 @@ struct JobAction
         return a;
     }
 
-    /// Fail with `retries` (`< 0`: the engine's default), a retry backoff and
+    /// Fail with `retries` (`< 0`: the job's retries minus one), a retry backoff and
     /// `variables` for the job's local scope.
     static JobAction fail(string errorMessage, int retries, long retryBackoffMs, JSONValue variables)
     {
@@ -676,18 +700,59 @@ class JobBpmnErrorException : CamundaException
     }
 }
 
-/// The automatic command for a handler that threw `e` (not a job-command failure).
-private JobAction actionForHandlerException(Exception e, int jobRetries)
+/// How a handler that threw `e` (not a job-command failure) ended, in the
+/// handler kernel's terms, and what it asked for. The two exceptions that
+/// name an action are that action, returned; any other is a raise.
+private JobAction actionForHandlerException(Exception e, out HandlerOutcome outcome)
 {
-    const fallbackRetries = jobRetries > 0 ? jobRetries - 1 : 0;
+    outcome = HandlerOutcome.returned;
     if (auto f = cast(JobFailureException) e)
-        return JobAction.fail(f.msg, f.retries >= 0 ? f.retries : fallbackRetries,
-            f.retryBackoffMs, f.variables);
+        return JobAction.fail(f.msg, f.retries, f.retryBackoffMs, f.variables);
     if (auto b = cast(JobBpmnErrorException) e)
         return JobAction.bpmnError(b.errorCode, b.msg, b.variables);
-    auto a = JobAction.fail(e.msg);
-    a.retries = fallbackRetries;
-    return a;
+    outcome = HandlerOutcome.raised;
+    return JobAction.fail(e.msg);
+}
+
+/// The command the worker sends once the handler ended: the handler kernel
+/// (`camunda.contract.decideHandler`) picks it, and a failure's retries.
+/// `asked` supplies the content. `leave` when nothing is to be sent.
+private JobAction automaticAction(JobAction asked, HandlerOutcome outcome, bool ledgerTerminal,
+    int jobRetries, out HandlerDecision decision)
+{
+    decision = decideHandler(outcome, settlementKind(asked.kind), ledgerTerminal, jobRetries, asked.retries);
+    final switch (decision.command)
+    {
+    case HandlerCommand.none: return JobAction.leave();
+    case HandlerCommand.complete: return asked;
+    case HandlerCommand.throwError: return asked;
+    case HandlerCommand.fail:
+        asked.retries = decision.retries;
+        return asked;
+    }
+}
+
+private SettlementKind settlementKind(JobAction.Kind kind) pure nothrow @nogc
+{
+    final switch (kind)
+    {
+    case JobAction.Kind.complete: return SettlementKind.complete;
+    case JobAction.Kind.fail: return SettlementKind.fail;
+    case JobAction.Kind.error: return SettlementKind.throwError;
+    case JobAction.Kind.leave: return SettlementKind.leave;
+    }
+}
+
+unittest
+{
+    HandlerDecision d;
+    auto a = automaticAction(JobAction.fail("x"), HandlerOutcome.returned, false, 3, d);
+    assert(a.kind == JobAction.Kind.fail && a.retries == 2, "a returned fail without retries: retries - 1");
+    assert(automaticAction(JobAction.fail("x", 7, 0, JSONValue.init), HandlerOutcome.returned, false, 3, d).retries == 7);
+    assert(automaticAction(JobAction.fail("x"), HandlerOutcome.raised, false, 0, d).retries == 0);
+    assert(automaticAction(JobAction.complete(), HandlerOutcome.returned, true, 3, d).kind == JobAction.Kind.leave);
+    assert(d.reason == HandlerReason.skipLedger);
+    assert(automaticAction(JobAction.leave(), HandlerOutcome.commandError, false, 3, d).kind == JobAction.Kind.leave);
 }
 
 /// The status of a failed activation for the error backoff: the HTTP
@@ -847,13 +912,13 @@ final class JobWorker
     void run(Ctx)(JobAction function(Job, Ctx) @safe handler, Ctx context)
         if (isSendable!Ctx)
     {
-        import camunda.contract : BackpressureState, CommandSettle, RpcKind, SettleEvent, SettleTransport,
+        import camunda.contract : BackpressureState, CommandSettle, RetryAction, RpcKind, SettleEvent, SettleTransport, SignalClass,
             ActivateErrorClass, AuthEvent, PollEvent, PollOutput, PollState,
             WorkerSlotState, activationBackoffCapMs, activationFloor, admitsRpc, classifyActivateError, isBackpressureStatus,
-            DelayWindow, pickDelayMs,
+            DelayWindow, pickDelayMs, shouldRepoll,
             usesBackpressureGate;
-        import camunda.retry : backoffDelayMs, isDoneOnRetry, isUnknownOutcome,
-            jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage, shouldRetryJobCommand,
+        import camunda.retry : backoffDelayMs, decideJobCommand, isBudgetSpent, isUnknownOutcome,
+            jobCommandLog, jobCommandRetryAllowedAt, jobCommandSendBeforeMs, retriesExhaustedMessage,
             unknownOutcomeMessage;
         import camunda.transport : JobLease, definiteFailureMessage, isDefiniteJobCommandFailure, logDoneOnRetry;
         import std.algorithm.comparison : max, min;
@@ -872,15 +937,13 @@ final class JobWorker
         }
         auto transport = client.transport;
         const retry = transport.config.retry;
-        const maxAttempts = max(1, retry.maxAttempts);
         const commandRetry = config.effectiveJobCommandRetry(transport.config.jobCommandRetry);
         const logLevel = transport.config.logLevel;
         // Jobs whose lease this run registered on the transport; dropped as
         // they settle, and the rest when `run` returns.
         // By lease id: activations of the same job may overlap (an old
         // handler outlives its lease), and each keeps its own lease.
-        struct Leased { string key; long deadlineMs; }
-        Leased[ulong] leased;
+        string[ulong] leased; // job key
         bool abandoned; // the shutdown timeout ran out with jobs held
         // After a shutdown timeout, detached handlers may still send
         // commands: their leases stay registered, so a later activation of
@@ -889,13 +952,13 @@ final class JobWorker
         // A detached handler forgets its own lease when it returns; leases
         // of jobs no handler holds (`unheld`) are dropped here.
         bool[ulong] unheld;
-        scope (exit) foreach (id, l; leased)
-            if (!abandoned || id in unheld) transport.forgetJobLease(l.key, id);
+        scope (exit) foreach (id, key; leased)
+            if (!abandoned || id in unheld) transport.forgetJobLease(key, id);
         void forget(ulong leaseId)
         {
-            if (auto l = leaseId in leased)
+            if (auto key = leaseId in leased)
             {
-                transport.forgetJobLease(l.key, leaseId);
+                transport.forgetJobLease(*key, leaseId);
                 leased.remove(leaseId);
             }
         }
@@ -915,9 +978,6 @@ final class JobWorker
         static assert(usesBackpressureGate(RpcKind.activate));
         static assert(!usesBackpressureGate(RpcKind.complete) && !usesBackpressureGate(RpcKind.fail)
             && !usesBackpressureGate(RpcKind.throwError));
-        // Activate again once 30% of the capacity is free, as the Java
-        // client does: no tiny one-job activations under load.
-        const threshold = max(1, (cap * 3 + 9) / 10);
         auto tickets = Chan!Ticket.make;
         auto events = Chan!Event.make;
         // EventSink only puts on a channel, which is thread-safe.
@@ -956,12 +1016,22 @@ final class JobWorker
         long stopDeadlineMs = long.max; // set when stopping starts
         int busy;  // handed to a handler that has not returned yet
         bool activating;
-        long nextActivationMs; // no activation before this (backoff, poll interval)
         long authHoldUntilMs; // client auth window closed until this (0: none)
         // activate.error-backoff / activate.auth-backoff: the poll machine
         // paces this worker; the client-wide auth machine lives on the
         // transport (`Transport.authStep`).
         auto poll = PollState.make(config.pollIntervalMs, activationBackoffBase(), activationBackoffCapMs);
+        // Where the poll machine's elapsed time starts: the last activation
+        // result, plus the jitter drawn above the machine's minimum wait.
+        long pollSinceMs = clock.nowMs;
+        PollOutput pollTick()
+        {
+            return poll.step(PollEvent.tick, 0, ActivateErrorClass.transient, clock.nowMs - pollSinceMs);
+        }
+        void paced(const PollOutput o)
+        {
+            pollSinceMs = clock.nowMs + pickDelayMs(DelayWindow(o.minMs, o.maxMs), activationJitter()) - o.minMs;
+        }
         Exception fatal;
         Pending[long] inFlight; // sent commands, by tag
         Pending[long] retrying; // commands waiting to be sent again
@@ -973,23 +1043,11 @@ final class JobWorker
             live++;
             ctl.poolGrew(live + retiring);
         }
-        void freeSlots(long count)
-        {
-            // The kernel's wake bit: a worker going from full to not-full
-            // means the poller should not sit out pollInterval.
-            if (count > 0 && slots.releaseSlots(count)) nextActivationMs = clock.nowMs;
-        }
-        void settled(JobAction.Kind kind, ulong leaseId = 0)
+        // A job no command is sent for: its slot is free at once.
+        void released(ulong leaseId)
         {
             forget(leaseId);
-            freeSlots(1);
-            final switch (kind)
-            {
-            case JobAction.Kind.complete: ctl.count!"completed"; break;
-            case JobAction.Kind.fail: ctl.count!"failed"; break;
-            case JobAction.Kind.error: ctl.count!"errored"; break;
-            case JobAction.Kind.leave: ctl.count!"left"; break;
-            }
+            slots.releaseSlots(1);
         }
         // A job command's outcome goes through the settle kernel
         // (camunda.contract.CommandSettle): it alone frees the job's slot
@@ -1000,12 +1058,8 @@ final class JobWorker
         {
             foreach (e; events)
             {
-                const o = p.settle.step(e);
-                if (o.releaseSlot)
-                {
-                    forget(p.command.leaseId);
-                    freeSlots(1);
-                }
+                const o = p.settle.stepAndRelease(slots, e);
+                if (o.releaseSlot) forget(p.command.leaseId);
                 if (o.countCompleted)
                     final switch (p.command.kind)
                     {
@@ -1017,26 +1071,25 @@ final class JobWorker
             }
             assert(p.settle.isFinal, "a job command left its settle kernel open");
         }
-        // The latest send time of `p`'s next attempt. A retry after a local
+        // The latest send time of `p`'s next attempt. The first goes out
+        // before the lease runs out or not at all. A retry after a local
         // pool rejection is bounded by the lease whatever the wire-attempt
         // count: a late dispatch must not send it after the lease expired.
         long sendBeforeFor(const ref Pending p)
         {
-            long b = p.attempts > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
-                p.unknownSeen, commandRetry, p.deadlineMs) : long.max;
-            if (p.poolRejections > 0 && p.deadlineMs != long.max && p.deadlineMs < b) b = p.deadlineMs;
-            return b;
+            const b = p.attempt > 1 ? jobCommandSendBeforeMs(commandKind(p.command.kind), p.command.fenced,
+                p.unknownSeen, commandRetry, p.deadlineMs) : p.expiresAtMs;
+            return p.poolRejections > 0 ? min(b, p.expiresAtMs) : b;
         }
         void send(long tag, Pending p)
         {
-            p.attempts++;
             inFlight[tag] = p;
-            // A retry carries its latest send time: the transport enforces it
+            // Each carries its latest send time: the transport enforces it
             // after authentication and again when a connection is free.
             // Every attempt carries the run's cancellation into admission.
             try
             {
-                version (unittest) if (failSubmitFromAttempt > 0 && p.attempts >= failSubmitFromAttempt)
+                version (unittest) if (failSubmitFromAttempt > 0 && p.attempt >= failSubmitFromAttempt)
                     throw new CamundaException("the HTTP engine is closed");
                 version (unittest) if (poolRejectSubmits > 0)
                 {
@@ -1054,7 +1107,8 @@ final class JobWorker
                 }
                 transport.submitJson("POST", p.command.path, p.command.body_, sink, tag,
                     false, 0, sendBeforeFor(p),
-                    retryCancel); // every attempt: one queued past the shutdown cutoff is never sent
+                    retryCancel, // every attempt: one queued past the shutdown cutoff is never sent
+                    p.attempt == 1 && p.poolRejections == 0);
             }
             catch (Exception e)
             {
@@ -1065,7 +1119,7 @@ final class JobWorker
                 if (p.unknownSeen)
                 {
                     jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
-                        commandKind(p.command.kind), p.attempts - 1, retryNotSentReason(e)));
+                        commandKind(p.command.kind), p.attempt - 1, retryNotSentReason(e)));
                     ctl.count!"outcomeUnknown";
                     settleCommand(p, SettleEvent.send, SettleEvent.errorAfterSend);
                 }
@@ -1086,8 +1140,7 @@ final class JobWorker
             // 401/403 holds it at the poll interval and opens (or widens) the
             // client-wide auth window (activate.auth-backoff).
             const cls = classifyActivateError(activationFailureStatus(e));
-            const o = poll.step(PollEvent.activateError, 0, cls);
-            long delay = pickDelayMs(DelayWindow(o.minMs, o.maxMs), activationJitter());
+            paced(poll.step(PollEvent.activateError, 0, cls));
             const now = clock.nowMs;
             // The auth hold is kept apart from poll pacing: another
             // request's success clears it early (see the main loop).
@@ -1096,7 +1149,6 @@ final class JobWorker
                 const w = transport.authStep(AuthEvent.rejected).waitMs;
                 authHoldUntilMs = w > long.max - now ? long.max : now + w;
             }
-            nextActivationMs = delay > long.max - now ? long.max : now + delay;
         }
         void activate()
         {
@@ -1157,7 +1209,7 @@ final class JobWorker
             }
             transport.recordOutcome(null);
             // activate.backoff-reset: any success, with or without jobs.
-            const pacing = poll.step(PollEvent.activateOk, jobs.length);
+            paced(poll.step(PollEvent.activateOk, jobs.length));
             if (adaptive) aimd.onHealthy();
             ctl.count!"activated"(jobs.length);
             if (config.withLease)
@@ -1184,10 +1236,11 @@ final class JobWorker
             }
             foreach (j; jobs)
             {
-                // Register the job's lease: its token (if any) and its
-                // deadline on the monotonic clock. The engine's deadline is
-                // wall-clock; the local bound (activation sent + timeout) is
-                // never later than the true one.
+                // Register the job's lease: its token (if any), when it runs
+                // out, and the bound for retries, both on the monotonic
+                // clock. The engine's deadline is wall-clock; the local bound
+                // (activation sent + timeout) is never later than the true
+                // one, but much earlier after a long wait for a job.
                 auto a = ActivatedJobResult.fromJson(j);
                 ulong leaseId;
                 if (a.has_jobKey && a.jobKey.value.length)
@@ -1196,39 +1249,44 @@ final class JobWorker
                     l.token = leaseTokenOf(a);
                     l.deadlineMs = jobLeaseDeadlineMs(leaseStartMs, config.jobTimeoutMs,
                         a.has_deadline ? a.deadline : 0, clock.nowMs, clock.nowWallMs);
+                    l.expiresAtMs = jobLeaseExpiryMs(leaseStartMs, config.jobTimeoutMs,
+                        a.has_deadline ? a.deadline : 0, clock.nowMs, clock.nowWallMs);
                     l.hasCommandRetry = true;
                     l.commandRetry = commandRetry;
                     l.stats = ctl;
                     l.cancel = retryCancel;
                     leaseId = transport.registerJobLease(a.jobKey.value, l);
-                    leased[leaseId] = Leased(a.jobKey.value, l.deadlineMs);
+                    leased[leaseId] = a.jobKey.value;
                 }
                 busy++;
                 // The parsed response is dropped below; each job subtree
                 // goes to exactly one handler thread.
                 tickets.put(Ticket(false, assumeIsolated(j), leaseId));
             }
-            if (pacing.minMs > 0)
-                nextActivationMs = clock.nowMs + pacing.minMs;
         }
-        void countHandlerOutcome(in Command cmd)
+        // The handler settled the job itself: its command's outcome goes
+        // through the same settle kernel.
+        void settledByHandler(ref Command cmd)
         {
+            auto p = Pending(cmd);
             final switch (cmd.outcome)
             {
-            case HandlerOutcome.applied:
-                final switch (cmd.kind)
-                {
-                case JobAction.Kind.complete: ctl.count!"completed"; break;
-                case JobAction.Kind.fail: ctl.count!"failed"; break;
-                case JobAction.Kind.error: ctl.count!"errored"; break;
-                case JobAction.Kind.leave: break;
-                }
+            case CommandOutcome.applied:
+                settleCommand(p, SettleEvent.send, SettleEvent.ackOk);
                 break;
             // Sent, and the thread died before it ended: may be applied.
-            case HandlerOutcome.pending:
-            case HandlerOutcome.unknown: ctl.count!"outcomeUnknown"; break;
-            case HandlerOutcome.failed: ctl.count!"actionFailures"; break;
-            case HandlerOutcome.doneOnRetry: break; // counted by the client
+            case CommandOutcome.pending:
+            case CommandOutcome.unknown:
+                ctl.count!"outcomeUnknown";
+                settleCommand(p, SettleEvent.send, SettleEvent.errorAfterSend);
+                break;
+            case CommandOutcome.failed:
+                ctl.count!"actionFailures";
+                settleCommand(p, SettleEvent.send, SettleEvent.ackRejected);
+                break;
+            case CommandOutcome.doneOnRetry: // counted by the client
+                settleCommand(p, SettleEvent.send, SettleEvent.ackRejected);
+                break;
             }
         }
         void handle(ref Event ev)
@@ -1248,37 +1306,47 @@ final class JobWorker
                 busy--;
                 live--;
                 ctl.count!"handlerAborts";
-                if (ev.command.byHandler)
+                if (ev.command.byHandler) settledByHandler(ev.command);
+                else
                 {
-                    forget(ev.command.leaseId);
-                    countHandlerOutcome(ev.command);
-                    freeSlots(1);
+                    released(ev.command.leaseId);
+                    ctl.count!"left";
                 }
-                else settled(JobAction.Kind.leave, ev.command.leaseId);
                 ctl.poolShrank(live + retiring, 0);
                 return;
             case Event.Kind.handled:
                 busy--;
                 if (ev.command.byHandler)
                 {
-                    forget(ev.command.leaseId);
-                    countHandlerOutcome(ev.command);
-                    freeSlots(1);
+                    settledByHandler(ev.command);
                     return;
                 }
                 if (ev.command.kind == JobAction.Kind.leave || !ev.command.path.length)
                 {
-                    if (ev.command.kind == JobAction.Kind.leave) settled(JobAction.Kind.leave, ev.command.leaseId);
-                    else
-                    {
-                        // The command could not even be built (counted by the handler).
-                        forget(ev.command.leaseId);
-                        freeSlots(1);
-                    }
+                    // Without a path the command could not even be built
+                    // (counted by the handler).
+                    released(ev.command.leaseId);
+                    if (ev.command.kind == JobAction.Kind.leave) ctl.count!"left";
                     return;
                 }
                 auto fresh = Pending(ev.command);
-                if (auto l = ev.command.leaseId in leased) fresh.deadlineMs = l.deadlineMs;
+                const key = ev.command.jobKey;
+                if (ev.command.leaseId)
+                {
+                    const lease = transport.jobLeaseById(key, ev.command.leaseId);
+                    fresh.deadlineMs = lease.deadlineMs;
+                    fresh.expiresAtMs = lease.expiryMs;
+                }
+                // This is the job's one automatic command, so it settles
+                // the lease. A lost lease (the job's timeout passed) or one
+                // the handler settled is never settled again.
+                if (!transport.settleJobLease(key, ev.command.leaseId))
+                {
+                    jobCommandLog(logLevel, LogLevel.warn, leaseNotHeldMessage(key, ev.command.path));
+                    ctl.count!"actionFailures";
+                    settleCommand(fresh, SettleEvent.errorBeforeSend, SettleEvent.abandon);
+                    return;
+                }
                 send(nextTag++, fresh);
                 return;
             case Event.Kind.http:
@@ -1296,7 +1364,7 @@ final class JobWorker
                 try
                 {
                     transport.checked(ev.http);
-                    transport.recordOutcome(null);
+                    transport.recordOutcome(null, true, SignalClass.exempt);
                     settleCommand(pending, SettleEvent.send, SettleEvent.ackOk);
                 }
                 catch (Exception caught)
@@ -1307,59 +1375,59 @@ final class JobWorker
                     // A missing pre-send hook (libcurl < 7.80) is permanent:
                     // let it end normally with its upgrade diagnostic.
                     import camunda.retry : sendHookMissingReason;
-                    if (cast(SendDeadlineException) e && pending.poolRejections > 0 && pending.attempts == 1
+                    if (cast(SendDeadlineException) e && pending.poolRejections > 0 && pending.attempt == 1
                         && sendHookMissingReason(e) is null)
                         e = new PoolRejectedException("transport pool full: the lease deadline passed before the retry could be sent");
                     if (cast(PoolRejectedException) e)
                     {
                         // Rejected locally by a full transport pool: never
-                        // sent, so not a wire attempt. Retry while it would
+                        // sent, so not a wire attempt (`attempt` stays). Retry while it would
                         // go out before the lease deadline
                         // (transport.pool-rejected-command).
-                        import camunda.contract : PoolCallKind, RetryAction, poolRejectionStep;
+                        import camunda.contract : PoolCallKind, poolRejectionStep;
                         const now = clock.nowMs;
-                        const dl = pending.deadlineMs == long.max || pending.deadlineMs < 0 ? 0 : pending.deadlineMs;
+                        const dl = pending.expiresAtMs == long.max || pending.expiresAtMs < 0 ? 0 : pending.expiresAtMs;
                         const d = poolRejectionStep(PoolCallKind.jobCommand, ++pending.poolRejections,
                             now < 0 ? 0 : now, dl, retry.baseDelayMs, retry.maxDelayMs);
                         if (d.action == RetryAction.retry)
                         {
-                            pending.attempts--;
                             pending.dueMs = now + d.delayMs;
                             retrying[ev.http.tag] = pending;
                             return;
                         }
                     }
                     // The job-command retry rule (#84): see
-                    // `shouldRetryJobCommand`. This is the only retry loop
+                    // `decideJobCommand`. This is the only retry loop
                     // for them: the submit path does not retry.
-                    if (isDoneOnRetry(e, pending.attempts, pending.command.fenced))
+                    long delay = backoffDelayMs(retry, pending.attempt - 1);
+                    version (unittest) if (fixedRetryDelayMs >= 0) delay = fixedRetryDelayMs;
+                    const d = decideJobCommand(e, pending.attempt, retry.maxAttempts, kind, pending.command.fenced,
+                        commandRetry, clock.nowMs + delay, pending.deadlineMs, pending.unknownSeen);
+                    if (d.action == RetryAction.done)
                     {
-                        transport.recordOutcome(null, false); // no 2xx: auth unconfirmed
+                        transport.recordOutcome(null, false, SignalClass.exempt); // no 2xx: auth unconfirmed
                         logDoneOnRetry(logLevel, key, kind, e);
                         ctl.count!"doneOnRetry";
                         // Final, but not a confirmed completion.
                         settleCommand(pending, SettleEvent.send, SettleEvent.ackRejected);
                         return;
                     }
-                    long delay = backoffDelayMs(retry, pending.attempts - 1);
-                    version (unittest) if (fixedRetryDelayMs >= 0) delay = fixedRetryDelayMs;
-                    const again = shouldRetryJobCommand(e, kind, pending.command.fenced, commandRetry,
-                        clock.nowMs + delay, pending.deadlineMs, pending.unknownSeen);
                     if (isUnknownOutcome(e)) pending.unknownSeen = true;
-                    if (again && pending.attempts < maxAttempts)
+                    if (d.action == RetryAction.retry)
                     {
+                        pending.attempt = d.nextAttempt;
                         // Like the blocking path, only a command given up
                         // on counts as backpressure.
                         pending.dueMs = clock.nowMs + delay;
                         retrying[ev.http.tag] = pending;
                         return;
                     }
-                    transport.recordOutcome(e);
+                    transport.recordOutcome(e, false, SignalClass.exempt);
                     // No failJob either way: the engine could not take this
                     // command, so it would not take a failJob either.
-                    if (again)
+                    if (isBudgetSpent(d, pending.attempt, retry.maxAttempts))
                     {
-                        jobCommandLog(logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, pending.attempts));
+                        jobCommandLog(logLevel, LogLevel.warn, retriesExhaustedMessage(key, kind, pending.attempt));
                         if (pending.unknownSeen) ctl.count!"outcomeUnknown";
                         else ctl.count!"actionFailures";
                     }
@@ -1371,7 +1439,7 @@ final class JobWorker
                             // A retry dropped at its latest send time, or
                             // rejected by a full pool, was never sent.
                             cast(SendDeadlineException) e || cast(PoolRejectedException) e
-                                ? pending.attempts - 1 : pending.attempts, e));
+                                ? pending.attempt - 1 : pending.attempt, e));
                         ctl.count!"outcomeUnknown";
                     }
                     else if (isDefiniteJobCommandFailure(e))
@@ -1413,7 +1481,7 @@ final class JobWorker
                             p.unknownSeen, commandRetry, clock.nowMs, p.deadlineMs))
                     {
                         jobCommandLog(logLevel, LogLevel.warn, unknownOutcomeMessage(p.command.jobKey,
-                            commandKind(p.command.kind), p.attempts));
+                            commandKind(p.command.kind), p.attempt - 1));
                         ctl.count!"outcomeUnknown";
                         settleCommand(p, SettleEvent.send, SettleEvent.errorAfterSend);
                         continue;
@@ -1493,16 +1561,16 @@ final class JobWorker
                 const warn = warnEnabled(transport.config.logLevel);
                 foreach (p; inFlight) reportAbandonedCommand(p.command.path, true, warn);
                 foreach (p; retrying) reportAbandonedCommand(p.command.path, p.unknownSeen, warn);
-                // Commands the dispatcher still owns are settled by nobody
-                // now: their jobs' leases are dropped (no handler holds
-                // them). Mark them before the maps are cleared.
-                foreach (ref p; inFlight) unheld[p.command.leaseId] = true;
-                foreach (ref p; retrying) unheld[p.command.leaseId] = true;
+                // The settle kernel frees their slots; their leases are
+                // dropped too (no handler holds them).
+                foreach (ref p; inFlight) settleCommand(p, SettleEvent.send, SettleEvent.errorAfterSend);
+                foreach (ref p; retrying)
+                    if (p.unknownSeen) settleCommand(p, SettleEvent.send, SettleEvent.errorAfterSend);
+                    else settleCommand(p, SettleEvent.errorBeforeSend, SettleEvent.abandon);
                 inFlight = null;
                 retrying = null;
                 if (drained.unknown > 0) ctl.count!"outcomeUnknown"(drained.unknown);
                 if (drained.notApplied > 0) ctl.count!"actionFailures"(drained.notApplied);
-                freeSlots(drained.unknown + drained.notApplied);
                 if (drained.unaccounted > 0) ctl.count!"unaccounted"(drained.unaccounted);
                 // An activation long poll may outlast the timeout; the jobs
                 // it returns are not seen here, so record the request.
@@ -1512,14 +1580,14 @@ final class JobWorker
             }
             // Activate when enough capacity is free, unless queued jobs wait
             // for slots that retiring threads still hold.
-            const wanted = !stopping && !activating && slots.freeSlots >= threshold
+            const wanted = !stopping && !activating && shouldRepoll(slots)
                 && admitsRpc(aimd, RpcKind.activate, slots.inFlight)
                 && !(busy > live && retiring > 0);
             // An auth hold ends at its deadline or as soon as any request of
             // the client clears the auth window (checked every stopPollMs).
             if (authHoldUntilMs != 0 && (now >= authHoldUntilMs || transport.authWindowOpen()))
                 authHoldUntilMs = 0;
-            if (wanted && now >= nextActivationMs && authHoldUntilMs == 0) activate();
+            if (wanted && pollTick().ready && authHoldUntilMs == 0) activate();
 
             // Wait for the next event, bounded by the next deadline on the
             // injected clock: idle retirement, a command retry, or the
@@ -1531,13 +1599,15 @@ final class JobWorker
             // `stop` sends no event: look for it now and then (also while
             // idle or backing off), so the worker stops on time.
             if (!stopping) deadline = min(deadline, now + stopPollMs);
-            if (wanted && !activating) deadline = min(deadline, max(now + 1, max(nextActivationMs, authHoldUntilMs)));
-            version (unittest) if (wanted && !activating && nextActivationMs > now)
+            // Read again: a failed `activate` paces the next one.
+            const pollDueMs = pollSinceMs + pollTick().minMs;
+            if (wanted && !activating) deadline = min(deadline, max(now + 1, max(pollDueMs, authHoldUntilMs)));
+            version (unittest) if (wanted && !activating && pollDueMs > now)
             {
                 import core.atomic : atomicStore;
                 // Clock time: for the live clock (the only one tests read
                 // this with) `nowMs` is `monoNowMs`, so no rebasing needed.
-                atomicStore(ctl.backoffRetryAtMono, nextActivationMs);
+                atomicStore(ctl.backoffRetryAtMono, pollDueMs);
                 ctl.count!"backoffWaits";
             }
             const got = deadline == long.max ? events.take(ev) : takeUntil(events, ev, clock, deadline);
@@ -1673,10 +1743,10 @@ private struct Command
     /// nothing more, count `outcome`, and free the slot.
     bool byHandler;
     /// For `byHandler`: how the handler's command ended.
-    HandlerOutcome outcome;
+    CommandOutcome outcome;
 
     /// Mark the job as settled by the handler's own `kind` command.
-    void settledByHandler(JobAction.Kind kind, HandlerOutcome outcome)
+    void settledByHandler(JobAction.Kind kind, CommandOutcome outcome)
     {
         this.kind = kind;
         byHandler = true;
@@ -1714,9 +1784,10 @@ private struct Event
 private struct Pending
 {
     Command command;
-    uint attempts;
+    uint attempt = 1; // the wire attempt being sent (from the kernel's `nextAttempt`)
     long dueMs; // when retrying: when to send it again
-    long deadlineMs = long.max; // the job's deadline (monotonic), long.max if unknown
+    long deadlineMs = long.max; // the bound for retries (monotonic), long.max if unknown
+    long expiresAtMs = long.max; // when the lease runs out (monotonic), long.max if unknown
     bool unknownSeen; // an attempt's outcome was unknown
     long poolRejections; // local transport pool rejections (nothing sent)
     // The command's settle lifecycle: frees the slot and counts completion.
@@ -1804,8 +1875,9 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
         job._control = control;
         import camunda.transport : clearJobCommandFailures;
         clearJobCommandFailures();
-        job._ledger = new CommandLedger(gen);
+        job._ledger = new CommandLedger(gen, t.leaseId);
         JobAction action;
+        auto outcome = HandlerOutcome.returned;
         bool threw;
         try action = handler(job, context);
         catch (Exception e)
@@ -1816,32 +1888,29 @@ private void handlerLoop(Ctx)(Chan!Ticket tickets, Chan!Event events,
             // After a shutdown timeout the job is already counted as
             // unaccounted: a (cancelled) command failure is not counted again.
             const own = job._ledger.terminal || ctl.abandonedRun(gen);
-            if (isUnknownJobCommandFailureFor(e, jobKeyOf(job)))
-            {
-                // The command may have landed (warned once by the client).
-                if (!own) ctl.count!"outcomeUnknown";
-                action = JobAction.leave();
-            }
-            else if (isJobCommandFailureFor(e, jobKeyOf(job)))
+            if (isJobCommandFailureFor(e, jobKeyOf(job)))
             {
                 // The SDK's own job command for this job failed (it was
-                // already retried per the job-command rule): never answer
-                // that with failJob. Leave the job: it times out and is
-                // activated again if the command did not land.
-                if (!own) ctl.count!"actionFailures";
-                action = JobAction.leave();
+                // already retried per the job-command rule, and warned
+                // about if it may have landed).
+                if (own) {}
+                else if (isUnknownJobCommandFailureFor(e, jobKeyOf(job))) ctl.count!"outcomeUnknown";
+                else ctl.count!"actionFailures";
+                outcome = HandlerOutcome.commandError;
             }
             else
             {
                 ctl.count!"handlerExceptions";
-                action = actionForHandlerException(e, job.retries);
+                action = actionForHandlerException(e, outcome);
             }
         }
+        HandlerDecision decision;
+        action = automaticAction(action, outcome, job._ledger.terminal, job.retries, decision);
         done.kind = Event.Kind.handled;
         if (job._ledger.terminal)
         {
             // The handler settled the job itself: no automatic command.
-            if (debugEnabled(c.transport.config.logLevel))
+            if (decision.reason == HandlerReason.skipLedger && debugEnabled(c.transport.config.logLevel))
                 reportSkippedCommand(job.key, job._ledger.kind, threw);
             done.command.settledByHandler(job._ledger.kind, job._ledger.outcome);
         }
@@ -1930,10 +1999,8 @@ unittest // every held job lands in exactly one bucket
 /// (`submittedMs`) nor after now. Falls back to `submittedMs`.
 long activationSendClockMs(long submittedMs, long nowMs, long nowMono, long sentAtMono) pure nothrow @nogc
 {
-    if (sentAtMono <= 0 || sentAtMono > nowMono) return submittedMs;
-    const age = nowMono - sentAtMono;
-    long t = age > nowMs - submittedMs ? submittedMs : nowMs - age;
-    return t > nowMs ? nowMs : t;
+    import camunda.transport : sendClockMs;
+    return sendClockMs(submittedMs, nowMs, nowMono, sentAtMono);
 }
 
 unittest
@@ -1969,6 +2036,30 @@ unittest
     assert(jobLeaseDeadlineMs(1_000, 60_000, 5_000_300, 1_050, 5_000_000) == 1_350);
     // A later engine deadline never extends the local bound.
     assert(jobLeaseDeadlineMs(1_000, 60_000, 5_900_000, 1_050, 5_000_000) == 61_000);
+}
+
+/// When a job's lease runs out, on the monotonic clock: the engine's
+/// `deadline` (wall-clock epoch ms, `<= 0` when absent), kept within what is
+/// certain whatever the two wall clocks say: the engine activated the job
+/// after the activation was sent and before its answer was handled (`nowMs`).
+/// Without a `deadline`, the later end, so a job still held is not refused.
+long jobLeaseExpiryMs(long activationSentMs, long jobTimeoutMs, long engineDeadlineWallMs,
+    long nowMs, long nowWallMs) pure nothrow @nogc
+{
+    import std.algorithm.comparison : max, min;
+    const last = nowMs + jobTimeoutMs;
+    if (engineDeadlineWallMs <= 0) return last;
+    return max(activationSentMs + jobTimeoutMs, min(last, nowMs + (engineDeadlineWallMs - nowWallMs)));
+}
+
+unittest
+{
+    // A 30 s long poll with a 10 s timeout, activated 1 s before the answer.
+    assert(jobLeaseExpiryMs(1_000, 10_000, 5_009_000, 31_000, 5_000_000) == 40_000);
+    assert(jobLeaseExpiryMs(1_000, 10_000, 0, 31_000, 5_000_000) == 41_000);
+    // Skewed wall clocks, either way.
+    assert(jobLeaseExpiryMs(1_000, 10_000, 4_000_000, 31_000, 5_000_000) == 11_000);
+    assert(jobLeaseExpiryMs(1_000, 10_000, 6_000_000, 31_000, 5_000_000) == 41_000);
 }
 
 /// Warn about a job command given up on at a shutdown timeout.
@@ -2449,6 +2540,9 @@ unittest
 
 version (unittest)
 {
+    /// How long the server holds back the job of its first activation.
+    private shared long scriptedActivationDelayMs;
+
     /// A fake engine with one job (`jobJson`, key 1). Requests to
     /// `POST /v2/jobs/1/<command>` answer the statuses in `statuses` in
     /// turn, then 200. When such a request succeeded, or `settle` of them
@@ -2520,9 +2614,13 @@ version (unittest)
                     const isTarget = head.canFind(target);
                     if (head.startsWith("POST /v2/jobs/activation "))
                     {
+                        import camunda.safeio : sleepMs;
+                        import core.atomic : atomicLoad;
+                        if (!handedOut) sleepMs(atomicLoad(scriptedActivationDelayMs));
                         reply = handedOut ? `{"jobs":[]}` : `{"jobs":[` ~ jobJson ~ `]}`;
                         handedOut = true;
                     }
+                    else if (head.canFind("/v2/stall ")) status = -1;
                     else if (isTarget)
                     {
                         if (commands < statuses.length) status = statuses[commands];
@@ -4705,8 +4803,10 @@ unittest
             if (fenced)
             {
                 // A token makes the retry idempotent: it is not bounded by the
-                // lease (#84 table) and runs until the attempts run out.
-                assert(commands == 200 && tokens == 200, summary);
+                // lease (#84 table) and runs until the attempts run out: the
+                // kernel allows at most 100, whatever is configured.
+                import camunda.contract : maxAttempts;
+                assert(commands == maxAttempts && tokens == maxAttempts, summary);
             }
             else
             {
@@ -4765,13 +4865,20 @@ unittest
     }
 
     // Exception form (the worker's catch path).
-    check(actionForHandlerException(new JobFailureException("boom", 2, 1000, vars), 3),
+    JobAction thrown(Exception e)
+    {
+        HandlerOutcome outcome;
+        HandlerDecision d;
+        auto asked = actionForHandlerException(e, outcome);
+        return automaticAction(asked, outcome, false, 3, d);
+    }
+    check(thrown(new JobFailureException("boom", 2, 1000, vars)),
         "JobFailRequest", "JobFailureException");
-    check(actionForHandlerException(new JobBpmnErrorException("E1", "msg", vars), 3),
+    check(thrown(new JobBpmnErrorException("E1", "msg", vars)),
         "JobErrorRequest", "JobBpmnErrorException");
-    auto dflt = actionForHandlerException(new JobFailureException("boom"), 3);
+    auto dflt = thrown(new JobFailureException("boom"));
     assert(dflt.retries == 2, "JobFailureException without retries: retries - 1");
-    auto plain = actionForHandlerException(new Exception("x"), 3);
+    auto plain = thrown(new Exception("x"));
     assert(plain.kind == JobAction.Kind.fail && plain.retries == 2);
 
     // Helper form: record the action, then stop before sending (abandoned run).
@@ -4980,5 +5087,104 @@ version (unittest)
         ctl.get.stop();
         stoppedAt.put(at);
         retryAt.put(atomicLoad(ctl.get.backoffRetryAtMono));
+    }
+}
+
+version (unittest)
+{
+    /// How `leaseHandler` breaks the lease rule.
+    private enum LeaseAct { late, lateOwn, twice, extended, own, queued, queuedOwn }
+
+    private JobAction leaseHandler(Job job, LeaseAct act)
+    {
+        import camunda.generated : JobChangeset, JobKey, JobUpdateRequest;
+        import camunda.safeio : sleepMs;
+        import std.exception : assertThrown;
+        // Takes the client's only connection until it times out, long after
+        // the job's lease ran out.
+        void stall()
+        {
+            import camunda.http : ChanSink;
+            job.client.transport.submitJson("GET", "/stall", null, ChanSink.of(Chan!HttpResult.make), 1, false, 1_500);
+        }
+        job.stopWorker(); // one job, then the run ends
+        final switch (act)
+        {
+        case LeaseAct.late:
+            sleepMs(300);
+            return JobAction.complete();
+        case LeaseAct.lateOwn:
+            sleepMs(300);
+            job.complete(); // refused: propagates, and no failJob answers it
+            return JobAction.leave();
+        case LeaseAct.twice:
+            job.complete();
+            assertThrown!CamundaException(job.fail("again"));
+            return JobAction.complete();
+        case LeaseAct.extended:
+            job.client.updateJob(JobKey.assumeExists(job.key), JobUpdateRequest.initEmpty()
+                .changeset(JobChangeset.initEmpty().timeout(60_000)));
+            sleepMs(1200);
+            return JobAction.complete();
+        case LeaseAct.own:
+            job.complete();
+            return JobAction.leave();
+        case LeaseAct.queued:
+            stall();
+            return JobAction.complete();
+        case LeaseAct.queuedOwn:
+            stall();
+            job.complete();
+            return JobAction.leave();
+        }
+    }
+}
+
+// The lease kernel decides whether a job is settled: never after its timeout
+// (an `updateJob` timeout counts), not even when the command had to wait for
+// a connection, and never twice. An activation that waited longer than the
+// job's timeout before it got the job does not count against the job.
+unittest
+{
+    import core.atomic : atomicStore;
+    import std.conv : to;
+    import std.format : format;
+    static struct Case { LeaseAct act; long timeoutMs; string sent; long completed, failures, delayMs; }
+    static immutable Case[] cases = [
+        Case(LeaseAct.late, 150, "0 0 0", 0, 1),
+        Case(LeaseAct.lateOwn, 150, "0 0 0", 0, 1),
+        Case(LeaseAct.twice, 60_000, "1 0 0", 1, 0),
+        Case(LeaseAct.extended, 1000, "1 0 0", 1, 0),
+        Case(LeaseAct.queued, 500, "0 0 0", 0, 1),
+        Case(LeaseAct.queuedOwn, 500, "0 0 0", 0, 1),
+        Case(LeaseAct.own, 1000, "1 0 0", 1, 0, 1_500),
+        Case(LeaseAct.extended, 1000, "1 0 0", 1, 0, 1_500),
+    ];
+    foreach (c; cases)
+    {
+        auto port = Chan!int.make;
+        auto done = Chan!string.make;
+        auto quit = Chan!int.make;
+        immutable(int)[] statuses;
+        atomicStore(scriptedActivationDelayMs, c.delayMs);
+        scope (exit) atomicStore(scriptedActivationDelayMs, 0);
+        auto server = spawn(&scriptedCommandServer, statuses, 1, "completion", plainJob, port, done, quit);
+        int p;
+        port.take(p);
+        auto client = CamundaClient.fromEnv([
+            "CAMUNDA_REST_ADDRESS": "http://127.0.0.1:" ~ p.to!string,
+            "CAMUNDA_AUTH_STRATEGY": "NONE",
+            "CAMUNDA_SDK_HTTP_MAX_CONNECTIONS": "1",
+        ]);
+        auto worker = client.createJobWorker(JobWorkerConfig.create("t").maxJobs(1).threads(1).timeoutMs(c.timeoutMs));
+        worker.run(&leaseHandler, c.act);
+        quit.put(1);
+        server.join();
+        string summary, last;
+        while (done.tryTake(last)) summary = last;
+        assert(summary == c.sent, format("%s: %s", c.act, summary));
+        const s = worker.stats;
+        assert(s.completed == c.completed && s.actionFailures == c.failures && s.failed == 0
+            && s.handlerExceptions == 0 && s.unaccounted == 0, format("%s: %s", c.act, s));
     }
 }

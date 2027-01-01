@@ -56,7 +56,9 @@ LDC ≥ 1.43 is required. HTTP is libcurl on POSIX and WinHTTP on Windows.
 
 - **Engine clock.** `Clock` is injectable; `EngineClock` (pin the broker clock)
   is not ported.
-- **Falcon / command stream.** The Rust SDK's nanobpmn upgrade is not ported.
+- **Falcon / command stream.** The Rust SDK's nanobpmn upgrade is not ported,
+  so the kernel's `falconLink` machine is not either (exempted, with this reason, in
+  `source/camunda/contract_traces.d`).
 - **Telemetry, support logger, Zod validation.** JS-only
   surfaces, not in the PHP/Rust core either (or only partially).
 - **Pagination helpers** as a first-class `.paginate` on search ops.

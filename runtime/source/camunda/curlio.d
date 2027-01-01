@@ -731,8 +731,10 @@ private bool start(CURLM* multi, Transfer t, ref CURL*[] spare, out HttpResult f
     // right before the request goes out. libcurl before 7.80 lacks that
     // hook, and no relative timeout is an absolute pre-send guard there, so
     // a bounded request is not sent at all (fail closed): the job-command
-    // retry ends as `notSent`.
-    if (req.sendBeforeMonoMs != long.max)
+    // retry ends as `notSent`. A best-effort bound (a first send) was checked
+    // when the transfer started and settles for that there.
+    import camunda.http : sendDeadlineEnforceable;
+    if (req.sendBeforeMonoMs != long.max && (!req.sendBeforeBestEffort || sendDeadlineEnforceable()))
     {
         bool hooked;
         import camunda.http : currentSendHookMode, SendHookMode;
@@ -1088,7 +1090,16 @@ unittest
     import std.socket : SocketSet;
     auto ready = new SocketSet;
     ready.add(listener);
-    if (Socket.select(ready, null, null, dur!"msecs"(1_000)) <= 0) return;
+    // A GC pause interrupts `select` (-1): only 0 is a timeout.
+    int picked;
+    do
+    {
+        ready.reset();
+        ready.add(listener);
+        picked = Socket.select(ready, null, null, dur!"msecs"(1_000));
+    }
+    while (picked < 0);
+    if (picked == 0) return;
     Socket conn = listener.accept();
     scope (exit) conn.close();
     conn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"msecs"(500));

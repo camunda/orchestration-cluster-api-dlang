@@ -258,7 +258,7 @@ error call through the client's I/O thread without waiting on them, and
 hands each job, already parsed, to a pool of handler threads. Handler
 threads only run your handler and hand its `JobAction` back. `maxJobs` caps
 how many jobs the worker holds at once (activated and not yet completed);
-it activates more as soon as 30% of that capacity is free, asking only for
+it activates more as soon as 25% of that capacity is free, asking only for
 what fits. `threads` sets the most handler threads (default: 4 per CPU
 core, at most `maxJobs`). That is enough for CPU-bound handlers; a handler
 that blocks on I/O of its own (an HTTP call, a database) needs more, up to
@@ -302,6 +302,17 @@ as `unaccounted`, and a command the handler tries to send after that throws a
 `CamundaException` without being sent. A command already in flight then is not
 stopped: the transport may still retry it within its retry policy.
 
+**A job is settled at most once, and never after its timeout.** Once a
+command has settled the job (or may have), or the job's timeout has passed
+(the engine may have given it to another worker), nothing more is sent for
+it: `job.complete` and the others throw a `CamundaException`, and the
+worker's own command is dropped with a warning and counted as
+`actionFailures`. A handler that needs longer extends the timeout with
+`updateJob` through `job.client`; the worker follows the new deadline. The
+timeout is checked again right before the command's first send, after
+authentication and any wait for a connection (with libcurl before 7.80, when
+the transfer starts).
+
 <!-- snippet-source: examples/readme.d | regions: JobWorker -->
 
 ```d
@@ -331,7 +342,8 @@ takes variables (`JobAction.bpmnError(code, message, vars)`,
 and a completion takes a job result and a business id
 (`.withResult(JobResult)`, `.withBusinessId(BusinessId)`). The worker only adds
 the `jobLeaseToken`. Any other exception fails the job with its message and
-`retries - 1`.
+`retries - 1`, and so does a returned `JobAction.fail(message)` that names no
+retries.
 
 <!-- snippet-source: examples/readme.d | regions: JobWorkerOutcomes -->
 
@@ -617,9 +629,15 @@ the call and nothing was sent. The 429 / 503 says only that the last
 attempt was not applied: libcurl can resend a POST on a reused connection
 within one SDK attempt, and earlier attempts may have ended otherwise, so
 resending can duplicate the effect (for example a published message).
-Your application decides when to resend. The client's adaptive admission
-control (`CAMUNDA_SDK_BACKPRESSURE_PROFILE`) applies either way, so a call
-can wait for a permit before it is sent.
+Your application decides when to resend.
+
+Initiating calls are outside the client's adaptive admission control
+(`CAMUNDA_SDK_BACKPRESSURE_PROFILE`): they never wait for one of its permits,
+and their 429 / 503 answers do not lower its limit. To cap them, set
+`CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT` (default `0`: no cap). A call over the
+cap raises `BackpressureException` with `status == 0`, or, with
+`CAMUNDA_SDK_INITIATION_OVERFLOW=BLOCK`, first waits up to
+`CAMUNDA_SDK_INITIATION_MAX_WAIT_MS` for another one to finish.
 
 To have the SDK retry 429 / 503 with the normal backoff and budget
 (`CAMUNDA_SDK_HTTP_RETRY_*`), turn on `retryInitiationBackpressure`:
@@ -679,8 +697,11 @@ auto instance = client.eventual(ConsistencyOptions.init, {
 | `CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS` | `3` | Total HTTP attempts for transient failures (429, 502, 503, 504, network). |
 | `CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS` | `100` | Base backoff delay, in milliseconds. |
 | `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | `2000` | Backoff cap, in milliseconds. |
-| `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `false` | `true` or `false`: whether `createProcessInstance` is resent (within the attempt budget) after an unknown outcome (a 5xx other than 503, a timeout or reset after sending). Off: it raises `OutcomeUnknownException` after one attempt. On: only 502, 504 and a timeout or reset after sending are resent; 500, 501 and 505 still raise it. A per-call override wins (see "Unknown outcomes"). |
-| `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `false` | `true` or `false`: whether an initiating call (`createProcessInstance`, `deployResources`, `publishMessage`, `broadcastSignal`) answered 429 or 503 is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: a 429 or 503 stops the call with no backoff and raises `BackpressureException` (or `OutcomeUnknownException` if an earlier `createProcessInstance` attempt had an unknown outcome). A per-call override wins (see "Backpressure on initiating calls"). |
+| `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `false` | `true` (also `1`, `on`, `yes`) or `false` (also anything else): whether `createProcessInstance` is resent (within the attempt budget) after an unknown outcome (a 5xx other than 503, a timeout or reset after sending). Off: it raises `OutcomeUnknownException` after one attempt. On: only 502, 504 and a timeout or reset after sending are resent; 500, 501 and 505 still raise it. A per-call override wins (see "Unknown outcomes"). |
+| `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `false` | `true` (also `1`, `on`, `yes`) or `false` (also anything else): whether an initiating call (`createProcessInstance`, `deployResources`, `publishMessage`, `broadcastSignal`) answered 429 or 503 is retried with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget. Off: a 429 or 503 stops the call with no backoff and raises `BackpressureException` (or `OutcomeUnknownException` if an earlier `createProcessInstance` attempt had an unknown outcome). A per-call override wins (see "Backpressure on initiating calls"). |
+| `CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT` | `0` | Most initiating calls (`createProcessInstance`, `deployResources`, `publishMessage`, `broadcastSignal`) in flight at once. `0`, a negative or an unreadable value turns the limiter off. |
+| `CAMUNDA_SDK_INITIATION_OVERFLOW` | `FAIL_FAST` | What an initiating call does at that cap: `FAIL_FAST` raises `BackpressureException` (`status == 0`, nothing sent), `BLOCK` waits for a free place. Any other value means `FAIL_FAST`. |
+| `CAMUNDA_SDK_INITIATION_MAX_WAIT_MS` | `0` | With `BLOCK`: how long an initiating call waits before it raises `BackpressureException`. |
 | `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` | `16` | Most requests a client has in flight at once (they run on its I/O thread), which bounds its connections however many threads use it. Job activation long polls and process creations with `awaitCompletion` are admitted by a second pool (`CAMUNDA_SDK_HTTP_MAX_LONG_POLLS`), so they never hold back a job completion. It is the transport pool's admission cap: the pool opens at most this many keep-alive connections and reuses them. |
 | `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` | `16` | Most job activation long polls, and separately most process creations with `awaitCompletion`, a client has in flight at once. They are admitted by their own transport pool, with the same overflow policy and wait, so they never take the slots of `CAMUNDA_SDK_HTTP_MAX_CONNECTIONS`. The caps bound calls in flight and the cached connections (libcurl's `CURLMOPT_MAXCONNECTS`), not every open socket: an unfenced job fail/error command uses a fresh connection, so the open sockets can briefly exceed the caps. Job activations and awaited creations each get this many slots in a pool of their own: a creation with `awaitCompletion` holds its slot until the process completes, and can never take the capacity job workers need to activate the jobs it waits for (https://github.com/camunda/orchestration-cluster-api-dlang/issues/225). |
 | `CAMUNDA_SDK_HTTP_POOL_OVERFLOW` | `BLOCK` | `BLOCK` or `FAIL_FAST`: what a call does when its pool is full (`CAMUNDA_SDK_HTTP_MAX_CONNECTIONS` calls, or `CAMUNDA_SDK_HTTP_MAX_LONG_POLLS` long polls, already in flight). `BLOCK` waits in the SDK for a free slot (up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`, its request timeout or its latest send time); an asynchronous call queues without blocking any thread. `FAIL_FAST` raises `BackpressureException` (status 0, nothing sent) at once. |
