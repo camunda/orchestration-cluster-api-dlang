@@ -77,6 +77,8 @@ struct JobWorkerConfig
     /// Default "d-sdk-worker" (`CAMUNDA_WORKER_NAME`).
     string workerName;
     string[] fetchVariables;
+    /// Tenants to activate jobs for. Empty: `CAMUNDA_TENANT_IDS`, then the
+    /// default tenant. Not sent when `tenantFilter` is `ASSIGNED`.
     string[] tenantIds;
     long startupJitterMaxSeconds;
     /// Activate jobs with a job lease (`withLease`): each job then carries
@@ -92,6 +94,11 @@ struct JobWorkerConfig
     /// Overrides the client's `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS`
     /// for this worker. Unset: the client's setting.
     Nullable!long leaseMarginMs;
+    /// How the engine picks the tenants to activate jobs for: `PROVIDED`
+    /// (those in `tenantIds`) or `ASSIGNED` (all tenants assigned to the
+    /// authenticated principal; `tenantIds` is then not sent). Unset: the
+    /// property is not sent, which the engine treats as `PROVIDED`.
+    Nullable!TenantFilterEnum tenantFilter;
 
     static JobWorkerConfig create(string jobType)
     {
@@ -126,6 +133,8 @@ struct JobWorkerConfig
     JobWorkerConfig name(string n) { workerName = n; return this; }
     JobWorkerConfig variables(string[] names) { fetchVariables = names; return this; }
     JobWorkerConfig tenants(string[] ids) { tenantIds = ids; return this; }
+    /// Set the tenant filtering strategy (see `tenantFilter`).
+    JobWorkerConfig withTenantFilter(TenantFilterEnum filter) { tenantFilter = filter; return this; }
     JobWorkerConfig lease(bool enabled) { withLease = enabled; return this; }
     /// Set this worker's unfenced `failJob` / `throwError` retry (see
     /// `unfencedFailAndError`), and optionally its lease margin.
@@ -1546,7 +1555,11 @@ final class JobWorker
         req.requestTimeout(config.requestTimeoutMs);
         req.worker(config.workerName);
         if (config.fetchVariables.length) req.fetchVariable(config.fetchVariables);
-        if (config.tenantIds.length)
+        if (!config.tenantFilter.isNull) req.tenantFilter(config.tenantFilter.get);
+        // With `ASSIGNED` the engine ignores tenant ids, so none are sent
+        // (also none that come from `CAMUNDA_TENANT_IDS`).
+        const assigned = !config.tenantFilter.isNull && config.tenantFilter.get == TenantFilterEnum.ASSIGNED;
+        if (config.tenantIds.length && !assigned)
         {
             TenantId[] ids;
             foreach (t; config.tenantIds) ids ~= TenantId.assumeExists(t);
@@ -4776,6 +4789,72 @@ unittest
     check(Job.lastSettled, "JobCompletionRequest", "Job.complete");
     assertThrown!CamundaException(job.complete(vars, result));
     assert(Job.lastSettled.hasResult && Job.lastSettled.variables == vars);
+}
+
+// A worker made with `createJobWorker` can send every property of the
+// `activateJobs` request schema. The property list comes from the bundled
+// spec, so a property added there fails this test until `JobWorkerConfig`
+// supports it (#236).
+unittest
+{
+    import camunda.transport : CamundaOptions;
+    import std.algorithm.sorting : sort;
+    import std.array : array;
+    import std.file : readText;
+    import std.format : format;
+
+    auto spec = parseJSON(readText("external-spec/bundled/rest-api.bundle.json"));
+    const want = spec["components"]["schemas"]["JobActivationRequest"]["properties"].objectNoRef.keys.sort.array;
+    auto client = CamundaClient.create(CamundaOptions.create.withKey("CAMUNDA_AUTH_STRATEGY", "NONE"));
+    auto worker = client.createJobWorker(JobWorkerConfig.create("t").name("w").variables(["v"])
+        .tenants(["a"]).withTenantFilter(TenantFilterEnum.PROVIDED).lease(true));
+    const sent = parseJSON(worker.activationBody(1)).objectNoRef.keys.sort.array;
+    assert(sent == want, format("sent %s, JobActivationRequest has %s", sent, want));
+}
+
+// #236: the worker's tenant scope. `ASSIGNED` sends the filter and no tenant
+// ids, wherever they come from; `PROVIDED` and unset keep the ids.
+unittest
+{
+    import camunda.transport : CamundaOptions;
+    import std.typecons : Nullable, nullable;
+
+    static JSONValue activation(string envIds, string[] ids, Nullable!TenantFilterEnum filter)
+    {
+        auto client = CamundaClient.create(CamundaOptions.create
+            .withKey("CAMUNDA_AUTH_STRATEGY", "NONE")
+            .withKey("CAMUNDA_DEFAULT_TENANT_ID", "dflt")
+            .withKey("CAMUNDA_TENANT_IDS", envIds));
+        auto cfg = JobWorkerConfig.create("t").tenants(ids);
+        if (!filter.isNull) cfg = cfg.withTenantFilter(filter.get);
+        return parseJSON(client.createJobWorker(cfg).activationBody(1));
+    }
+    static string[] tenantsOf(JSONValue sent)
+    {
+        string[] r;
+        foreach (e; sent["tenantIds"].arrayNoRef) r ~= e.str;
+        return r;
+    }
+
+    // "," is an empty tenant list. An empty override would not do: it falls
+    // back to the `CAMUNDA_TENANT_IDS` of the machine running the test.
+    foreach (envIds; [",", "env-a,env-b"])
+        foreach (ids; [string[].init, ["x"]])
+        {
+            const expected = ids.length ? ids : envIds != "," ? ["env-a", "env-b"] : ["dflt"];
+
+            auto assigned = activation(envIds, ids, nullable(TenantFilterEnum.ASSIGNED));
+            assert(assigned["tenantFilter"].str == "ASSIGNED");
+            assert("tenantIds" !in assigned.objectNoRef, assigned.toString);
+
+            auto provided = activation(envIds, ids, nullable(TenantFilterEnum.PROVIDED));
+            assert(provided["tenantFilter"].str == "PROVIDED");
+            assert(tenantsOf(provided) == expected, provided.toString);
+
+            auto unset = activation(envIds, ids, Nullable!TenantFilterEnum.init);
+            assert("tenantFilter" !in unset.objectNoRef, unset.toString);
+            assert(tenantsOf(unset) == expected, unset.toString);
+        }
 }
 
 // #94: the worker wires the run's retry cancellation into each job's lease.
