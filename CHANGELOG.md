@@ -1,3 +1,15 @@
+# [11.0.0-alpha.67](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.66...v11.0.0-alpha.67) (2027-01-01)
+
+
+### Bug Fixes
+
+* **gen:** regenerate artifacts ([3f96b97](https://github.com/camunda/orchestration-cluster-api-dlang/commit/3f96b976e54f6c4eaaeb5e68c8e86f39d8359f3c))
+
+
+### Features
+
+* **worker:** add a tenantFilter option to JobWorkerConfig ([#237](https://github.com/camunda/orchestration-cluster-api-dlang/issues/237)) ([09894db](https://github.com/camunda/orchestration-cluster-api-dlang/commit/09894dbb491eb10b3f292bc9ee7dcd02e4774b5c)), closes [#236](https://github.com/camunda/orchestration-cluster-api-dlang/issues/236)
+
 # [11.0.0-alpha.66](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.65...v11.0.0-alpha.66) (2026-12-25)
 
 
