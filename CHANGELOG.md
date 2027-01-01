@@ -1,3 +1,10 @@
+# [11.0.0-alpha.68](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.67...v11.0.0-alpha.68) (2027-01-01)
+
+
+### Features
+
+* **runtime:** drive the remaining decisions through the Ada kernel machines ([#235](https://github.com/camunda/orchestration-cluster-api-dlang/issues/235)) ([6c7f3e7](https://github.com/camunda/orchestration-cluster-api-dlang/commit/6c7f3e7909e1440ce0e0c443b6cc6dce4a39cc39))
+
 # [11.0.0-alpha.67](https://github.com/camunda/orchestration-cluster-api-dlang/compare/v11.0.0-alpha.66...v11.0.0-alpha.67) (2027-01-01)
 
 
